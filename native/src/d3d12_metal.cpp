@@ -6,8 +6,10 @@
 #include "astc.h"
 #include "etc.h"
 #include "guest_memory.h"
+#include <emmintrin.h>
 #include "PVRTDecompress.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <set>
 #include <cmath>
@@ -24,6 +26,37 @@
 namespace ipa {
 namespace {
 using Microsoft::WRL::ComPtr;
+// Metal Shading Language 8.7.1.2, table 8.7: clamp, then round to
+// nearest even. Give the RTV an exact code's normalized value so host
+// rounding at a half step cannot change the contents of the attachment.
+float unorm8_clear_channel(float value) {
+    if (!(value > 0)) return 0; // includes NaN
+    if (value >= 1) return 1;
+    const double scaled = double(value) * 255;
+    const unsigned low = unsigned(scaled);
+    const double fraction = scaled - low;
+    const bool up = fraction > 0.5 || (fraction == 0.5 && (low & 1));
+    return float(low + up) / 255.0f;
+}
+
+void clear_color_target(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE view,
+                        DXGI_FORMAT format, const float* color) {
+    // The view determines the encoding, including for texture aliases.
+    // sRGB conversion, packed formats and integer clears stay with D3D12.
+    std::array<float, 4> normalized;
+    switch (format) {
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+        std::transform(color, color + 4, normalized.begin(), unorm8_clear_channel);
+        color = normalized.data();
+        break;
+    default: break;
+    }
+    list->ClearRenderTargetView(view, color, 0, nullptr);
+}
+
 void check(HRESULT hr, const char* operation) {
     if (FAILED(hr)) {
         char code[12];
@@ -73,12 +106,20 @@ struct Submission {
         queue->ExecuteCommandLists(1, lists);
         check(queue->Signal(fence.Get(), ++value), "Signal");
     }
-    void wait() {
+    void wait() { wait_for(fence.Get(), value, event.Get()); }
+    static void wait_for(ID3D12Fence* fence, UINT64 value, HANDLE ready = nullptr) {
         const auto completed = fence->GetCompletedValue();
         if (completed == UINT64_MAX) throw std::runtime_error("D3D12 device removed");
         if (completed >= value) return;
-        check(fence->SetEventOnCompletion(value, event.Get()), "SetEventOnCompletion");
-        if (WaitForSingleObject(event.Get(), 10000) != WAIT_OBJECT_0 || fence->GetCompletedValue() != value)
+        // An importing task must not consume the submitter's auto-reset event.
+        Microsoft::WRL::Wrappers::Event local;
+        if (!ready) {
+            local.Attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            if (!local.IsValid()) check(HRESULT_FROM_WIN32(GetLastError()), "CreateEvent");
+            ready = local.Get();
+        }
+        check(fence->SetEventOnCompletion(value, ready), "SetEventOnCompletion");
+        if (WaitForSingleObject(ready, 10000) != WAIT_OBJECT_0 || fence->GetCompletedValue() != value)
             throw std::runtime_error("D3D12 command submission did not complete");
     }
     void execute(ID3D12CommandQueue* queue) {
@@ -126,6 +167,7 @@ struct UploadArena {
 struct MetalGraphics::PendingCommands {
     Submission commands;
     struct Download { Ptr<ID3D12Resource> staging; UINT64 address, length, offset = 0; };
+    std::vector<std::pair<std::shared_ptr<SharedAnonymousObject>, std::shared_ptr<SurfaceReadback>>> surface_writes;
     static constexpr UINT queries_per_heap = 256;
     std::vector<ComPtr<ID3D12QueryHeap>> queries; // kept for the next command list
     struct Visible { UINT index; uint64_t buffer, offset; bool counting; };
@@ -185,6 +227,7 @@ struct MetalGraphics::PendingCommands {
     }
     void restart() {
         downloads.clear();
+        surface_writes.clear();
         uploads.restart();
         uploaded.clear();
         written.clear();
@@ -223,6 +266,9 @@ MetalGraphics::~MetalGraphics() {
 
 MetalGraphics::MetalGraphics() {
     device_ = D3D12Surface::create_device();
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 casting{};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &casting, sizeof(casting))) &&
+        casting.RelaxedFormatCastingSupported) device_.As(&casting_device_);
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
     if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &waves, sizeof(waves))) && waves.WaveOps) {
         if (waves.WaveLaneCountMin == waves.WaveLaneCountMax) {
@@ -254,6 +300,11 @@ MetalGraphics::MetalGraphics() {
         integer_model.HighestShaderModel >= D3D_SHADER_MODEL_6_7;
     anisotropic_point_mip_ = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19,
         &filter_options, sizeof(filter_options))) && filter_options.AnisoFilterWithPointMipSupported;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS13 viewport_options{};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &viewport_options, sizeof(viewport_options)))) {
+        inverted_depth_ = viewport_options.InvertedViewportDepthFlipsZSupported;
+        inverted_height_ = viewport_options.InvertedViewportHeightFlipsYSupported;
+    }
     Ptr<IDXGIFactory4> factory;
     Ptr<IDXGIAdapter1> adapter;
     DXGI_ADAPTER_DESC1 desc{};
@@ -305,6 +356,7 @@ DXGI_FORMAT MetalGraphics::texture_format(uint32_t format) {
     case 1: return DXGI_FORMAT_A8_UNORM;
     case 10: return DXGI_FORMAT_R8_UNORM;
     case metal_r8_srgb: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    case metal_bgr10_xr: case metal_xr_alpha_two_plane: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case 12: return DXGI_FORMAT_R8_SNORM;
     case 13: return DXGI_FORMAT_R8_UINT;
     case 14: return DXGI_FORMAT_R8_SINT;
@@ -378,7 +430,9 @@ DXGI_FORMAT MetalGraphics::texture_format(uint32_t format) {
     case 161: case 163: case 165: case 167: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     case 250: return DXGI_FORMAT_D16_UNORM;
     case 252: return DXGI_FORMAT_D32_FLOAT;
-    case 260: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    // MTLPixelFormatStencil8 (253): DXGI has no stencil-only format; the
+    // stencil plane of D32_FLOAT_S8X24 holds it and its depth plane is unused.
+    case 253: case 260: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
     default:
         if (const auto astc = astc_format(format))
             return astc->hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : astc->srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -453,7 +507,9 @@ static D3D12_COMPARISON_FUNC compare(uint32_t value) {
 }
 
 uint64_t MetalGraphics::new_sampler(const IPAMetalSamplerInfo& s) {
-    if (s.min_filter > 1 || s.mag_filter > 1 || s.mip_filter > 2 || !s.anisotropy || s.anisotropy > 16 ||
+    // Portrait+0x104d8..0x10504 (21D61) asks for private min/mag 2.
+    // Preserve it in the immutable state, not as a D3D12 basic filter.
+    if (s.min_filter > 2 || s.mag_filter > 2 || s.mip_filter > 2 || !s.anisotropy || s.anisotropy > 16 ||
         s.border > 2 || std::isnan(s.lod_min) || std::isnan(s.lod_max) || s.lod_min > s.lod_max)
         throw std::invalid_argument("MTLSamplerDescriptor filter, border, anisotropy or LOD range");
     for (auto address : s.address)
@@ -467,7 +523,7 @@ uint64_t MetalGraphics::new_sampler(const IPAMetalSamplerInfo& s) {
 }
 
 MetalGraphics::Ptr<ID3D12DescriptorHeap> MetalGraphics::sampler_descriptors(uint64_t id, bool integer) {
-    auto& sampler = samplers_.at(id);
+    auto& sampler = live(samplers_, "sampler", id);
     const auto& s = sampler.info;
     if (integer) {
         if (s.min_filter || s.mag_filter || s.mip_filter == 2 || s.anisotropy != 1)
@@ -476,7 +532,8 @@ MetalGraphics::Ptr<ID3D12DescriptorHeap> MetalGraphics::sampler_descriptors(uint
             if (address >= 4) throw std::invalid_argument("Metal integer sampler border color is not implemented");
     }
     if (sampler.descriptors) return sampler.descriptors;
-    if (s.anisotropy > 1 && (!s.min_filter || !s.mag_filter || (s.mip_filter == 1 && !anisotropic_point_mip_)))
+    if (s.min_filter == 2 || s.mag_filter == 2 ||
+        (s.anisotropy > 1 && (!s.min_filter || !s.mag_filter || (s.mip_filter == 1 && !anisotropic_point_mip_))))
         throw std::invalid_argument("Metal sampler requires shader filtering: min=" + std::to_string(s.min_filter) +
             " mag=" + std::to_string(s.mag_filter) + " mip=" + std::to_string(s.mip_filter) +
             " maxAnisotropy=" + std::to_string(s.anisotropy));
@@ -541,6 +598,12 @@ uint64_t MetalGraphics::new_depth_stencil(const IPAMetalDepthInfo& s) {
     };
     desc.StencilEnable = active(desc.FrontFace) || active(desc.BackFace);
     auto id = next_handle_++;
+    if (const char* v = std::getenv("IPA_METAL_TRACE"); v && v[0] == '2')
+        std::fprintf(stderr, "[metal-ds] %llu depth=%d write=%d func=%d stencil=%d front=%d/%d/%d/%d r%02x w%02x back=%d/%d/%d/%d r%02x w%02x\n",
+                     (unsigned long long)id, desc.DepthEnable, desc.DepthWriteMask, desc.DepthFunc, desc.StencilEnable,
+                     desc.FrontFace.StencilFunc, desc.FrontFace.StencilFailOp, desc.FrontFace.StencilDepthFailOp, desc.FrontFace.StencilPassOp,
+                     desc.FrontFace.StencilReadMask, desc.FrontFace.StencilWriteMask, desc.BackFace.StencilFunc, desc.BackFace.StencilFailOp,
+                     desc.BackFace.StencilDepthFailOp, desc.BackFace.StencilPassOp, desc.BackFace.StencilReadMask, desc.BackFace.StencilWriteMask);
     depth_states_.emplace(id, desc);
     return id;
 }
@@ -609,7 +672,7 @@ static HeapSpace heap_space(const std::map<uint64_t,uint64_t>& used, uint64_t si
 }
 
 uint64_t MetalGraphics::heap_metric(uint64_t id, uint64_t kind, uint64_t alignment) {
-    const auto& h = *heaps_.at(id);
+    const auto& h = *live(heaps_, "heap", id);
     auto size = h.resource->GetDesc().SizeInBytes;
     if (kind == IPAMetalHeapSize) return size;
     if (kind == IPAMetalHeapLargest) return heap_space(h.ranges, size, alignment, 1).largest;
@@ -630,7 +693,7 @@ ComPtr<ID3D12Resource> MetalGraphics::allocate_resource(const D3D12_RESOURCE_DES
         check(hr, "Create Metal committed resource");
         return resource;
     }
-    const auto& h = heaps_.at(heap_id);
+    const auto& h = live(heaps_, "heap", heap_id);
     auto alloc = allocation_info(desc);
     auto gap = heap_space(h->ranges, h->resource->GetDesc().SizeInBytes, alloc.align, alloc.size);
     if (gap.offset == UINT64_MAX) return {};
@@ -669,7 +732,7 @@ void MetalGraphics::activate(ID3D12GraphicsCommandList* list, ID3D12Resource* re
 
 void MetalGraphics::make_aliasable(uint64_t id) {
     auto it = buffers_.find(id);
-    auto p = it != buffers_.end() ? it->second.placement : textures_.at(id).placement;
+    auto p = it != buffers_.end() ? it->second.placement : live(textures_, "texture", id).placement;
     if (!p) throw std::invalid_argument("makeAliasable on a non-heap resource");
     if (p->reserved) {
         p->owner->ranges.erase(p->offset);
@@ -687,7 +750,7 @@ void MetalGraphics::discard(uint64_t id, GuestMemory& mem) {
         auto replacement = create_texture(it->second.descriptor);
         if (!replacement) throw std::runtime_error("MTLTexture discard reallocation");
         retire(std::move(it->second));
-        it->second = std::move(textures_.at(replacement));
+        it->second = std::move(live(textures_, "texture", replacement));
         textures_.erase(replacement);
         return;
     }
@@ -704,7 +767,7 @@ void MetalGraphics::discard(uint64_t id, GuestMemory& mem) {
         auto replacement = new_buffer(b.length, 0, 0, mem);
         if (!replacement) throw std::runtime_error("MTLBuffer discard reallocation");
         retire(std::move(b));
-        b = std::move(buffers_.at(replacement));
+        b = std::move(live(buffers_, "buffer", replacement));
         buffers_.erase(replacement);
         return;
     }
@@ -794,7 +857,7 @@ ID3D12Resource* MetalGraphics::writable(Buffer& buffer) {
 }
 
 MetalGraphics::BufferView MetalGraphics::readable(PendingCommands& pending, uint64_t handle, unsigned stride) {
-    auto& b = buffers_.at(handle);
+    auto& b = live(buffers_, "buffer", handle);
     if (!b.shared_address || std::find(pending.written.begin(), pending.written.end(), handle) != pending.written.end()) {
         activate(pending.commands.list.Get(), writable(b), b.activate);
         return {b.resource.Get(), 0, true};
@@ -812,7 +875,7 @@ MetalGraphics::BufferView MetalGraphics::readable(PendingCommands& pending, uint
 }
 
 bool MetalGraphics::read_shared(PendingCommands& pending, uint64_t handle, uint64_t offset, void* out, size_t size) {
-    const auto& b = buffers_.at(handle);
+    const auto& b = live(buffers_, "buffer", handle);
     if (!b.shared_address || std::find(pending.written.begin(), pending.written.end(), handle) != pending.written.end()) return false;
     if (!pending.memory->read(b.shared_address + offset, out, size)) throw std::invalid_argument("MTLBuffer unreadable indirect arguments");
     return true;
@@ -823,7 +886,7 @@ MetalGraphics::BufferView MetalGraphics::shader_readable(PendingCommands& pendin
     view.offset += offset;
     if (stride || view.offset % D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT == 0) return view;
     // Metal accepts any multiple of four. A raw view starts at a multiple of 16.
-    const auto& b = buffers_.at(handle);
+    const auto& b = live(buffers_, "buffer", handle);
     if (!b.shared_address || view.tracked) throw std::invalid_argument("Metal private buffer offset " + std::to_string(offset) + " in a raw view");
     const auto slice = pending.uploads.allocate(device_.Get(), b.length - offset, 256);
     if (!pending.memory->read(b.shared_address + offset, slice.data, size_t(b.length - offset)))
@@ -837,16 +900,24 @@ MetalGraphics::BufferView MetalGraphics::shader_readable(PendingCommands& pendin
 ID3D12DescriptorHeap* MetalGraphics::fetch_attachment(ID3D12GraphicsCommandList* list, PendingCommands& pending, Texture& t,
                                                       const D3D12_RECT& area, ResourceStates& active_states) {
     auto desc = t.resource->GetDesc();
-    if (desc.SampleDesc.Count != 1) throw std::invalid_argument("Metal framebuffer fetch from a multisample attachment");
+    // A multisample attachment is copied with its samples (CopyTextureRegion
+    // takes such a subresource only as a whole) to a multisample texture,
+    // which D3D12 creates only as a render target; the function loads the
+    // sample it shades (air_to_dxil.cpp air.render_target).
+    const bool multisample = desc.SampleDesc.Count != 1;
+    if (multisample && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        throw std::invalid_argument("Metal framebuffer fetch from a multisample depth attachment");
     const UINT subresource = t.first_level + t.first_slice * desc.MipLevels;
     if (!t.fetch) {
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width = t.descriptor.width;
-        desc.Height = t.descriptor.height;
+        if (!multisample) {
+            desc.Width = t.descriptor.width;
+            desc.Height = t.descriptor.height;
+        }
         desc.DepthOrArraySize = desc.MipLevels = 1;
         desc.Alignment = 0;
         desc.Format = texture_format(t.descriptor.format);
-        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        desc.Flags = multisample ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
         std::shared_ptr<Placement> none;
         t.fetch = allocate_resource(desc, 0, none);
         D3D12_DESCRIPTOR_HEAP_DESC views{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -854,11 +925,13 @@ ID3D12DescriptorHeap* MetalGraphics::fetch_attachment(ID3D12GraphicsCommandList*
         check(device_->CreateDescriptorHeap(&views, IID_PPV_ARGS(&t.fetch_srv)), "Metal framebuffer fetch view");
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         srv.Format = desc.Format;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Texture2D.MipLevels = 1;
+        srv.ViewDimension = multisample ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
+        if (!multisample) srv.Texture2D.MipLevels = 1;
         srv.Shader4ComponentMapping = t.descriptor.format == metal_r8_srgb
             ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
                 D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1)
+            : t.descriptor.format == metal_bgr10_xr
+            ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 1, 2, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1)
             : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         device_->CreateShaderResourceView(t.fetch.Get(), &srv, t.fetch_srv->GetCPUDescriptorHandleForHeapStart());
     }
@@ -873,7 +946,10 @@ ID3D12DescriptorHeap* MetalGraphics::fetch_attachment(ID3D12GraphicsCommandList*
         D3D12_TEXTURE_COPY_LOCATION from{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, to{t.fetch.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
         from.SubresourceIndex = subresource;
         D3D12_BOX box{UINT(area.left), UINT(area.top), t.plane, UINT(area.right), UINT(area.bottom), t.plane + 1};
-        list->CopyTextureRegion(&to, UINT(area.left), UINT(area.top), 0, &from, &box);
+        if (multisample) {
+            list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            pending.tables.fetched[{t.resource.Get(), subresource}] = {0, 0, LONG(desc.Width), LONG(desc.Height)};
+        } else list->CopyTextureRegion(&to, UINT(area.left), UINT(area.top), 0, &from, &box);
     }
     return t.fetch_srv.Get();
 }
@@ -888,17 +964,18 @@ IPAMetalTransfer MetalGraphics::surface_region(const Texture& t) const {
 }
 
 void MetalGraphics::attach_surface(uint64_t id, uint64_t address, uint64_t row, GuestMemory& mem) {
-    auto& t = textures_.at(id);
+    auto& t = live(textures_, "texture", id);
     const auto& d = t.descriptor;
     // Only linear, single-plane color surfaces are supported by create_surface.
     if (d.type != 2 || d.levels != 1 || d.array_length != 1 || d.samples != 1 ||
-        !address || !row || d.format >= 130 || d.format == 41 || d.format == 42 ||
+        !address || !row || (d.format >= 130 && d.format != metal_bgr10_xr) || d.format == 41 || d.format == 42 ||
         row > UINT64_MAX / d.height || !mem.check(address, row * d.height, kProtRead | kProtWrite))
         throw std::invalid_argument("Metal IOSurface storage layout");
     for (const auto& [other, candidate] : textures_) {
         if (other == id || candidate.shared->address != address) continue;
         const auto desc = candidate.resource->GetDesc();
         if ((candidate.descriptor.format == metal_r8_srgb) != (d.format == metal_r8_srgb) ||
+            (candidate.descriptor.format == metal_bgr10_xr) != (d.format == metal_bgr10_xr) ||
             desc.Width != d.width || desc.Height != d.height || candidate.shared->row != row ||
             desc.Format != t.resource->GetDesc().Format || desc.Flags != t.resource->GetDesc().Flags)
             continue; // different views synchronize through the common CPU storage
@@ -922,7 +999,7 @@ uint64_t MetalGraphics::schedule(uint64_t queue, std::span<const IPAMetalCommand
         if (cmd.kind == IPAMetalDispatchCall) for (auto handle : written_by(cmd, mem)) written.insert(handle);
         if (cmd.kind != IPAMetalBufferToTexture && cmd.kind != IPAMetalTextureToBuffer) continue;
         if (copy_stays_on_gpu(cmd.texture_copy) ||
-            (cmd.kind == IPAMetalBufferToTexture && buffers_.at(cmd.texture_copy.buffer).shared_address && !written.contains(cmd.texture_copy.buffer))) {
+            (cmd.kind == IPAMetalBufferToTexture && live(buffers_, "buffer", cmd.texture_copy.buffer).shared_address && !written.contains(cmd.texture_copy.buffer))) {
             if (cmd.kind == IPAMetalTextureToBuffer) written.insert(cmd.texture_copy.buffer);
             continue; // part of the command list
         }
@@ -933,7 +1010,7 @@ uint64_t MetalGraphics::schedule(uint64_t queue, std::span<const IPAMetalCommand
         flush_uploads();
         for (const auto& group : groups) PIXBeginEvent(read_queue_.Get(), PIX_COLOR_DEFAULT, group.c_str());
         try {
-            auto& texture = textures_.at(cmd.texture_copy.texture);
+            auto& texture = live(textures_, "texture", cmd.texture_copy.texture);
             // This CPU-mediated blit bypasses schedule_buffers. Apply the same
             // IOSurface coherency boundary, preserving texels outside the copy.
             if (texture.shared->address) transfer_data(texture, surface_region(texture), mem, true);
@@ -951,8 +1028,52 @@ uint64_t MetalGraphics::schedule(uint64_t queue, std::span<const IPAMetalCommand
     // Even a blit-only/empty suffix gets a real queue fence. Prior CPU-mediated
     // texture transfers complete before this scheduling point.
     const auto ticket = schedule_buffers(queue, packets.subspan(start), mem, groups);
-    pending_.at(ticket & ~IPAMetalTicketWritesShared)->started = started;
+    live(pending_, "command list", ticket & ~IPAMetalTicketWritesShared)->started = started;
     return ticket;
+}
+
+// BGR10_XR (see metal_bgr10_xr) against the half-float RGBA texels that
+// stand for it. Every code is a normal half after rounding to nearest even;
+// a texel the GPU wrote rounds to the nearest code within 0-1023 (NaN to 0.0).
+static uint16_t xr_half(unsigned code) {
+    static const auto table = [] {
+        std::array<uint16_t, 1024> out{};
+        for (unsigned n = 0; n < 1024; ++n) {
+            const double value = (double(n) - 384.0) / 510.0;
+            if (!value) continue;
+            int exponent;
+            const double mantissa = std::frexp(std::fabs(value), &exponent); // [0.5, 1)
+            auto bits = uint32_t(std::nearbyint(mantissa * 2048.0));
+            if (bits == 2048) { bits = 1024; ++exponent; }
+            out[n] = uint16_t((value < 0 ? 0x8000u : 0u) | uint32_t(exponent + 14) << 10 | (bits - 1024));
+        }
+        return out;
+    }();
+    return table[code & 0x3ff];
+}
+static unsigned xr_code(uint16_t half) {
+    const unsigned exponent = half >> 10 & 0x1f, fraction = half & 0x3ff;
+    double value = exponent == 31 ? (fraction ? std::nan("") : HUGE_VAL) :
+        exponent ? std::ldexp(double(fraction | 0x400), int(exponent) - 25) : std::ldexp(double(fraction), -24);
+    if (half & 0x8000) value = -value;
+    if (std::isnan(value)) return 384;
+    return unsigned(std::clamp(std::nearbyint(value * 510.0 + 384.0), 0.0, 1023.0));
+}
+static void xr_unpack(const uint8_t* words, uint8_t* texels, size_t width) {
+    for (size_t x = 0; x < width; ++x) {
+        uint32_t word;
+        std::memcpy(&word, words + 4*x, 4);
+        const uint16_t rgba[4] = {xr_half(word >> 20), xr_half(word >> 10), xr_half(word), 0x3c00};
+        std::memcpy(texels + 8*x, rgba, 8);
+    }
+}
+static void xr_pack(const uint8_t* texels, uint8_t* words, size_t width) {
+    for (size_t x = 0; x < width; ++x) {
+        uint16_t rgba[4];
+        std::memcpy(rgba, texels + 8*x, 8);
+        const uint32_t word = xr_code(rgba[2]) | xr_code(rgba[1]) << 10 | xr_code(rgba[0]) << 20;
+        std::memcpy(words + 4*x, &word, 4);
+    }
 }
 
 // PowerVR SDK TwiddleUV: Y occupies the low bit of each Morton pair, then
@@ -968,8 +1089,8 @@ static unsigned pvrtc_word(unsigned x, unsigned y, unsigned cols, unsigned rows)
 }
 
 void MetalGraphics::buffer_texture_copy(const IPAMetalBufferTextureCopy& c, bool upload, GuestMemory& mem, PendingCommands* into) {
-    auto& t = textures_.at(c.texture);
-    auto& b = buffers_.at(c.buffer);
+    auto& t = live(textures_, "texture", c.texture);
+    auto& b = live(buffers_, "buffer", c.buffer);
     auto r = c.region;
     r.level += t.first_level;
     r.slice += t.first_slice;
@@ -980,6 +1101,8 @@ void MetalGraphics::buffer_texture_copy(const IPAMetalBufferTextureCopy& c, bool
         r.depth > (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? desc.DepthOrArraySize : 1))
         throw std::invalid_argument("Metal buffer/texture blit dimensions");
     uint32_t format = t.descriptor.format;
+    if (format == metal_xr_alpha_two_plane)
+        throw std::invalid_argument("buffer copy of Metal pixel format 550 (two-plane XR with alpha) is not implemented");
     bool pvrtc = format >= 160 && format <= 167;
     const auto astc = astc_format(format);
     if (c.options && (c.options != 4 || !pvrtc))
@@ -991,9 +1114,9 @@ void MetalGraphics::buffer_texture_copy(const IPAMetalBufferTextureCopy& c, bool
         cols = std::max(2u,r.width/(two_bpp ? 8 : 4));
         rows = std::max(2u,r.height/4);
         bytes_per_row = size_t(cols)*8;
-    } else if (format == metal_r8_srgb) {
+    } else if (format == metal_r8_srgb || format == metal_bgr10_xr) {
         rows = r.height;
-        bytes_per_row = r.width;
+        bytes_per_row = uint64_t(r.width) * (format == metal_bgr10_xr ? 4 : 1);
     } else if (const auto etc = etc_format(format)) {
         rows = (r.height + 3) / 4;
         bytes_per_row = uint64_t((r.width + 3) / 4) * etc->block_bytes;
@@ -1091,11 +1214,11 @@ std::unique_ptr<MetalGraphics::PendingCommands> MetalGraphics::new_commands() {
 }
 
 MetalGraphics::PendingCommands& MetalGraphics::uploads() {
-    if (open_uploads_ && pending_.at(open_uploads_)->uploads.total() > 64ull << 20) flush_uploads();
+    if (open_uploads_ && live(pending_, "command list", open_uploads_)->uploads.total() > 64ull << 20) flush_uploads();
     if (!open_uploads_) {
         // Memory of finished lists first. A loading screen must not collect more than a few.
         while (!upload_tickets_.empty()) {
-            auto& oldest = pending_.at(upload_tickets_.front())->commands;
+            auto& oldest = live(pending_, "command list", upload_tickets_.front())->commands;
             if (upload_tickets_.size() >= 4) oldest.wait();
             if (oldest.fence->GetCompletedValue() < oldest.value) break;
             recycle(upload_tickets_.front());
@@ -1105,30 +1228,30 @@ MetalGraphics::PendingCommands& MetalGraphics::uploads() {
         open_uploads_ = next_handle_++;
         pending_.emplace(open_uploads_, std::move(pending));
     }
-    return *pending_.at(open_uploads_);
+    return *live(pending_, "command list", open_uploads_);
 }
 
 void MetalGraphics::flush_uploads(ID3D12CommandQueue* queue) {
     if (!open_uploads_) return;
     const auto ticket = std::exchange(open_uploads_, 0);
     upload_tickets_.push_back(ticket);
-    pending_.at(ticket)->commands.schedule(queue ? queue : read_queue_.Get());
+    live(pending_, "command list", ticket)->commands.schedule(queue ? queue : read_queue_.Get());
 }
 
 // A copy that a D3D12 list can do by itself: same texel layout, aligned rows, no bytes for the guest's memory.
 bool MetalGraphics::copy_stays_on_gpu(const IPAMetalBufferTextureCopy& c) {
-    const auto& t = textures_.at(c.texture);
-    const auto& b = buffers_.at(c.buffer);
+    const auto& t = live(textures_, "texture", c.texture);
+    const auto& b = live(buffers_, "buffer", c.buffer);
     const uint32_t format = t.descriptor.format;
-    return !b.shared_address && !c.options && format != metal_r8_srgb && !etc_format(format) && !astc_format(format) && (format < 160 || format > 167) && format != 41 && format != 42 &&
+    return !b.shared_address && !c.options && format != metal_r8_srgb && format != metal_bgr10_xr && format != metal_xr_alpha_two_plane && !etc_format(format) && !astc_format(format) && (format < 160 || format > 167) && format != 41 && format != 42 &&
         !(t.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && t.descriptor.samples == 1 && c.offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0 &&
         c.region.row_stride && c.region.row_stride % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0 &&
         (c.region.depth <= 1 || c.region.image_stride % c.region.row_stride == 0);
 }
 
 void MetalGraphics::copy_buffer_texture(PendingCommands& pending, const IPAMetalBufferTextureCopy& c, bool upload) {
-    auto& t = textures_.at(c.texture);
-    auto& b = buffers_.at(c.buffer);
+    auto& t = live(textures_, "texture", c.texture);
+    auto& b = live(buffers_, "buffer", c.buffer);
     auto r = c.region;
     r.level += t.first_level;
     r.slice += t.first_slice;
@@ -1171,22 +1294,44 @@ void MetalGraphics::copy_buffer_texture(PendingCommands& pending, const IPAMetal
     commands.transition(t.resource.Get(), upload ? to : from, D3D12_RESOURCE_STATE_COMMON, texture.SubresourceIndex);
 }
 
+// The buffer, texture or sampler a binding of a function refers to: the one
+// bound at its index, or for a member of an argument buffer the one whose
+// handle the client stored in that buffer. 0 when nothing is bound. Used to
+// find what a command list writes before it is encoded; encoding reads the
+// argument buffer again (argument_handle).
+uint64_t MetalGraphics::bound_object(GuestMemory& mem, const IPAMetalStageBindings& b, const MetalShaderBinding& arg) {
+    if (arg.argument_buffer < 0) {
+        if (arg.kind == MetalShaderBinding::Buffer) return arg.slot < std::size(b.buffers) ? b.buffers[arg.slot].handle : 0;
+        if (arg.kind == MetalShaderBinding::Texture) return arg.slot < std::size(b.textures) ? b.textures[arg.slot] : 0;
+        if (arg.kind == MetalShaderBinding::Sampler) return arg.slot < std::size(b.samplers) ? b.samplers[arg.slot] : 0;
+        return 0;
+    }
+    if (arg.argument_buffer >= int(std::size(b.buffers))) return 0;
+    const auto& holder = b.buffers[arg.argument_buffer];
+    if (!holder.handle) return 0;
+    const auto& buffer = live(buffers_, "buffer", holder.handle);
+    uint64_t stored = 0;
+    if (!buffer.shared_address || holder.offset > buffer.length || buffer.length - holder.offset < uint64_t(arg.argument_offset) + 8 ||
+        !mem.read(buffer.shared_address + holder.offset + arg.argument_offset, &stored, sizeof stored)) return 0;
+    return arg.kind == MetalShaderBinding::Buffer ? stored >> kMetalAddressOffsetBits : stored;
+}
+
 std::vector<uint64_t> MetalGraphics::written_by(const IPAMetalCommand& dispatch, GuestMemory& mem) {
     const auto snapshot = mem.load<IPAMetalDispatch>(dispatch.draw_address);
     if (!snapshot) throw std::invalid_argument("unreadable Metal compute dispatch");
     std::vector<uint64_t> handles;
-    for (const auto& arg : functions_.at(snapshot->function)->bindings)
-        if (arg.kind == MetalShaderBinding::Buffer && arg.writable && arg.slot < std::size(snapshot->bindings.buffers) &&
-            snapshot->bindings.buffers[arg.slot].handle) handles.push_back(snapshot->bindings.buffers[arg.slot].handle);
+    for (const auto& arg : live(functions_, "function", snapshot->function)->bindings)
+        if (arg.kind == MetalShaderBinding::Buffer && arg.writable)
+            if (const auto handle = bound_object(mem, snapshot->bindings, arg); handle && buffers_.contains(handle)) handles.push_back(handle);
     return handles;
 }
 
 uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMetalCommand> packets, GuestMemory& mem,
                                          std::vector<std::wstring>& debug_groups) {
-    auto* direct = queues_.at(queue).Get();
+    auto* direct = live(queues_, "queue", queue).Get();
     flush_uploads(direct); // behind the lists that may still use these textures
     for (const auto ticket : upload_tickets_) {
-        auto& commands = pending_.at(ticket)->commands;
+        auto& commands = live(pending_, "command list", ticket)->commands;
         check(direct->Wait(commands.fence.Get(), commands.value), "Wait for uploads");
     }
     auto pending = new_commands();
@@ -1200,18 +1345,19 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
     // One that this list writes is copied to GPU storage first and back after
     // completion, so that every command in between sees the GPU's version.
     auto writes = [&](uint64_t handle) {
-        if (buffers_.at(handle).shared_address &&
+        if (live(buffers_, "buffer", handle).shared_address &&
             std::find(pending->written.begin(), pending->written.end(), handle) == pending->written.end())
             pending->written.push_back(handle);
     };
     std::vector<IPAMetalDraw> draws;
     std::vector<IPAMetalDispatch> dispatches;
+    std::vector<uint64_t> drawn; // shared buffers written by render stages, read back after the list
     // Deduplicate aliases by their shared backing. Copy only surfaces used by
     // this list, and only copy GPU results back for surfaces the list writes.
     std::map<Texture::Shared*, std::pair<Texture*, bool>> surfaces;
     auto surface = [&](uint64_t handle, bool write) {
         if (!handle) return;
-        auto& t = textures_.at(handle);
+        auto& t = live(textures_, "texture", handle);
         if (!t.shared->address) return;
         auto& entry = surfaces[t.shared.get()];
         entry.first = &t;
@@ -1219,8 +1365,8 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
     };
     auto bindings = [&](const IPAMetalStageBindings& b, const Function& fn) {
         for (const auto& arg : fn.bindings)
-            if (arg.kind == MetalShaderBinding::Texture && arg.slot < std::size(b.textures))
-                surface(b.textures[arg.slot], arg.writable);
+            if (arg.kind == MetalShaderBinding::Texture)
+                if (const auto handle = bound_object(mem, b, arg); handle && textures_.contains(handle)) surface(handle, arg.writable);
     };
     for (const auto& cmd : packets) {
         if ((cmd.kind == IPAMetalCopyBuffer || cmd.kind == IPAMetalFillBuffer) && cmd.copy.length) writes(cmd.copy.destination);
@@ -1228,7 +1374,7 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
             for (auto handle : written_by(cmd, mem)) writes(handle);
             dispatches.push_back(*mem.load<IPAMetalDispatch>(cmd.draw_address));
             const auto& d = dispatches.back();
-            bindings(d.bindings, *functions_.at(d.function));
+            bindings(d.bindings, *live(functions_, "function", d.function));
         }
         if (cmd.kind == IPAMetalDrawCall || cmd.kind == IPAMetalRasterDraw) {
             auto& snapshot = draws.emplace_back();
@@ -1236,13 +1382,29 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
             if (!mem.read(cmd.draw_address, &snapshot, bytes)) throw std::invalid_argument("unreadable Metal draw bindings");
             for (auto color : snapshot.color) surface(color, true);
             surface(snapshot.depth_texture, true);
-            const auto& pipeline = *pipelines_.at(snapshot.pipeline);
+            const auto& pipeline = *live(pipelines_, "pipeline", snapshot.pipeline);
             bindings(snapshot.stages[0], *pipeline.vertex);
             if (pipeline.fragment) bindings(snapshot.stages[1], *pipeline.fragment);
+            // Device buffers that a vertex or fragment function writes.
+            for (unsigned stage = 0; stage < 2; ++stage) {
+                const auto* fn = stage ? pipeline.fragment.get() : pipeline.vertex.get();
+                if (!fn) continue;
+                for (const auto& arg : fn->bindings) {
+                    if (arg.kind != MetalShaderBinding::Buffer || !arg.writable) continue;
+                    const auto handle = bound_object(mem, snapshot.stages[stage], arg);
+                    if (!handle || !buffers_.contains(handle)) continue;
+                    writes(handle);
+                    if (live(buffers_, "buffer", handle).shared_address &&
+                        std::find(drawn.begin(), drawn.end(), handle) == drawn.end()) drawn.push_back(handle);
+                }
+            }
         }
         if (cmd.kind == IPAMetalClearColor || cmd.kind == IPAMetalGenerateMipmaps) surface(cmd.clear.texture, true);
         if (cmd.kind == IPAMetalClearDepthStencil) surface(cmd.depth_clear.texture, true);
-        if (cmd.kind == IPAMetalCopyTexture) { surface(cmd.image_copy.source, false); surface(cmd.image_copy.destination, true); }
+        if (cmd.kind == IPAMetalCopyTexture || cmd.kind == IPAMetalCopyDepthPlane) {
+            surface(cmd.image_copy.source, false);
+            surface(cmd.image_copy.destination, true);
+        }
         if (cmd.kind == IPAMetalResolveColor) { surface(cmd.resolve.source, false); surface(cmd.resolve.destination, true); }
         if (cmd.kind == IPAMetalBufferToTexture || cmd.kind == IPAMetalTextureToBuffer)
             surface(cmd.texture_copy.texture, cmd.kind == IPAMetalBufferToTexture);
@@ -1263,14 +1425,14 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
             if (!started) started = times.start;
         }
         const auto ticket = schedule_buffers(queue, packets.last(1), mem, debug_groups);
-        pending_.at(ticket & ~IPAMetalTicketWritesShared)->started = started;
+        live(pending_, "command list", ticket & ~IPAMetalTicketWritesShared)->started = started;
         return ticket;
     }
     for (auto& [shared, entry] : surfaces)
         transfer_data(*entry.first, surface_region(*entry.first), mem, true, {}, pending.get());
     size_t next_draw = 0, next_dispatch = 0;
     for (auto id : pending->written) {
-        auto& b = buffers_.at(id);
+        auto& b = live(buffers_, "buffer", id);
         const auto slice = pending->uploads.allocate(device_.Get(), b.length, 256);
         if (!mem.read(b.shared_address, slice.data, size_t(b.length))) throw std::invalid_argument("MTLBuffer unreadable upload bytes");
         auto* resource = writable(b);
@@ -1309,6 +1471,16 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
             continue;
         }
         if (cmd.kind == IPAMetalDrawCall || cmd.kind == IPAMetalRasterDraw) {
+            // IPA_METAL_TRACE=2: one line per draw, for diagnosis.
+            static const bool trace_draws = [] { const char* v = std::getenv("IPA_METAL_TRACE"); return v && v[0] == '2'; }();
+            if (trace_draws) {
+                const IPAMetalDraw& d = draws[next_draw];
+                std::fprintf(stderr, "[metal-draw] pipeline=%llu color=%llu depth=%llu ds=%llu prim=%u count=%u inst=%u stencil=%u "
+                             "viewport=%.0f,%.0f,%.0fx%.0f scissor=%u,%u,%ux%u\n",
+                             (unsigned long long)d.pipeline, (unsigned long long)d.color[0], (unsigned long long)d.depth_texture,
+                             (unsigned long long)d.depth_state, d.primitive, d.count, d.instances, d.stencil_ref,
+                             d.viewport[0], d.viewport[1], d.viewport[2], d.viewport[3], d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
+            }
             encode_draw(list, *pending, pending->tables, draws[next_draw++], draw_states);
             continue;
         }
@@ -1317,7 +1489,7 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
         pending->tables.fetched.clear();
         if (cmd.kind == IPAMetalClearDepthStencil) {
             const auto& c = cmd.depth_clear;
-            auto& t = textures_.at(c.texture);
+            auto& t = live(textures_, "texture", c.texture);
             const auto view = depth_view(t);
             activate(list, t.resource.Get(), t.shared->activate);
             draw_states.use(t.resource.Get(), t.target, D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -1326,22 +1498,23 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
             continue;
         }
         if (cmd.kind == IPAMetalClearColor) {
-            auto& t = textures_.at(cmd.clear.texture);
+            auto& t = live(textures_, "texture", cmd.clear.texture);
             const auto view = render_view(t);
             activate(list, t.resource.Get(), t.shared->activate);
             draw_states.use(t.resource.Get(), t.target, D3D12_RESOURCE_STATE_RENDER_TARGET);
             draw_states.flush(list);
-            list->ClearRenderTargetView(view, cmd.clear.color, 0, nullptr);
+            clear_color_target(list, view, texture_format(t.descriptor.format), cmd.clear.color);
             continue;
         }
         if (cmd.kind == IPAMetalDispatchCall) {
             const auto& d = dispatches[next_dispatch++];
             encode_dispatch(list,*pending,pending->tables,d,draw_states);
             std::set<uint64_t> copied;
-            for (const auto& arg : functions_.at(d.function)->bindings) {
+            for (const auto& arg : live(functions_, "function", d.function)->bindings) {
                 if (!arg.writable || arg.kind != MetalShaderBinding::Buffer) continue;
-                auto id = d.bindings.buffers[arg.slot].handle;
-                auto& b = buffers_.at(id);
+                const auto id = bound_object(mem, d.bindings, arg);
+                if (!id || !buffers_.contains(id)) continue; // a null binding writes nothing
+                auto& b = live(buffers_, "buffer", id);
                 if (!b.shared_address || !copied.insert(id).second) continue;
                 draw_states.finish(list);
                 auto staging = transfer_buffer(device_.Get(),b.length,false);
@@ -1353,7 +1526,8 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
             continue;
         }
         draw_states.finish(list);
-        if (cmd.kind == IPAMetalCopyTexture) { copy_texture(list, cmd.image_copy); continue; }
+        if (cmd.kind == IPAMetalCopyTexture) { copy_texture(list, temporaries, cmd.image_copy); continue; }
+        if (cmd.kind == IPAMetalCopyDepthPlane) { copy_depth_plane(list, temporaries, cmd.image_copy); continue; }
         if (cmd.kind == IPAMetalGenerateMipmaps) { generate_mipmaps(list, pending->tables, temporaries, cmd.clear.texture); continue; }
         if (cmd.kind == IPAMetalBufferToTexture || cmd.kind == IPAMetalTextureToBuffer) {
             const bool upload = cmd.kind == IPAMetalBufferToTexture;
@@ -1363,8 +1537,8 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
         }
         if (cmd.kind == IPAMetalResolveColor) {
             const auto& r = cmd.resolve;
-            auto& source = textures_.at(r.source);
-            auto& destination = textures_.at(r.destination);
+            auto& source = live(textures_, "texture", r.source);
+            auto& destination = live(textures_, "texture", r.destination);
             activate(list, source.resource.Get(), source.shared->activate);
             activate(list, destination.resource.Get(), destination.shared->activate);
             auto src = source.resource->GetDesc(), dst = destination.resource->GetDesc();
@@ -1373,6 +1547,7 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
             if (src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dst.Dimension != src.Dimension ||
                 !(src.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) || src.SampleDesc.Count < 2 || dst.SampleDesc.Count != 1 ||
                 src.Format != dst.Format || (source.descriptor.format == metal_r8_srgb) != (destination.descriptor.format == metal_r8_srgb) ||
+                (source.descriptor.format == metal_bgr10_xr) != (destination.descriptor.format == metal_bgr10_xr) ||
                 destination_level >= dst.MipLevels || destination_slice >= dst.DepthOrArraySize ||
                 src.Width != std::max<UINT64>(1, dst.Width >> destination_level) ||
                 src.Height != std::max<UINT>(1, dst.Height >> destination_level))
@@ -1392,7 +1567,7 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
         if (cmd.kind != IPAMetalCopyBuffer && cmd.kind != IPAMetalFillBuffer)
             throw std::invalid_argument("unsupported Metal command " + std::to_string(cmd.kind));
         const auto& c = cmd.copy;
-        auto& dst = buffers_.at(c.destination);
+        auto& dst = live(buffers_, "buffer", c.destination);
         if (c.destination_offset > dst.length || c.length > dst.length-c.destination_offset)
             throw std::invalid_argument("MTLBlitCommandEncoder destination range");
         if (!c.length) continue;
@@ -1404,7 +1579,7 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
             commands.list->CopyBufferRegion(dst.resource.Get(), c.destination_offset, fill.Get(), 0, c.length);
             temporaries.push_back(std::move(fill));
         } else {
-            auto& src = buffers_.at(c.source);
+            auto& src = live(buffers_, "buffer", c.source);
             if (c.source_offset > src.length || c.length > src.length-c.source_offset)
                 throw std::invalid_argument("MTLBlitCommandEncoder source range");
             if (c.source == c.destination)
@@ -1424,6 +1599,16 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
         } else commands.transition(dst.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     }
     draw_states.finish(list);
+    // Render-stage writes stay in GPU storage for the rest of the list; the
+    // final contents return to the shared bytes once, after the last command.
+    for (const auto id : drawn) {
+        auto& b = live(buffers_, "buffer", id);
+        auto staging = transfer_buffer(device_.Get(), b.length, false);
+        commands.transition(b.resource.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyBufferRegion(staging.Get(), 0, b.resource.Get(), 0, b.length);
+        commands.transition(b.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        downloads.push_back({std::move(staging), b.shared_address, b.length});
+    }
     for (auto& [shared, entry] : surfaces) if (entry.second) {
         auto& t = *entry.first;
         const auto desc = t.resource->GetDesc();
@@ -1438,14 +1623,40 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
         commands.transition(t.resource.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         commands.transition(t.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-        for (UINT y = 0; y < rows; ++y)
-            downloads.push_back({staging, shared->address + y * shared->row, row_bytes, layout.Offset + UINT64(y) * layout.Footprint.RowPitch});
+        const auto format = t.descriptor.format;
+        const UINT64 guest_row = format == metal_r8_srgb ? desc.Width : format == metal_bgr10_xr ? desc.Width * 4 : row_bytes;
+        // IOSurfaceLock can precede IPAMetalComplete, even in a different
+        // process. Retain the shared storage and fence, never a task VA or
+        // a reference to a recyclable command list. Map all rows together.
+        const auto region = mem.region_at(shared->address);
+        auto object = region ? region->anonymous_object : nullptr;
+        const auto pitch = shared->row;
+        if (!object || !object->host_view || region->object_origin != shared->address ||
+            guest_row > pitch || rows > object->host_view_size / pitch)
+            throw std::invalid_argument("Metal IOSurface readback storage");
+        auto writer = std::make_shared<SurfaceReadback>();
+        writer->copy = [=, view = object->host_view, fence = commands.fence, value = commands.value + 1] {
+            Submission::wait_for(fence.Get(), value);
+            void* data;
+            D3D12_RANGE range{0, size_t(size)}, none{};
+            check(staging->Map(0, &range, &data), "Map IOSurface readback");
+            for (UINT y = 0; y < rows; ++y) {
+                auto* dst = static_cast<uint8_t*>(view.get()) + y * pitch;
+                const auto* src = static_cast<const uint8_t*>(data) + layout.Offset + UINT64(y) * layout.Footprint.RowPitch;
+                if (format == metal_bgr10_xr) xr_pack(src, dst, guest_row / 4);
+                else if (format == metal_r8_srgb) for (UINT64 x = 0; x < guest_row; ++x) dst[x] = src[4*x];
+                else std::memcpy(dst, src, size_t(guest_row));
+            }
+            _mm_sfence(); // The shared pixel mapping may be write-combined.
+            staging->Unmap(0, &none);
+        };
+        pending->surface_writes.emplace_back(object, std::move(writer));
     }
-    const bool writes_shared = !downloads.empty();
+    const bool writes_shared = !downloads.empty() || !pending->surface_writes.empty();
     // Only the CPU reads visibility results, after completion. They do not make
     // the next command buffer wait.
     for (const auto& v : pending->visible) {
-        auto& b = buffers_.at(v.buffer);
+        auto& b = live(buffers_, "buffer", v.buffer);
         if (v.offset % 8 || v.offset > b.length || b.length - v.offset < 8) throw std::invalid_argument("Metal visibility result offset");
         const auto type = v.counting ? D3D12_QUERY_TYPE_OCCLUSION : D3D12_QUERY_TYPE_BINARY_OCCLUSION;
         if (b.shared_address) {
@@ -1465,24 +1676,33 @@ uint64_t MetalGraphics::schedule_buffers(uint64_t queue, std::span<const IPAMeta
     for (size_t n = debug_groups.size(); n; --n) PIXEndEvent(list);
     pending->stamp(1, device_.Get());
     auto ticket = next_handle_++;
+    auto& writes_to_publish = pending->surface_writes;
     pending_.emplace(ticket, std::move(pending));
     try { commands.schedule(direct); }
     catch (...) { pending_.erase(ticket); throw; }
+    for (auto& [object, writer] : writes_to_publish) {
+        std::lock_guard lock(object->mutex);
+        if (object->surface_readback) throw std::invalid_argument("Metal overlapping IOSurface writes");
+        object->surface_readback = writer;
+    }
     return ticket | (writes_shared ? IPAMetalTicketWritesShared : 0);
 }
 
 MetalGraphics::GpuTimes MetalGraphics::complete(uint64_t ticket, GuestMemory& mem, std::unique_lock<std::mutex>* metal_lock) {
     // Only this call retires the ticket; map nodes are stable while unlocked.
-    auto& pending = *pending_.at(ticket);
+    auto& pending = *live(pending_, "command list", ticket);
     if (metal_lock) metal_lock->unlock();
-    try { pending.commands.wait(); }
-    catch (...) { if (metal_lock) metal_lock->lock(); throw; }
+    try {
+        pending.commands.wait();
+        for (auto& [object, writer] : pending.surface_writes) writer->finish(*object);
+    } catch (...) { if (metal_lock) metal_lock->lock(); throw; }
     if (metal_lock) metal_lock->lock();
     for (auto& d : pending.downloads) {
         void* data;
         D3D12_RANGE range{size_t(d.offset), size_t(d.offset + d.length)}, none{};
         check(d.staging->Map(0, &range, &data), "Map MTLBuffer readback");
-        bool ok = mem.write(d.address, static_cast<uint8_t*>(data) + d.offset, size_t(d.length));
+        const auto* bytes = static_cast<const uint8_t*>(data) + d.offset;
+        bool ok = mem.write(d.address, bytes, size_t(d.length));
         d.staging->Unmap(0, &none);
         if (!ok) throw std::invalid_argument("MTLBuffer inaccessible download destination");
     }
@@ -1492,7 +1712,7 @@ MetalGraphics::GpuTimes MetalGraphics::complete(uint64_t ticket, GuestMemory& me
 }
 
 void MetalGraphics::recycle(uint64_t ticket) { // after its fence
-    auto finished = std::move(pending_.at(ticket));
+    auto finished = std::move(live(pending_, "command list", ticket));
     pending_.erase(ticket);
     const uint64_t oldest = pending_.empty() ? UINT64_MAX : pending_.begin()->first;
     std::erase_if(retired_, [&](const Retired& r) { return r.before_ticket <= oldest; });
@@ -1519,7 +1739,7 @@ void MetalGraphics::clip_to_level(const Texture& t, UINT level, uint32_t x, uint
 }
 
 void MetalGraphics::transfer(uint64_t id, const IPAMetalTransfer& region, GuestMemory& mem, bool upload) {
-    auto& t = textures_.at(id);
+    auto& t = live(textures_, "texture", id);
     auto r = region;
     r.level += t.first_level;
     r.slice += t.first_slice;
@@ -1586,6 +1806,8 @@ void MetalGraphics::transfer_compressed_blocks(Texture& t, const IPAMetalTransfe
 void MetalGraphics::transfer_data(Texture& t, const IPAMetalTransfer& r, GuestMemory& mem, bool upload, std::span<uint8_t> host,
                                   PendingCommands* into) {
     uint32_t format = t.descriptor.format;
+    if (format == metal_xr_alpha_two_plane)
+        throw std::invalid_argument("CPU transfer of Metal pixel format 550 (two-plane XR with alpha) is not implemented");
     if (astc_format(format) || etc_format(format)) return transfer_compressed_blocks(t, r, mem, upload, host, into);
     if (format < 160 || format > 167) return transfer_pixels(t, r, mem, upload, host, into);
     // PVRTC's modulation interpolates adjacent twiddled words. Metal uploads
@@ -1678,6 +1900,8 @@ void MetalGraphics::transfer_pixels(Texture& t, const IPAMetalTransfer& r, Guest
     // address checks below count only the caller's red byte per pixel.
     const bool single_red = t.descriptor.format == metal_r8_srgb;
     if (single_red) row_bytes = r.width;
+    const bool xr = t.descriptor.format == metal_bgr10_xr;
+    if (xr) row_bytes = uint64_t(r.width) * 4;
     const UINT64 row = rows == 1 && !r.row_stride ? row_bytes : r.row_stride;
     if (row < row_bytes || (rows > 1 && row > (UINT64_MAX-row_bytes)/(rows-1)))
         throw std::invalid_argument("MTLTexture transfer bytesPerRow");
@@ -1710,7 +1934,7 @@ void MetalGraphics::transfer_pixels(Texture& t, const IPAMetalTransfer& r, Guest
             nullptr, IID_PPV_ARGS(&staging)), "MTLTexture staging buffer");
     }
     const int alpha_bits = t.descriptor.format == 41 ? 1 : t.descriptor.format == 42 ? 4 : 0;
-    std::vector<uint8_t> packed(alpha_bits || single_red ? size_t(row_bytes) : 0);
+    std::vector<uint8_t> packed(alpha_bits || single_red || xr ? size_t(row_bytes) : 0);
     auto copy_rows = [&] {
         void* mapped = slice.data;
         D3D12_RANGE range{0, SIZE_T(size)};
@@ -1731,6 +1955,7 @@ void MetalGraphics::transfer_pixels(Texture& t, const IPAMetalTransfer& r, Guest
                 if (alpha_bits && !upload) convert(host,cpu);
                 if (single_red && !upload)
                     for (size_t x = 0; x < r.width; ++x) cpu[x] = host[4*x];
+                if (xr && !upload) xr_pack(host, cpu, r.width);
                 bool ok = true;
                 if (!host_bytes.empty()) {
                     auto* external = host_bytes.data() + z*r.image_stride + y*row;
@@ -1742,6 +1967,7 @@ void MetalGraphics::transfer_pixels(Texture& t, const IPAMetalTransfer& r, Guest
                     throw std::invalid_argument("MTLTexture guest bytes became inaccessible");
                 }
                 if (alpha_bits && upload) convert(cpu,host);
+                if (xr && upload) xr_unpack(cpu, host, r.width);
                 if (single_red && upload) {
                     for (size_t x = 0; x < r.width; ++x) {
                         host[4*x] = cpu[x];
@@ -1793,7 +2019,7 @@ void MetalGraphics::detach_surface(uint64_t id) {
 }
 
 void MetalGraphics::snapshot_overlay(uint64_t id, WindowOverlay& overlay, std::unique_lock<std::mutex>& lock) {
-    const auto& source = textures_.at(id);
+    const auto& source = live(textures_, "texture", id);
     const auto desc = source.resource->GetDesc();
     const auto format = texture_format(source.descriptor.format);
     // Only the plain, non-sRGB 2D formats selected by the guest fast path.
@@ -1834,7 +2060,7 @@ double MetalGraphics::accept_overlay(uint64_t texture, std::unique_lock<std::mut
     // An upper CAMetalLayer is consumed by the window compositor. It has no
     // independent display to swap: wait for the submitted drawing, retaining
     // its storage, then let the compositor snapshot it in layer order.
-    const auto retained = textures_.at(texture).resource;
+    const auto retained = live(textures_, "texture", texture).resource;
     const auto queue = read_queue_;
     flush_uploads(queue.Get());
     for (const auto& [ticket, pending] : pending_)
@@ -1850,6 +2076,12 @@ double MetalGraphics::accept_overlay(uint64_t texture, std::unique_lock<std::mut
     return double(ticks.QuadPart)/double(frequency.QuadPart);
 }
 
+D3D12_RESOURCE_DESC MetalGraphics::read_presented(uint64_t id, std::vector<uint8_t>& pixels) {
+    const auto it = layers_.find(id);
+    if (it == layers_.end() || !it->second.surface) { pixels.clear(); return {}; }
+    return it->second.surface->read_presented(pixels);
+}
+
 void MetalGraphics::finish_frame(uint64_t id, std::unique_lock<std::mutex>& lock) {
     const auto it = layers_.find(id);
     if (it == layers_.end() || !it->second.surface) return;
@@ -1863,12 +2095,16 @@ void MetalGraphics::finish_frame(uint64_t id, std::unique_lock<std::mutex>& lock
 D3D12_RESOURCE_DESC MetalGraphics::present(uint64_t id, uint64_t texture, RenderWindow* window, std::vector<uint8_t>* pixels,
                                           double& time, std::unique_lock<std::mutex>& lock,
                                           const WindowOverlay* overlay, double* changed) {
-    auto& layer = layers_.at(id);
-    const auto drawable = texture ? textures_.at(texture).resource : nullptr;
+    auto& layer = live(layers_, "layer", id);
+    const auto drawable = texture ? live(textures_, "texture", texture).resource : nullptr;
     auto* resource = drawable.Get();
     if (!resource && !layer.surface) throw std::runtime_error("UIKit composition without a presented Metal drawable");
     auto desc = resource ? resource->GetDesc() : layer.desc;
-    if (resource) desc.Format = texture_format(textures_.at(texture).descriptor.format);
+    if (resource) desc.Format = texture_format(live(textures_, "texture", texture).descriptor.format);
+    // The window shows 8-bit sRGB; a half-float surface would read the XR
+    // codes as linear scRGB.
+    if (texture && live(textures_, "texture", texture).descriptor.format == metal_bgr10_xr)
+        throw std::invalid_argument("presenting a BGR10_XR drawable to the window is not implemented");
     if (!layer.surface || desc.Width != layer.desc.Width || desc.Height != layer.desc.Height || desc.Format != layer.desc.Format) {
         layer.surface.reset();
         layer.surface = std::make_shared<D3D12Surface>(window ? window->fit_drawable(UINT(desc.Width), desc.Height) : nullptr,
@@ -1899,19 +2135,19 @@ D3D12_RESOURCE_DESC MetalGraphics::present(uint64_t id, uint64_t texture, Render
 void MetalGraphics::commit(uint64_t queue, std::span<const IPAMetalClear> clears) {
     Submission commands(device_.Get());
     for (const auto& clear : clears) {
-        auto& t = textures_.at(clear.texture);
+        auto& t = live(textures_, "texture", clear.texture);
         const auto view = render_view(t);
         activate(commands.list.Get(), t.resource.Get(), t.shared->activate);
         commands.transition(t.resource.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        commands.list->ClearRenderTargetView(view, clear.color, 0, nullptr);
+        clear_color_target(commands.list.Get(), view, texture_format(t.descriptor.format), clear.color);
         commands.transition(t.resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
     }
-    commands.execute(queues_.at(queue).Get());
+    commands.execute(live(queues_, "queue", queue).Get());
 }
 
 std::vector<uint8_t> MetalGraphics::read(uint64_t id, const IPAMetalReadRegion& r) {
     flush_uploads();
-    auto* texture = textures_.at(id).resource.Get();
+    auto* texture = live(textures_, "texture", id).resource.Get();
     auto desc = texture->GetDesc();
     if (!r.width || !r.height || r.x > desc.Width || r.width > desc.Width-r.x ||
         r.y > desc.Height || r.height > desc.Height-r.y || r.row_bytes < size_t(r.width)*4)
@@ -1938,7 +2174,7 @@ std::vector<uint8_t> MetalGraphics::read(uint64_t id, const IPAMetalReadRegion& 
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     D3D12_BOX box{r.x,r.y,0,r.x+r.width,r.y+r.height,1};
     Submission commands(device_.Get());
-    activate(commands.list.Get(), texture, textures_.at(id).shared->activate);
+    activate(commands.list.Get(), texture, live(textures_, "texture", id).shared->activate);
     commands.transition(texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
     commands.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
     commands.transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);

@@ -35,16 +35,33 @@ struct SharedAnonymousObject {
     // shared state even when no task currently maps the object.
     std::shared_ptr<void> host_view;
     uint64_t host_view_size = 0;
+    // Pending Metal write to an IOSurface pixel object, shared by all task mappings.
+    std::shared_ptr<struct SurfaceReadback> surface_readback;
     // Sparse words indexed by physical object page / 64. Only pages actually
     // accessed or observed in a mapped view enter this bitmap.
     std::map<uint64_t, uint64_t> observed;
     std::map<uint64_t, unsigned> wired_offsets;
 };
 
+// Metal retirement and a CPU IOSurfaceLock can race. Either may publish
+// the pixels, even from inside the producer's scheduled handler.
+struct SurfaceReadback {
+    std::once_flag once;
+    std::function<void()> copy;
+    void finish(SharedAnonymousObject& pixels) {
+        std::call_once(once, [&] { copy(); });
+        std::lock_guard lock(pixels.mutex);
+        if (pixels.surface_readback.get() == this) pixels.surface_readback.reset();
+    }
+};
+
 struct PurgeableObject {
     uint64_t base = 0; // address at object offset zero, even after clipping
     std::atomic<int> state{0}; // VM_PURGABLE_NONVOLATILE, shared across maps
     std::atomic<bool> ever_executable{false};
+    // vm_object vo_ledger_tag (mach/vm_statistics.h VM_LEDGER_TAG_*), changed by
+    // mach_memory_entry_ownership. NONE keeps the purgeable ledgers.
+    std::atomic<int> ledger_tag{0};
     // Named entries retain this object even when its original map is gone.
     // A purge replaces the section under every live GuestMemory's map lock.
     std::shared_ptr<void> section;
@@ -65,6 +82,10 @@ struct MemoryEntryBacking {
         std::shared_ptr<PurgeableObject> purgeable;
         std::shared_ptr<SharedAnonymousObject> anonymous_object;
         bool readonly_file = false;
+        // Vnode pager: retain the actual pages and size, not the exporting map.
+        std::string file_tag; // bsd/kern/proc_info.c proc_pidregionpath
+        std::vector<std::shared_ptr<FilePage>> file_pages;
+        std::shared_ptr<const std::atomic<uint64_t>> eof;
     };
     uint64_t size = 0;
     bool single_object = false; // vm_user.c: is_object, rather than VM_SHARE/is_copy
@@ -93,6 +114,10 @@ struct Region {
     bool aliased = false; // remap_shared once gave its pages a second address
     std::shared_ptr<SharedAnonymousObject> anonymous_object;
     bool readonly_file_section = false;
+    // A shared vnode view whose pages past EOF are attached on first access.
+    std::shared_ptr<const std::atomic<uint64_t>> file_eof;
+    bool is_shared = false; // vm_map_remap_extract sets this on both entries
+    uint8_t inheritance = 1; // mach/vm_inherit.h VM_INHERIT_DEFAULT
 };
 
 // Says in the log when Windows has no memory left for `wanted` more bytes; `error`
@@ -129,8 +154,18 @@ public:
     // object's pages once. Results are bytes, restricted to the given range.
     static bool shared_object_residency(const std::shared_ptr<SharedAnonymousObject>& object,
                                        uint64_t offset, uint64_t size, uint64_t& resident, uint64_t& wired);
+    // A MAP_SHARED view of vnode pages. With `eof` (the vnode size, kept by
+    // the file system), pages wholly at or past EOF stay detached: an access
+    // is KERN_MEMORY_ERROR (SIGBUS), and the first access after the file grew
+    // attaches the same shared page (xnu-10002.81.5 vnode_pager_data_request
+    // / ubc_setsize_ex).
     bool map_file_pages(uint64_t addr, const std::vector<std::shared_ptr<FilePage>>& pages,
-                        int prot, int max_prot, std::string tag);
+                        int prot, int max_prot, std::string tag,
+                        std::shared_ptr<const std::atomic<uint64_t>> eof = {}, uint64_t file_offset = 0);
+    // Detach one attached page of a view after its vnode shrank below it.
+    // Safe against the map being destroyed meanwhile. False if Windows
+    // refused to unmap the view.
+    static bool revoke_file_page(GuestMemory* memory, uint64_t addr, const FilePage* page);
 
     // Called with the region lock held, before code in a range changes or goes.
     std::function<void(uint64_t start, uint64_t size)> executable_removed;
@@ -157,7 +192,8 @@ public:
     bool unmap(uint64_t addr, uint64_t size, bool remove_shared_region = false, int* mach_error = nullptr);
     int permanent_overwrite(uint64_t addr, uint64_t size);
     bool mark_reusable(uint64_t addr, uint64_t size);
-    std::optional<bool> advise_reusable(uint64_t start, uint64_t end, int advice);
+    // Without a value, why names the unsupported case.
+    std::optional<bool> advise_reusable(uint64_t start, uint64_t end, int advice, std::string* why = nullptr);
     bool protect(uint64_t addr, uint64_t size, int prot, bool set_max = false);
     bool set_access_behavior(uint64_t start, uint64_t end, uint8_t behavior);
     bool will_need(uint64_t start, uint64_t end);
@@ -165,17 +201,25 @@ public:
     // Legacy mach_vm_remap, fixed destination, same-map private copy.
     // Returns a kern_return_t, or an explanation for an unsupported mapping.
     int remap_copy(uint64_t target, uint64_t source, uint64_t size, bool overwrite,
-                   int& current, int& maximum, std::string& unsupported);
+                   int& current, int& maximum, std::string& unsupported, uint8_t inheritance = 1);
     int remap_shared(uint64_t& target, uint64_t source, uint64_t size, bool overwrite,
                      int& current, int& maximum, std::string& unsupported,
-                     bool anywhere = false, bool random = false, uint64_t mask = 0, uint64_t limit = kAddressLimit);
+                     bool anywhere = false, bool random = false, uint64_t mask = 0, uint64_t limit = kAddressLimit,
+                     uint8_t inheritance = 1);
     int export_memory_entry(uint64_t source, uint64_t size, int requested_prot, bool protection_is_mask,
                             std::shared_ptr<MemoryEntryBacking>& backing, int& allowed_prot,
                             std::string& unsupported, bool single_object = false);
+    // A new zero-filled object no map holds yet (MAP_MEM_NAMED_CREATE), of a
+    // page-multiple size. Null when the host has no memory for it.
+    static std::shared_ptr<MemoryEntryBacking> create_named_entry(uint64_t size);
+    // MAP_MEM_VM_COPY: an entry list holding a copy of [source, source + size)
+    // as it is now. Returns a kern_return_t.
+    int snapshot_memory_entry(uint64_t source, uint64_t size, std::shared_ptr<MemoryEntryBacking>& backing);
     int map_memory_entry(uint64_t& target, uint64_t size, const std::shared_ptr<MemoryEntryBacking>& backing,
                          uint64_t object_offset, int current, int maximum, bool overwrite,
                          std::string& unsupported, bool anywhere = false, bool random = false,
-                         uint64_t mask = 0, uint64_t limit = kAddressLimit, bool private_copy = false);
+                         uint64_t mask = 0, uint64_t limit = kAddressLimit, bool private_copy = false,
+                         uint8_t inheritance = 1);
     // First free page-aligned range of `size` at or above `hint`. Another thread
     // can take it before it is mapped; use map_anywhere() once guest code runs.
     std::optional<uint64_t> find_free(uint64_t size, uint64_t hint, uint64_t align = kPage) const;
@@ -192,6 +236,8 @@ public:
     std::optional<LockedAccess> lock_access(uint64_t addr, uint64_t size, int need) const;
     std::optional<uint64_t> read_atomic(uint64_t addr, size_t width) const;
     std::optional<Region> region_at(uint64_t addr) const;
+    // VM object and offset of a mapped address (kern_synch.c ksyn_findobj).
+    std::optional<std::pair<const void*, uint64_t>> object_identity(uint64_t addr) const;
     std::optional<Region> next_region(uint64_t addr) const; // at the address or after it
     std::vector<Region> regions(uint64_t start = 0, uint64_t end = kAddressLimit) const;
     uint64_t mapped_bytes() const;
@@ -205,6 +251,9 @@ public:
         uint64_t active = 0, wired = 0, external = 0, purgeable = 0, zero_fills = 0, purges = 0;
         uint64_t volatile_virtual = 0, volatile_resident = 0, volatile_pmap = 0;
         uint64_t ledger_volatile = 0, ledger_nonvolatile = 0;
+        // vm_object.c vm_object_ledger_tag_ledgers: tagged objects charge
+        // <tag>_footprint when nonvolatile and <tag>_nofootprint when volatile.
+        uint64_t tagged_footprint[6] = {}, tagged_nofootprint[6] = {};
         // Pages of each shared cache file, one bit for every page of the shared region.
         struct CachePages { std::vector<uint64_t> present, wired; };
         std::map<uint64_t, CachePages> cache_pages;
@@ -218,6 +267,8 @@ public:
     bool count_vm_pages(VmPageCounts& counts) const;
     static void add_cache_pages(VmPageCounts& counts);
     bool count_purgeable_pages(VmPageCounts& counts) const;
+    // Makes this task the owner (vm_object vo_owner) of a purgeable object.
+    bool take_purgeable_ownership(const std::shared_ptr<PurgeableObject>& object);
     bool fetch_instructions(uint64_t addr, uint32_t* words, size_t count) const;
     // The sizes in task_info, without the shared region.
     bool resident_size(uint64_t& virtual_size, uint64_t& resident) const;
@@ -257,11 +308,24 @@ private:
     void carve(uint64_t addr, uint64_t size);  // remove [addr,addr+size) from table
     int check_permanent_overwrite(uint64_t addr, uint64_t size); // caller holds mutex_
     void split_at(uint64_t address);
+    bool unmap_locked(uint64_t addr, uint64_t size, bool remove_shared_region, int* mach_error);
+    int extract_locked(uint64_t source, uint64_t size, int requested_prot, bool protection_is_mask,
+                       std::shared_ptr<MemoryEntryBacking>& backing, int& allowed_prot,
+                       std::string& unsupported, bool single_object, bool local_remap);
+    int install_shared_locked(uint64_t address, uint64_t size, const MemoryEntryBacking& backing,
+                              uint64_t object_offset, int current, int maximum, uint8_t inheritance,
+                              uint64_t remap_source, bool overwrite, std::string& unsupported);
     std::optional<uint64_t> find_free_locked(uint64_t size, uint64_t hint, uint64_t align) const;
     bool map_locked(uint64_t addr, uint64_t size, int prot, std::string tag, bool fixed, int max_prot, uint8_t alias,
                     bool purgeable, bool permanent, int* mach_error);
     bool covered(uint64_t addr, uint64_t size, int need, bool touch = false) const;
     bool touch_sparse(const Region& region, uint64_t addr, uint64_t end) const;
+public:
+    // Told of every zero-fill fault a map services at access time: the page
+    // and the host nanoseconds it took. Runs on the faulting thread under the
+    // map's locks, so it must not touch guest memory.
+    static inline void (*zero_fill_observer)(uint64_t address, uint64_t nanoseconds) = nullptr;
+private:
     bool protect_region(const Region& region, uint64_t addr, uint64_t size, int prot);
     void account_purgeable_wire(uint64_t address, bool added);
     void observe_anonymous_pages(uint64_t address, uint64_t size) const;
@@ -297,6 +361,15 @@ private:
     }
     uint64_t count_resident(uint64_t start, uint64_t size) const;
     std::map<uint64_t, std::shared_ptr<FilePage>> file_pages_;
+    // Pages of views that track their vnode's EOF. The map changes only with
+    // mutex_ held exclusively; `attached` also changes on a first touch under
+    // the shared lock and sparse_mutex_.
+    struct FileViewPage {
+        uint64_t offset = 0;
+        mutable std::atomic<bool> attached{false};
+    };
+    std::map<uint64_t, std::unique_ptr<FileViewPage>> file_view_pages_;
+    bool touch_file_view(const Region& region, uint64_t addr, uint64_t end) const;
 #ifdef _WIN32
     // Up to one page-file section per original allocation. Each alias holds
     // a reference independent of the source address and maps the same offset.

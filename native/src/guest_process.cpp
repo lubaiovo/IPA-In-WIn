@@ -1,4 +1,5 @@
 #include "guest_process.h"
+#include "cpu.h"
 #if defined(_WIN32)
 #include "d3d12_metal.h"
 #include "d3d12_surface.h"
@@ -19,15 +20,16 @@ constexpr uint64_t kThreadBlock = 0x10000;  // per-thread TSD block spacing
 constexpr uint64_t kStackGuard = 0x10000;   // unmapped gap below each stack
 }  // namespace
 
-Process::Process(Options options, std::shared_ptr<IpcDomain> domain)
+Process::Process(Options options, std::shared_ptr<IpcDomain> domain, Process* host)
     : opts(options), unique_id(1ull + domain->next_task.fetch_add(1)), pid(uint32_t(4241 + unique_id)),
-      pid_version(uint32_t(2 * unique_id - 1)), audit_token{501, 501, 501, 501, 501, pid, 100000, pid_version},
-      hle(mem), heap(mem), kernel(*this, std::move(domain)), next_thread_block_(layout::kThreadBase), next_stack_(layout::kStackBase) {
+      pid_version(uint32_t(2 * unique_id - 1)), audit_token{options.uid, options.uid, options.gid, options.uid, options.gid, pid, 100000, pid_version},
+      hle(mem), heap(mem), kernel(*this, std::move(domain)), files(host ? &host->files : nullptr), next_thread_block_(layout::kThreadBase), next_stack_(layout::kStackBase) {
     hle.trace = opts.trace_hle;
     if (opts.frame_summary) frame_summary = std::make_unique<FrameSummary>();
     mem.executable_removed = [this](uint64_t start, uint64_t size) { translations.invalidate(start, size); };
     start_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
+    start_abstime = Cpu::counter_ticks();
     for (int i = int(kMaxCpus) - 1; i >= 0; --i) free_cpu_ids_.push_back(i);
     register_libsystem(*this);
 }

@@ -109,6 +109,25 @@ int main(void) {
     if (!enable) { puts("sandbox state wrapper symbol missing"); return 16; }
     errno = 0;
     if (enable(name, token) || errno != EINVAL) return 17;
+    // Policy call 16 (0xfffffff02a15fb38, libsandbox sb_inspect_subsystem):
+    // {subsystem, argument, buffer, size, size out}. Subsystem 2 (user state)
+    // rejects a uid wider than 32 bits before the container-manager
+    // entitlement check; unknown subsystems are ENOTSUP. Nothing is written.
+    uint64_t size_out = 77;
+    char buffer[64] = {0};
+    uint64_t inspect[5] = {3, 501, (uintptr_t)buffer, sizeof(buffer), (uintptr_t)&size_out};
+    errno = 0;
+    if (syscall(381, "Sandbox", 16, inspect) != -1 || errno != ENOTSUP) return 18;
+    inspect[0] = 2;
+    inspect[1] = UINT64_C(1) << 32;
+    errno = 0;
+    if (syscall(381, "Sandbox", 16, inspect) != -1 || errno != EINVAL) return 19;
+    inspect[1] = 501;
+    errno = 0;
+    if (syscall(381, "Sandbox", 16, inspect) != -1 || errno != EPERM || size_out != 77 || buffer[0]) return 20;
+    errno = 0;
+    if (syscall(381, "Sandbox", 16, (void *)(uintptr_t)1) != -1 || errno != EFAULT) return 21;
     puts("sandbox state flags: no-label EINVAL, PID/version, string bounds, copyin and original wrapper verified");
+    puts("sandbox user-state inspection: ENOTSUP, EINVAL, EPERM and EFAULT verified");
     return 0;
 }

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
 
 namespace ipa {
 namespace {
@@ -19,10 +21,16 @@ struct LegacyEvent {
 };
 static_assert(sizeof(LegacyEvent) == 32);
 
-bool write_event(GuestMemory& mem, uint64_t address, const Kevent& ev, bool legacy) {
-    if (!legacy) return mem.write(address, &ev, sizeof(ev));
-    const LegacyEvent compact{ev.ident,ev.filter,ev.flags,ev.fflags,ev.data,ev.udata};
-    return mem.write(address, &compact, sizeof(compact));
+// bsd/sys/event.h kevent64_s: the LP64 fields plus two extension words.
+struct WideEvent { LegacyEvent base; uint64_t ext[2]; };
+static_assert(sizeof(WideEvent) == 48);
+constexpr size_t event_size(EventABI abi) {
+    return abi == EventABI::Qos ? sizeof(Kevent) : abi == EventABI::Wide ? sizeof(WideEvent) : sizeof(LegacyEvent);
+}
+bool write_event(GuestMemory& mem, uint64_t address, const Kevent& ev, EventABI abi) {
+    if (abi == EventABI::Qos) return mem.write(address, &ev, sizeof(ev));
+    const WideEvent record{{ev.ident,ev.filter,ev.flags,ev.fflags,ev.data,ev.udata}, {ev.ext[0],ev.ext[1]}};
+    return mem.write(address, &record, event_size(abi));
 }
 // xnu-10002.81.5 bsd/sys/event.h; bsd/kern/kern_event.c
 // kevent_register, filt_userattach/touch/process.
@@ -40,6 +48,8 @@ constexpr int16_t read_filter = -1; // EVFILT_READ
 constexpr int16_t write_filter = -2; // EVFILT_WRITE
 constexpr int16_t socket_filter = -13; // bsd/sys/event_private.h EVFILT_SOCK
 constexpr int16_t vnode_filter = -4; // bsd/sys/event.h EVFILT_VNODE
+constexpr int16_t proc_filter = -5;  // EVFILT_PROC
+constexpr uint32_t note_exit = 0x80000000u; // NOTE_EXIT
 constexpr uint16_t vanish = 0x200, eof = 0x8000;
 // xnu-10002.81.5 bsd/sys/event.h, EVFILT_TIMER and NOTE_*.
 constexpr int16_t timer_filter = -7;
@@ -65,31 +75,178 @@ uint32_t socket_notes(const HostSocket::State& s) {
     return notes;
 }
 
-int absolute_timer(const Kevent& ev, uint64_t& deadline, uint64_t& leeway) {
-    // bsd/kern/kern_event.c filt_timervalidate: absolute calendar values are
-    // converted ONCE at attach/touch. Changes to wall time do not rebase them.
+int timer_parameters(const Kevent& ev, uint64_t& deadline, uint64_t& interval, uint64_t& leeway) {
+    // xnu-10002.81.5 bsd/kern/kern_event.c filt_timervalidate: default ms,
+    // NOTE_SECONDS/USECONDS/NSECONDS/MACHTIME are mutually exclusive.
     const auto units = ev.fflags & (timer_mach | 7u);
-    if (std::popcount(units) > 1) return 22; // EINVAL
-    if (!(ev.fflags & timer_absolute) ||
-        (ev.fflags & ~(timer_absolute | timer_leeway | timer_critical | timer_background |
-                       timer_continuous | timer_mach | 7u)))
-        return unsupported;
-    deadline = uint64_t(ev.data);
-    leeway = ev.fflags & timer_leeway ? ev.ext[1] : 0;
-    if (units == timer_mach) return 0;
+    if (std::popcount(units) > 1) return 22;
+    if (ev.fflags & ~(timer_absolute | timer_leeway | timer_critical | timer_background |
+                      timer_continuous | timer_mach | 7u)) return unsupported;
     const uint64_t multiplier = units == 1 ? 1000000000 : units == 2 ? 1000 : units == 4 ? 1 : 1000000;
-    if (deadline > UINT64_MAX / multiplier || leeway > UINT64_MAX / multiplier) return 34; // ERANGE
-    leeway = ns_to_ticks(leeway * multiplier);
-    const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    const uint64_t ns = deadline * multiplier;
-    deadline = ns > uint64_t(wall) ? Cpu::counter_ticks() + ns_to_ticks(ns - uint64_t(wall)) : 0;
+    leeway = ev.fflags & timer_leeway ? ev.ext[1] : 0;
+    if (units != timer_mach) {
+        if (leeway > UINT64_MAX / multiplier) return 34; // ERANGE
+        leeway = ns_to_ticks(leeway * multiplier);
+    }
+    deadline = interval = 0;
+    const bool absolute = ev.fflags & timer_absolute;
+    if (!absolute && ev.data < 0) return 0; // negative intervals fire once, immediately
+    const uint64_t value = uint64_t(ev.data);
+    if (units != timer_mach && value > UINT64_MAX / multiplier) return 34;
+    if (!absolute) {
+        interval = units == timer_mach ? value : ns_to_ticks(value * multiplier);
+        const uint64_t now = Cpu::counter_ticks();
+        deadline = now + std::min(interval, UINT64_MAX - now);
+    } else if (units == timer_mach) deadline = value;
+    else {
+        // Calendar values are converted once, not rebased on wall-clock changes.
+        const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const uint64_t ns = value * multiplier;
+        if (ns > uint64_t(wall)) deadline = Cpu::counter_ticks() + ns_to_ticks(ns - uint64_t(wall));
+    }
     return 0;
 }
 // xnu-10002.81.5 bsd/sys/event_private.h: EVFILT_WORKLOOP, NOTE_WL_*.
 constexpr int16_t workloop_filter = -17;
 constexpr uint32_t thread_request = 1, update_qos = 0x10, end_ownership = 0x20, ignore_stale = 0x100;
 constexpr uint32_t sync_wait = 4, sync_wake = 8, sync_ipc = 0x80000000;
+
+// Opt-in, bounded workloop history. Guest extension values and udata are
+// deliberately excluded. No trace helper acquires Kernel::mutex_; callers
+// holding it may acquire the ring mutex, never the reverse. Printing is only
+// performed after the caller has released Kernel::mutex_.
+struct WorkloopTraceRecord {
+    uint64_t sequence = 0, call_id = 0, id = 0, queue = 0, ident = 0, tid = 0, owner = 0, bound = 0;
+    uint32_t pid = 0, index = 0, flags = 0, fflags = 0, raw_flags = 0, raw_fflags = 0, qos = 0;
+    int32_t filter = 0, result = 0, matching_notes = 0, nchanges = 0, outputs = 0;
+    uint8_t kind = 0, present = 0, sync_waiting = 0, sync_woken = 0, params_live = 0, map_present = 0;
+    uint8_t dynamic = 0, abi = 0;
+};
+constexpr size_t kWorkloopTraceCapacity = 2048;
+constexpr size_t kWorkloopTraceWindow = 256;
+static_assert(sizeof(WorkloopTraceRecord) * kWorkloopTraceWindow <= 40 * 1024);
+struct WorkloopTraceRing {
+    std::mutex mutex;
+    std::array<WorkloopTraceRecord, kWorkloopTraceCapacity> records{};
+    uint64_t next = 0;
+};
+WorkloopTraceRing& workloop_trace_ring() {
+    static WorkloopTraceRing ring;
+    return ring;
+}
+bool workloop_trace_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("IPA_TRACE_WORKLOOP");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+uint64_t trace_queue_token(const Kqueue* q) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q));
+}
+uint64_t record_workloop(WorkloopTraceRecord record) {
+    auto& ring = workloop_trace_ring();
+    std::lock_guard lock(ring.mutex);
+    record.sequence = ring.next;
+    if (record.kind == uint8_t(WorkloopTraceKind::call_enter)) record.call_id = ring.next + 1;
+    ring.records[ring.next % kWorkloopTraceCapacity] = record;
+    return ++ring.next;
+}
+struct WorkloopTraceSnapshot {
+    std::array<WorkloopTraceRecord, kWorkloopTraceWindow> records{};
+    size_t count = 0, matching = 0, truncated = 0;
+    uint64_t retained_begin = 0, retained_end = 0, overwritten = 0;
+};
+WorkloopTraceSnapshot snapshot_workloop(uint32_t pid, uint64_t id) {
+    WorkloopTraceSnapshot result;
+    auto& ring = workloop_trace_ring();
+    std::lock_guard lock(ring.mutex);
+    result.retained_end = ring.next;
+    result.retained_begin = ring.next > kWorkloopTraceCapacity ? ring.next - kWorkloopTraceCapacity : 0;
+    result.overwritten = result.retained_begin;
+    for (uint64_t seq = result.retained_begin; seq < ring.next; ++seq) {
+        const auto& record = ring.records[seq % kWorkloopTraceCapacity];
+        if (record.sequence == seq && record.pid == pid && record.id == id) ++result.matching;
+    }
+    result.truncated = result.matching > kWorkloopTraceWindow ? result.matching - kWorkloopTraceWindow : 0;
+    size_t matched_index = 0;
+    for (uint64_t seq = result.retained_begin; seq < ring.next; ++seq) {
+        const auto& record = ring.records[seq % kWorkloopTraceCapacity];
+        if (record.sequence != seq || record.pid != pid || record.id != id) continue;
+        if (matched_index++ < result.truncated) continue;
+        result.records[result.count++] = record;
+    }
+    return result;
+}
+void dump_workloop_trace(const WorkloopTraceSnapshot& trace, uint32_t pid, uint64_t id) {
+    std::fprintf(stderr, "[workloop-trace] trigger=enoent pid=%u id=%#llx records=%zu window=%zu capacity=%zu "
+                 "retained=[%llu,%llu) overwritten_global=%llu matching_retained=%zu truncated_window=%zu\n",
+                 pid, (unsigned long long)id, trace.count, kWorkloopTraceWindow, kWorkloopTraceCapacity,
+                 (unsigned long long)trace.retained_begin, (unsigned long long)trace.retained_end,
+                 (unsigned long long)trace.overwritten, trace.matching, trace.truncated);
+    for (size_t i = 0; i < trace.count; ++i) {
+        const auto& r = trace.records[i];
+        std::fprintf(stderr,
+            "[workloop-trace] seq=%llu call=%llu kind=%u tid=%#llx id=%#llx queue=%#llx index=%u "
+            "present=%u map=%u ident=%#llx filter=%d raw_flags=%#x raw_fflags=%#x flags=%#x fflags=%#x qos=%#x result=%d "
+            "nchanges=%d outputs=%d dynamic=%u abi=%u "
+            "notes=%d waiting=%u woken=%u owner=%#llx bound=%#llx params=%u\n",
+            (unsigned long long)r.sequence, (unsigned long long)r.call_id, unsigned(r.kind), (unsigned long long)r.tid,
+            (unsigned long long)r.id, (unsigned long long)r.queue, r.index, unsigned(r.present), unsigned(r.map_present),
+            (unsigned long long)r.ident, r.filter, r.raw_flags, r.raw_fflags, r.flags, r.fflags, r.qos, r.result,
+            r.nchanges, r.outputs, unsigned(r.dynamic), unsigned(r.abi), r.matching_notes,
+            unsigned(r.sync_waiting), unsigned(r.sync_woken),
+            (unsigned long long)r.owner, (unsigned long long)r.bound, unsigned(r.params_live));
+    }
+}
+bool matching_workloop_note(const Kqueue::Note& note, const Kevent& event) {
+    const auto& old = note.event;
+    return old.ident == event.ident && old.filter == event.filter && ((old.flags ^ event.flags) & specific) == 0 &&
+           (!(event.flags & specific) || old.udata == event.udata);
+}
+int matching_workloop_notes(const Kqueue& q, const Kevent* event) {
+    if (!event) return int(q.notes.size());
+    return int(std::count_if(q.notes.begin(), q.notes.end(), [&](const auto& note) {
+        return matching_workloop_note(note, *event);
+    }));
+}
+// Constructed before the syscall's kernel lock, hence destroyed after that
+// lock. The exit record and dump never dereference a queue or guest memory.
+struct WorkloopCallTrace {
+    WorkloopTraceContext context;
+    WorkloopTraceRecord exit;
+    explicit WorkloopCallTrace(Cpu& c, bool dynamic, EventABI abi) {
+        if (!dynamic || !workloop_trace_enabled()) return;
+        context.enabled = true; context.pid = c.proc.pid; context.id = c.x(0);
+        context.raw_flags = uint32_t(c.x(abi == EventABI::Qos ? 7 : 5));
+        exit.pid = context.pid; exit.id = context.id; exit.tid = c.thread.pthread_self();
+        exit.raw_flags = context.raw_flags; exit.nchanges = int32_t(c.x(2)); exit.outputs = int32_t(c.x(4));
+        exit.dynamic = uint8_t(dynamic); exit.abi = uint8_t(abi);
+        exit.kind = uint8_t(WorkloopTraceKind::call_enter);
+        context.call_id = record_workloop(exit);
+        // Entry's sequence+1 is the unique call id, including early errors.
+        exit.call_id = context.call_id; exit.kind = uint8_t(WorkloopTraceKind::call_exit); exit.result = -1;
+    }
+    ~WorkloopCallTrace() {
+        if (!context.enabled) return;
+        record_workloop(exit);
+        if (context.dump) dump_workloop_trace(snapshot_workloop(context.pid, context.id), context.pid, context.id);
+    }
+};
+}
+
+void trace_workloop_lifecycle(WorkloopTraceKind kind, uint32_t pid, uint64_t id,
+                              const Kqueue* queue, uint64_t tid, uint32_t index, int result) {
+    if (!workloop_trace_enabled()) return;
+    WorkloopTraceRecord record{};
+    record.kind = uint8_t(kind); record.pid = pid; record.id = id; record.tid = tid;
+    record.queue = trace_queue_token(queue); record.index = index; record.result = result;
+    if (queue) {
+        record.matching_notes = int(queue->notes.size()); record.bound = queue->bound_thread;
+        record.owner = queue->owner ? queue->owner->pthread_self() : 0; record.params_live = queue->params_live();
+    }
+    record_workloop(record);
 }
 
 int Kernel::change_note(Cpu& c, Kqueue& q, Kevent& ev, uint64_t id, bool dynamic, bool automatic_delivery,
@@ -99,7 +256,8 @@ int Kernel::change_note(Cpu& c, Kqueue& q, Kevent& ev, uint64_t id, bool dynamic
     if ((ev.flags & vanish) && (ev.flags & (add | dispatch | specific)) != (add | dispatch | specific)) return 22;
     if ((ev.filter != user_filter && ev.filter != memory_filter && ev.filter != mach_port_filter &&
          ev.filter != timer_filter && ev.filter != workloop_filter && ev.filter != signal_filter &&
-         ev.filter != filesystem_filter && ev.filter != read_filter && ev.filter != write_filter && ev.filter != vnode_filter && ev.filter != socket_filter) ||
+         ev.filter != filesystem_filter && ev.filter != read_filter && ev.filter != write_filter && ev.filter != vnode_filter && ev.filter != socket_filter &&
+         ev.filter != proc_filter) ||
         (ev.flags & ~(0x1ff | (ev.filter == mach_port_filter || ev.filter == read_filter ||
                               ev.filter == write_filter || ev.filter == vnode_filter || ev.filter == socket_filter ? vanish : 0))))
         return unsupported;
@@ -283,8 +441,11 @@ int Kernel::change_note(Cpu& c, Kqueue& q, Kevent& ev, uint64_t id, bool dynamic
     }
     if (ev.filter == vnode_filter) {
         // bsd/vfs/vfs_vnops.c::filt_vntouch. The modeled namespace posts
-        // DELETE, ATTRIB, LINK and RENAME; no supported syscall revokes a vnode.
-        if (ev.fflags & ~0x79u) return unsupported;
+        // DELETE, WRITE (kpi_vfs.c VNOP_WRITE and directory changes), EXTEND
+        // (a write that grows the file), ATTRIB, LINK and RENAME. REVOKE
+        // (0x40) follows a revoke(2) or forced unmount, neither of which
+        // exists here, so it is accepted and never posted.
+        if (ev.fflags & ~0x7fu) return unsupported;
         std::shared_ptr<VnodeWatch> watch = it == q.notes.end() ? nullptr : it->vnode_watch;
         int error = c.proc.files.watch_vnode(ev.ident, ev.fflags, watch);
         if (error) return error;
@@ -302,7 +463,7 @@ int Kernel::change_note(Cpu& c, Kqueue& q, Kevent& ev, uint64_t id, bool dynamic
     if (ev.filter == socket_filter) {
         // uipc_socket.c filt_sockattach/socktouch.
         std::shared_ptr<uint8_t> token;
-        const auto error = c.proc.files.get_socket_token(ev.ident, token);
+        const auto error = c.proc.files.get_socket_token(c.proc, ev.ident, token);
         if (error > 0) return error;
         if (!token) return 22;
         if (!c.proc.files.socket_state(ev.ident, token)) return unsupported; // a local socket
@@ -320,7 +481,9 @@ int Kernel::change_note(Cpu& c, Kqueue& q, Kevent& ev, uint64_t id, bool dynamic
     }
     if (ev.filter == read_filter || ev.filter == write_filter) {
         std::shared_ptr<uint8_t> socket_token;
-        const auto socket_error = c.proc.files.get_socket_token(ev.ident, socket_token);
+        std::shared_ptr<uint8_t> control_read_note;
+        const auto socket_error = c.proc.files.get_socket_token(c.proc, ev.ident, socket_token,
+            ev.filter == read_filter && it == q.notes.end() ? &control_read_note : nullptr);
         if (socket_error > 0) return socket_error;
         if (socket_token) {
             // uipc_socket.c filt_soread/filt_sowrite. Unknown notes remain explicit.
@@ -331,6 +494,7 @@ int Kernel::change_note(Cpu& c, Kqueue& q, Kevent& ev, uint64_t id, bool dynamic
             if (ev.filter == write_filter && !c.proc.files.socket_event(ev.ident, socket_token, true, 1)) return unsupported;
             if (it == q.notes.end()) it = q.notes.insert(q.notes.end(), {ev, false, false});
             it->socket_token = socket_token;
+            if (control_read_note) it->control_read_note = std::move(control_read_note);
             it->socket_watermark = ev.fflags & 1 ? ev.data : 0;
             it->event.fflags = it->event.xflags = 0;
             if (!automatic_delivery) it->event.qos = 0;
@@ -357,9 +521,37 @@ int Kernel::change_note(Cpu& c, Kqueue& q, Kevent& ev, uint64_t id, bool dynamic
             refresh_event_notes(q);
             return 0;
         }
-        if (ev.filter == write_filter) return unsupported;
+        // kqueue_kqfilter rejects every filter but EVFILT_READ with EINVAL.
+        if (ev.filter == write_filter) return c.proc.files.get_kqueue(int(ev.ident)) ? 22 : unsupported;
     }
     if (ev.filter == read_filter) {
+        if (auto child = c.proc.files.get_kqueue(int(ev.ident))) {
+            // xnu-10002.81.5 kern_event.c kqueue_kqfilter: a kqueue descriptor
+            // supports EVFILT_READ only, never inside itself. The ceiling
+            // protocol prevents cycles; workq/workloop parents keep no level.
+            if (child.get() == &q) return 22;
+            if (it == q.notes.end()) {
+                if (&q != workq_events_.get() && !dynamic) {
+                    if (q.level > 0 && q.level < child->level) return 22;
+                    uint16_t level = q.level == 0 ? 2 : q.level;
+                    if (level < child->level + 1) {
+                        if (child->level + 1 > 10) return 22; // MAX_NESTED_KQ
+                        level = uint16_t(child->level + 1);
+                    }
+                    q.level = level;
+                }
+                if (child->level == 0) child->level = 1;
+                child->watched = true;
+                it = q.notes.insert(q.notes.end(), {ev, false, false});
+                it->nested = child;
+                it->event.fflags = it->event.data = it->event.xflags = 0;
+                if (!automatic_delivery) it->event.qos = 0;
+            }
+            it->event.udata = ev.udata;
+            it->disabled = (ev.flags & disable) || (it->disabled && !(ev.flags & enable));
+            refresh_event_notes(q);
+            return 0;
+        }
         // xnu-10002.81.5 necp_client.c::necpop_kqfilter/necp_fd_knrtouch:
         // poll on attach and touch. On an ordinary fd only unread clients
         // qualify. Saved input NOTE_LOWAT/data are not the outgoing payload.
@@ -374,6 +566,28 @@ int Kernel::change_note(Cpu& c, Kqueue& q, Kevent& ev, uint64_t id, bool dynamic
         }
         it->event.udata = ev.udata;
         it->active = source->file->unread_count != 0;
+        it->disabled = (ev.flags & disable) || (it->disabled && !(ev.flags & enable));
+        return 0;
+    }
+    if (ev.filter == proc_filter) {
+        // xnu-10002.81.5 bsd/kern/kern_event.c filt_procattach/proctouch:
+        // NOTE_TRACK, NOTE_TRACKERR and NOTE_CHILD are ENOTSUP, a process
+        // that does not exist is ESRCH, EV_CLEAR is forced and incoming data
+        // is ignored; touch replaces the interest set. Only process exit is
+        // posted by this kernel (no fork, no exec in place); other interests
+        // and NOTE_EXITSTATUS stop here.
+        if (it == q.notes.end() && (ev.fflags & 7u)) return 45;
+        if (ev.fflags & ~note_exit) return unsupported;
+        if (it == q.notes.end()) {
+            if (ev.ident > INT32_MAX || !domain_->live_tasks.contains(uint32_t(ev.ident))) return 3;
+            it = q.notes.insert(q.notes.end(), {ev, false, false});
+            it->event.flags |= clear;
+            it->event.data = it->event.fflags = it->event.xflags = 0;
+            if (!automatic_delivery) it->event.qos = 0;
+            proc_notes_ = true;
+        }
+        it->proc_interest = ev.fflags;
+        it->event.udata = ev.udata;
         it->disabled = (ev.flags & disable) || (it->disabled && !(ev.flags & enable));
         return 0;
     }
@@ -397,8 +611,8 @@ int Kernel::change_note(Cpu& c, Kqueue& q, Kevent& ev, uint64_t id, bool dynamic
         // within the allowed coalescing window.
         const bool exists = it != q.notes.end();
         if (exists && ((ev.fflags ^ it->event.fflags) & timer_absolute)) return 22;
-        uint64_t deadline, leeway;
-        if (auto error = absolute_timer(ev, deadline, leeway)) return error;
+        uint64_t deadline, interval, leeway;
+        if (auto error = timer_parameters(ev, deadline, interval, leeway)) return error;
         if (dynamic && ev.qos && (!(ev.qos & 0x3f00) || (ev.qos & 0x22000000))) return 34;
         if (ev.fflags & timer_continuous) {
             if (!ensure_calendar_listener()) return unsupported;
@@ -410,13 +624,15 @@ int Kernel::change_note(Cpu& c, Kqueue& q, Kevent& ev, uint64_t id, bool dynamic
         }
         if (!exists) {
             it = q.notes.insert(q.notes.end(), {ev, false, false});
-            it->event.flags |= once | clear;
+            it->event.flags |= clear;
+            if (ev.fflags & timer_absolute) it->event.flags |= once;
             it->event.xflags = 0;
             if (!automatic_delivery) it->event.qos = 0;
         }
         auto& saved = it->event;
         if (dynamic && ev.qos) saved.qos = ev.qos;
         saved.data = int64_t(deadline);
+        saved.ext[0] = interval; // internal only: the delivered ext[0] is zero
         saved.udata = ev.udata;
         saved.fflags = ev.fflags;
         saved.ext[1] = leeway;
@@ -537,12 +753,34 @@ void Kernel::service_timers() {
         std::optional<uint64_t> next;
         const uint64_t now = Cpu::counter_ticks();
         fire_mk_timers(now, next);
+        // task_policy.c per-thread CPU usage monitor (process_calls.cpp).
+        if (const auto at = cpu_monitor_check_at_.load(std::memory_order_relaxed)) {
+            if (at <= now) {
+                if (auto exceeded = check_cpu_monitor(now, next)) {
+                    lock.unlock();
+                    process_.record_fault(Fault{*exceeded + " is not implemented"});
+                    process_.request_exit(134);
+                    return;
+                }
+            } else if (!next || at < *next) {
+                next = at;
+            }
+        }
+        // pthread_workqueue.c workq_schedule_delayed_thread_creation.
+        if (const auto at = workqueue_recheck_at_.load(std::memory_order_relaxed); at && at <= now)
+            recheck_workqueue();
+        if (const auto at = workqueue_recheck_at_.load(std::memory_order_relaxed); at && (!next || at < *next))
+            next = at;
         for (auto it = timer_queues_.begin(); it != timer_queues_.end();) {
             auto q = it->first.lock();
             bool armed = false, fired = false;
             if (q && !q->draining) {
                 for (auto& note : q->notes) {
-                    if (note.event.filter != timer_filter || note.active || note.deferred_delete) continue;
+                    if (note.event.filter != timer_filter || note.deferred_delete) continue;
+                    // Keep the weak queue registration while a repeating timer
+                    // awaits delivery. It needs no wake until filt_timerprocess.
+                    if (note.event.ext[0] && !(note.event.flags & once)) armed = true;
+                    if (note.active || (!note.event.data && !(note.event.fflags & timer_absolute))) continue;
                     const auto deadline = uint64_t(note.event.data);
                     if (deadline <= now) {
                         note.active = fired = true;
@@ -558,6 +796,13 @@ void Kernel::service_timers() {
                         const auto wake = deadline + std::min(slack, UINT64_MAX - deadline);
                         if (!next || wake < *next) next = wake;
                     }
+                }
+                if (fired && q->watched && !notify_event_queues() && !process_.exiting) {
+                    // A parent queue's EVFILT_READ on this kqueue became ready.
+                    lock.unlock();
+                    process_.record_fault(Fault{"EVFILT_TIMER could not schedule nested kqueue worker"});
+                    process_.request_exit(134);
+                    return;
                 }
                 if (fired) {
                     const auto id = it->second;
@@ -587,6 +832,24 @@ void Kernel::service_timers() {
             timer_cv_.wait(lock, &wake);
         }
     }
+}
+
+// kq_count: knotes on the kqueue's queue, i.e. activated, enabled and not yet
+// delivered. Callers refresh level-triggered descriptor notes first.
+static int64_t queued_events(const Kqueue& q) {
+    int64_t pending = 0;
+    for (const auto& note : q.notes)
+        if (note.active && !note.disabled && !note.sync_ipc) ++pending;
+    return pending;
+}
+
+std::pair<int64_t, int32_t> Kernel::kqueue_stat(Kqueue& q) {
+    std::lock_guard lock(mutex_);
+    refresh_event_notes(q);
+    const int64_t pending = queued_events(q);
+    // kern_event.c kqueue_stat: KQ_KEV_QOS / KQ_KEV64 / user64_kevent.
+    const int32_t block = int32_t(event_size(q.first_abi.value_or(EventABI::Legacy)));
+    return {pending, block};
 }
 
 bool Kernel::refresh_event_notes(Kqueue& q) {
@@ -628,12 +891,30 @@ bool Kernel::refresh_event_notes(Kqueue& q) {
                 if (pipe->eof) note.event.flags |= eof;
             } else if (auto source = note.read_source.lock()) {
                 if (note.active && !source->file->unread_count) { note.active = false; changed = true; }
+            } else if (auto child = note.nested.lock()) {
+                // kern_event.c filt_kqueue: active while the watched queue has
+                // queued events. Levels bound this recursion (no cycles).
+                refresh_event_notes(*child);
+                const bool ready = queued_events(*child) > 0;
+                changed |= ready != note.active;
+                note.active = ready;
             } else if (note.event.flags & vanish) {
                 changed |= !note.active;
                 note.active = note.vanished = true;
             } else {
                 q.notes.erase(current); // kern_event.c::knote_fdclose, no KN_REQVANISH
                 changed = true;
+            }
+            continue;
+        }
+        if (note.event.filter == proc_filter && !note.deferred_delete) {
+            // kern_event.c filt_proc(NOTE_EXIT) from proc_exit: the requested
+            // NOTE_EXIT, EV_EOF and EV_ONESHOT; kn_data stays 0 without
+            // NOTE_EXITSTATUS. The target left live_tasks in terminate_space.
+            if (!note.active && !domain_->live_tasks.contains(uint32_t(note.event.ident))) {
+                note.active = changed = true;
+                note.event.fflags = note.proc_interest & note_exit;
+                note.event.flags |= eof | once;
             }
             continue;
         }
@@ -662,13 +943,21 @@ bool Kernel::refresh_event_notes(Kqueue& q) {
 }
 
 void Kernel::notify_event_queues(Cpu& cpu) {
-    if (!notify_event_queues())
+    // An exiting process starts no workers; its threads are being stopped.
+    if (!notify_event_queues() && !process_.exiting)
         cpu.fault("kevent could not schedule event worker", cpu.pc() - 4, 0);
 }
 
 void Kernel::file_events_changed(Cpu& cpu) {
     std::lock_guard lock(mutex_);
     notify_event_queues(cpu);
+}
+
+void Kernel::route_events_changed(Cpu& cpu) {
+    // raw_input/sorwakeup can activate a different task's route socket.
+    std::lock_guard lock(mutex_);
+    for (const auto& [pid, task] : domain_->live_tasks)
+        if (!task->exiting && task->files.watches_routes()) task->kernel.notify_event_queues(cpu);
 }
 
 void Kernel::network_events_changed() {
@@ -739,6 +1028,11 @@ int Kernel::collect_events(Kqueue& queue, Kevent* out, int capacity, EventData& 
             output.data = pipe->bytes;
             if (pipe->eof) output.flags |= eof;
             if (output.flags & clear) current->pipe_delivered = pipe->sequence;
+        } else if (auto child = current->nested.lock()) {
+            // kern_event.c filt_kqprocess: data is the watched kq_count.
+            output.data = queued_events(*child);
+            output.fflags = 0;
+            if (!output.data) { current->active = false; continue; }
         } else if (output.filter == vnode_filter) {
             auto& pending = current->vnode_watch->pending;
             output.fflags = (output.flags & clear) ? pending.exchange(0) : pending.load();
@@ -748,14 +1042,25 @@ int Kernel::collect_events(Kqueue& queue, Kevent* out, int capacity, EventData& 
             output.data = uint32_t(posted - current->signal_seen);
             current->signal_seen = posted;
         } else if (output.filter == timer_filter) {
-            // kern_event.c filt_timerprocess: one absolute expiration,
-            // kn_fflags is zero, the internal deadline is hidden.
+            // kern_event.c filt_timerprocess: report all elapsed periods.
+            // The next deadline stays aligned to the original arm time.
             if (process_.opts.trace_kernel)
                 std::fprintf(stderr, "[timer] ident=%llu deadline=%llu delivered=%llu\n",
                     (unsigned long long)output.ident, (unsigned long long)output.data,
                     (unsigned long long)Cpu::counter_ticks());
+            const uint64_t deadline = uint64_t(output.data), interval = output.ext[0];
             output.ext[0] = output.fflags = 0;
             output.data = 1;
+            if (interval) {
+                const uint64_t now = Cpu::counter_ticks();
+                const uint64_t elapsed = now > deadline ? now - deadline : 0;
+                output.data = int64_t(1 + elapsed / interval);
+                if (!(output.flags & once)) {
+                    const uint64_t until_next = interval - elapsed % interval;
+                    current->event.data = int64_t(now + std::min(until_next, UINT64_MAX - now));
+                    timer_cv_.notify_one();
+                }
+            } else current->event.data = 0;
         } else if (output.filter == mach_port_filter) {
             if (output.flags & eof) { output.fflags = 0; output.data = 0; }
             else if (!deliver_port_event(output, data)) {
@@ -780,25 +1085,56 @@ int Kernel::collect_events(Kqueue& queue, Kevent* out, int capacity, EventData& 
 // Parking and ordinary syscalls share the same registration and copyout order.
 int Kernel::apply_changes(Cpu& c, const std::shared_ptr<Kqueue>& q, uint64_t id, bool dynamic, bool workq,
                           uint64_t changes, int nchanges, uint64_t outputs, int capacity, int& count,
-                          std::unique_lock<std::mutex>* wait_lock) {
-    const bool legacy = q->legacy_abi.value_or(false);
-    const size_t stride = legacy ? sizeof(LegacyEvent) : sizeof(Kevent);
+                          std::unique_lock<std::mutex>* wait_lock, EventABI abi, WorkloopTraceContext* trace) {
+    const size_t stride = event_size(abi);
     for (int i = 0; i < nchanges; ++i) {
         Kevent ev{};
         const auto address = changes + uint64_t(i) * stride;
-        if (legacy) {
-            const auto rec = c.proc.mem.load<LegacyEvent>(address);
-            if (!rec) return 14;
-            ev.ident = rec->ident; ev.filter = rec->filter; ev.flags = rec->flags;
-            ev.fflags = rec->fflags; ev.data = rec->data; ev.udata = rec->udata;
+        if (abi != EventABI::Qos) {
+            WideEvent record{};
+            if (!c.proc.mem.read(address, &record, stride)) return 14;
+            const auto& rec = record.base;
+            ev.ident = rec.ident; ev.filter = rec.filter; ev.flags = rec.flags;
+            ev.fflags = rec.fflags; ev.data = rec.data; ev.udata = rec.udata;
+            ev.ext[0] = record.ext[0]; ev.ext[1] = record.ext[1];
         } else if (!c.proc.mem.read(address, &ev, sizeof ev)) return 14;
+        const uint32_t raw_flags = ev.flags;
+        const uint32_t raw_fflags = ev.fflags;
+        const bool trace_change = dynamic && ev.filter == workloop_filter && workloop_trace_enabled();
         if (c.proc.opts.trace_kernel)
             std::fprintf(stderr, "[kevent] id=%llx ident=%llx filter=%d flags=%#x fflags=%#x qos=%#x data=%lld\n",
                          (unsigned long long)id, (unsigned long long)ev.ident, int(ev.filter),
                          unsigned(ev.flags), ev.fflags, unsigned(ev.qos), (long long)ev.data);
         ev.flags &= ~0xf000; // kevent_modern_copyin: strip EV_SYSFLAGS
+        std::shared_ptr<Kqueue::SyncWait> previous_wait;
+        if (trace_change) {
+            const auto old = std::find_if(q->notes.begin(), q->notes.end(), [&](const auto& note) {
+                return matching_workloop_note(note, ev);
+            });
+            if (old != q->notes.end()) previous_wait = old->sync;
+        }
         std::shared_ptr<Kqueue::SyncWait> wait;
         int error = change_note(c, *q, ev, id, dynamic, dynamic || workq, wait);
+        if (trace_change) {
+            const int notes_after = matching_workloop_notes(*q, &ev);
+            WorkloopTraceRecord record{};
+            record.id = id; record.queue = trace_queue_token(q.get()); record.pid = c.proc.pid;
+            record.tid = c.thread.pthread_self(); record.index = uint32_t(i);
+            record.call_id = trace ? trace->call_id : 0;
+            record.ident = ev.ident; record.filter = ev.filter; record.flags = ev.flags;
+            record.fflags = ev.fflags; record.raw_flags = raw_flags; record.raw_fflags = raw_fflags;
+            record.qos = uint32_t(ev.qos); record.result = error; record.nchanges = nchanges; record.outputs = capacity;
+            record.matching_notes = notes_after; record.present = notes_after != 0;
+            record.kind = uint8_t(WorkloopTraceKind::change);
+            record.owner = q->owner ? q->owner->pthread_self() : 0; record.bound = q->bound_thread;
+            record.params_live = q->params_live();
+            const auto mapped = workloops_.find(id);
+            record.map_present = mapped != workloops_.end() && mapped->second == q;
+            const auto& traced_wait = wait ? wait : previous_wait;
+            if (traced_wait) { record.sync_waiting = traced_wait->waiting; record.sync_woken = traced_wait->woken; }
+            record_workloop(record);
+        }
+        if (trace_change && trace && error == 2) trace->dump = true;
         if (error == unsupported) {
             c.fault("kevent filter " + std::to_string(ev.filter) + " flags " + std::to_string(ev.flags)
                     + " fflags " + std::to_string(ev.fflags) + " is not implemented", c.pc() - 4, 0);
@@ -809,15 +1145,41 @@ int Kernel::apply_changes(Cpu& c, const std::shared_ptr<Kqueue>& q, uint64_t id,
             c.fault("kevent_qos could not schedule workqueue worker", c.pc() - 4, 0);
             return -1;
         }
+        auto erase_workloop = [&] {
+            if (!workloops_.erase(id) || !workloop_trace_enabled()) return;
+            WorkloopTraceRecord record{};
+            record.id = id; record.queue = trace_queue_token(q.get()); record.pid = c.proc.pid;
+            record.tid = c.thread.pthread_self(); record.index = uint32_t(i);
+            record.call_id = trace ? trace->call_id : 0;
+            record.kind = uint8_t(WorkloopTraceKind::map_erase);
+            record.owner = q->owner ? q->owner->pthread_self() : 0;
+            record_workloop(record);
+        };
         if (dynamic) {
             // A registered knote retains its workloop; the syscall drops its
             // lookup reference on return. A bare lookup has no lasting ref.
             if (!redrive_workloop(c.proc, id, *q)) {
-                c.fault("kevent_id could not provision a bound workloop worker", c.pc() - 4, id);
+                c.fault(workqueue_open ? "kevent_id could not create a bound workloop worker (" + worker_error_ + ")"
+                                       : "kevent_id armed a workloop before workq_open", c.pc() - 4, id);
                 return -1;
             }
-            if (q->notes.empty() && !q->bound_thread && !q->params_live()) workloops_.erase(id);
-            else workloops_[id] = q;
+            if (!q->workloop_in_use()) {
+                erase_workloop();
+            } else {
+                const bool inserted = !workloops_.contains(id);
+                workloops_[id] = q;
+                if (inserted && workloop_trace_enabled()) {
+                    WorkloopTraceRecord record{};
+                    record.id = id; record.queue = trace_queue_token(q.get()); record.pid = c.proc.pid;
+                    record.tid = c.thread.pthread_self(); record.index = uint32_t(i);
+                    record.call_id = trace ? trace->call_id : 0;
+                    record.kind = uint8_t(WorkloopTraceKind::map_insert); record.result = 0;
+                    record.matching_notes = int(q->notes.size()); record.present = 1; record.map_present = 1;
+                    record.bound = q->bound_thread; record.owner = q->owner ? q->owner->pthread_self() : 0;
+                    record.params_live = q->params_live();
+                    record_workloop(record);
+                }
+            }
         }
         if (!error && ev.filter == timer_filter) {
             timer_queues_[q] = dynamic ? id : 0;
@@ -828,43 +1190,98 @@ int Kernel::apply_changes(Cpu& c, const std::shared_ptr<Kqueue>& q, uint64_t id,
             // xnu-10002.81.5 kern_event.c kevent_internal, FILTER_REGISTER_WAIT:
             // last change, space for an error receipt, ordinary workloop syscall.
             // Retain the wait state across deletion/re-creation of the same name.
-            if (!wait_lock || i + 1 != nchanges || count >= capacity) error = 45;
-            else {
+            if (!wait_lock || i + 1 != nchanges || count >= capacity) {
+                error = 45;
+                wait.reset();
+            } else {
                 wait->waiting = true;
+                ++q->active_sync_waits;
+                if (trace_change) {
+                    WorkloopTraceRecord record{};
+                    record.id = id; record.queue = trace_queue_token(q.get()); record.pid = c.proc.pid;
+                    record.tid = c.thread.pthread_self(); record.index = uint32_t(i);
+                    record.call_id = trace ? trace->call_id : 0;
+                    record.ident = ev.ident; record.filter = ev.filter; record.flags = ev.flags;
+                    record.fflags = ev.fflags; record.raw_flags = raw_flags; record.raw_fflags = raw_fflags;
+                    record.qos = uint32_t(ev.qos); record.nchanges = nchanges; record.outputs = capacity;
+                    record.kind = uint8_t(WorkloopTraceKind::wait_begin);
+                    record.matching_notes = matching_workloop_notes(*q, &ev);
+                    record.present = record.matching_notes != 0;
+                    const auto mapped = workloops_.find(id);
+                    record.map_present = mapped != workloops_.end() && mapped->second == q;
+                    record.sync_waiting = 1; record.sync_woken = wait->woken;
+                    record.owner = q->owner ? q->owner->pthread_self() : 0;
+                    record.bound = q->bound_thread; record.params_live = q->params_live();
+                    record_workloop(record);
+                }
                 cv_.wait(*wait_lock, [&] { return wait->woken || c.proc.exiting; });
                 wait->waiting = false;
                 if (!wait->woken) error = 4; // filt_wlwait_continue: EINTR
+                if (trace_change) {
+                    WorkloopTraceRecord record{};
+                    record.id = id; record.queue = trace_queue_token(q.get()); record.pid = c.proc.pid;
+                    record.tid = c.thread.pthread_self(); record.index = uint32_t(i);
+                    record.call_id = trace ? trace->call_id : 0;
+                    record.ident = ev.ident; record.filter = ev.filter; record.flags = ev.flags;
+                    record.fflags = ev.fflags; record.raw_flags = raw_flags; record.raw_fflags = raw_fflags;
+                    record.qos = uint32_t(ev.qos); record.result = error; record.nchanges = nchanges; record.outputs = capacity;
+                    record.kind = uint8_t(WorkloopTraceKind::wait_end);
+                    record.matching_notes = matching_workloop_notes(*q, &ev);
+                    record.present = record.matching_notes != 0;
+                    const auto mapped = workloops_.find(id);
+                    record.map_present = mapped != workloops_.end() && mapped->second == q;
+                    record.sync_waiting = 0; record.sync_woken = wait->woken;
+                    record.owner = q->owner ? q->owner->pthread_self() : 0;
+                    record.bound = q->bound_thread; record.params_live = q->params_live();
+                    record_workloop(record);
+                }
             }
         }
         if (count < capacity && (error || (ev.flags & receipt))) {
             ev.flags |= ev_error;
             ev.data = error;
-            if (!write_event(c.proc.mem, outputs + uint64_t(count)*stride, ev, legacy)) return 14;
-            ++count;
-        } else if (error) return error;
+            if (write_event(c.proc.mem, outputs + uint64_t(count)*stride, ev, abi)) {
+                ++count;
+                error = 0; // reported in the receipt
+            } else error = 14;
+        }
+        if (wait) {
+            // kern_event.c::kevent_register_wait_return releases the lookup
+            // reference after copyout, including its EFAULT path.
+            --q->active_sync_waits;
+            if (!q->workloop_in_use()) erase_workloop();
+        }
+        if (error) return error;
     }
     return 0;
 }
 
-bool Kernel::kevent(Cpu& c, bool dynamic, bool legacy) {
+bool Kernel::kevent(Cpu& c, bool dynamic, EventABI abi) {
+    WorkloopCallTrace call_trace(c, dynamic, abi);
+    const bool legacy = abi != EventABI::Qos;
     // xnu-10002.81.5 bsd/kern/kern_event.c kevent_qos, kevent_id,
     // kevent_get_kqfile/kqwq, kqworkloop_get_or_create and kevent_internal.
     auto reply = [&](int error, int count = 0) {
+        call_trace.exit.result = error;
+        call_trace.exit.outputs = count;
         c.set_x(0, error ? error : count);
         c.set_pstate(error ? c.pstate() | (1u << 29) : c.pstate() & ~(1u << 29));
         return true;
     };
     constexpr uint32_t workq = 0x20, workloop = 0x400, must_exist = 0x20000, must_create = 0x40000;
-    uint32_t flags = legacy ? 0 : uint32_t(c.x(7)) & (1 | 2 | 8 | workq | workloop | must_exist | must_create);
+    // kern_event.c kevent64 -> kevent_legacy_internal: flags in x5, timeout in x6.
+    const uint32_t flags = abi == EventABI::Legacy ? 0 : uint32_t(c.x(legacy ? 5 : 7)) &
+                           (1 | 2 | 8 | workq | workloop | must_exist | must_create);
     const int outputs = int32_t(c.x(4));
     const bool scan = outputs > 0 && !(flags & 2);
     if (dynamic ? (flags & (workq | workloop)) != workloop :
                   (flags & (workloop | must_exist | must_create)) != 0) return reply(22);
     std::optional<std::chrono::steady_clock::time_point> deadline;
-    if (legacy && c.x(5)) {
+    const uint64_t timeout = legacy ? c.x(abi == EventABI::Wide ? 6 : 5) : 0;
+    if (timeout && !(flags & 1)) {
         // kevent_legacy_get_deadline -> kern_time.c::timespec_is_valid.
         // The upper nanosecond bound is inclusive in this XNU release.
-        const auto ts = c.proc.mem.load<std::array<int64_t,2>>(c.x(5));
+        const auto ts = c.proc.mem.load<std::array<int64_t,2>>(timeout);
         if (!ts) return reply(14);
         const auto [sec,nsec] = *ts;
         if (sec < 0 || sec > INT32_MAX || nsec < 0 || nsec > 1000000000) return reply(22);
@@ -885,15 +1302,35 @@ bool Kernel::kevent(Cpu& c, bool dynamic, bool legacy) {
     }
     std::unique_lock lock(mutex_);
     if (q) {
-        if (q->legacy_abi && *q->legacy_abi != legacy) return reply(22);
-        q->legacy_abi = legacy;
+        if (!q->first_abi) q->first_abi = abi;
+        if ((*q->first_abi == EventABI::Legacy) != (abi == EventABI::Legacy)) return reply(22);
     }
     if (dynamic) {
         if (scan && (!c.thread.bound_workloop || c.thread.bound_workloop != id)) return reply(18);
         if (!id || id == UINT64_MAX) return reply(22);
         auto it = workloops_.find(id);
         if (it != workloops_.end() && (flags & must_create)) return reply(17);
-        if (it == workloops_.end() && (flags & must_exist)) return reply(2);
+        if (it == workloops_.end() && (flags & must_exist)) {
+            if (call_trace.context.enabled) {
+                WorkloopTraceRecord lookup{};
+                lookup.id = id; lookup.pid = c.proc.pid; lookup.tid = c.thread.pthread_self();
+                lookup.flags = flags; lookup.kind = uint8_t(WorkloopTraceKind::lookup);
+                lookup.raw_flags = call_trace.context.raw_flags; lookup.call_id = call_trace.context.call_id;
+                lookup.result = 2; lookup.present = 0;
+                record_workloop(lookup);
+                call_trace.context.dump = true;
+            }
+            return reply(2);
+        }
+        if (workloop_trace_enabled() && (flags & (must_exist | must_create))) {
+            WorkloopTraceRecord lookup{};
+            lookup.id = id; lookup.pid = c.proc.pid; lookup.tid = c.thread.pthread_self();
+            lookup.flags = flags; lookup.kind = uint8_t(WorkloopTraceKind::lookup);
+            lookup.raw_flags = call_trace.context.raw_flags; lookup.call_id = call_trace.context.call_id;
+            lookup.result = 0; lookup.present = it != workloops_.end();
+            if (it != workloops_.end()) lookup.queue = trace_queue_token(it->second.get());
+            record_workloop(lookup);
+        }
         q = it != workloops_.end() ? it->second : std::make_shared<Kqueue>();
     } else if (flags & workq) {
         if (scan && !c.thread.bound_bucket) return reply(22);
@@ -902,8 +1339,10 @@ bool Kernel::kevent(Cpu& c, bool dynamic, bool legacy) {
     }
     int count = 0;
     const int err = apply_changes(c, q, id, dynamic, flags & workq, c.x(1), int32_t(c.x(2)), c.x(3), outputs, count,
-                                  dynamic && (flags & 2) ? &lock : nullptr);
+                                  dynamic && (flags & 2) ? &lock : nullptr, abi,
+                                  call_trace.context.enabled ? &call_trace.context : nullptr);
     if (err < 0) return true; // unsupported operation already faulted
+    if (q->watched && c.x(2)) notify_event_queues(c); // parents watching this kqueue
     if (err) return reply(err);
     if (!scan || count) return reply(0, count);
     auto ready = [&] {
@@ -921,16 +1360,22 @@ bool Kernel::kevent(Cpu& c, bool dynamic, bool legacy) {
     const int capacity = int(std::min<size_t>(outputs, q->notes.size()));
     const size_t available = std::count_if(q->notes.begin(), q->notes.end(),
                               [](const auto& n) { return n.active && !n.disabled; });
-    const size_t stride = legacy ? sizeof(LegacyEvent) : sizeof(Kevent);
+    const size_t stride = event_size(abi);
     const size_t bytes = std::min<size_t>(available, capacity) * stride;
     if (bytes && !c.proc.mem.check(c.x(3), bytes, kProtWrite)) return reply(14);
     std::vector<Kevent> events(std::min<size_t>(available, capacity));
     count = collect_events(*q, events.data(), int(events.size()), data, (flags & workq) ? c.thread.bound_bucket : 0);
     if (legacy) {
         for (int i = 0; i < count; ++i)
-            if (!write_event(c.proc.mem, c.x(3) + size_t(i)*stride, events[i], true)) return reply(14);
+            if (!write_event(c.proc.mem, c.x(3) + size_t(i)*stride, events[i], abi)) return reply(14);
     } else if (count && !c.proc.mem.write(c.x(3), events.data(), size_t(count) * sizeof(Kevent))) return reply(14);
     if (data.remaining != original_size && !c.proc.mem.store<uint64_t>(c.x(6), data.remaining)) return reply(14);
     return reply(0, count);
+}
+std::optional<Kernel::TaskExecutable> Kernel::live_task_executable(uint32_t pid) {
+    std::lock_guard lock(mutex_);
+    const auto live = domain_->live_tasks.find(pid);
+    if (live == domain_->live_tasks.end() || live->second->exiting) return std::nullopt;
+    return TaskExecutable{live->second->unique_id, live->second->executable_uuid};
 }
 }

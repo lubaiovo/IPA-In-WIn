@@ -16,6 +16,7 @@ struct ExecInput {
     std::vector<std::string> environment;
     std::vector<std::string> insert_libraries; // bundle-relative paths, loaded by the original dyld
     std::vector<std::string> mach_services; // host job's ordinary MachServices entries
+    std::vector<std::string> system_services; // a LaunchDaemon's MachServices, in the system domain
     std::string static_trust_cache;
     std::string cryptex_trust_cache;
 };

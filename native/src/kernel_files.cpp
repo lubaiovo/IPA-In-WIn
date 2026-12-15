@@ -1,4 +1,5 @@
 #include "kernel_files.h"
+#include "multipath.h"
 #include "file_page.h"
 #include "guest_process.h"
 #include "layout.h"
@@ -53,6 +54,30 @@ bool below_path(std::string_view path, std::string_view parent) {
     return path.size() > parent.size() && path.starts_with(parent) && path[parent.size()] == '/';
 }
 constexpr std::string_view cache_directory = "/System/Library/Caches/com.apple.dyld/";
+// 21D61 APFS apfs_vnop_setattr, access/modify blocks at 0xfffffff02a1e9488
+// and 0xfffffff02a1e9558: reduce nanoseconds, checked add/multiply/add, and
+// saturate to a signed 64-bit nanosecond timestamp on overflow. The getattr
+// helper at 0xfffffff02a27ce9c splits it with signed division/remainder.
+// See docs/analysis/filesystem-time-plan.md for the matching binary evidence.
+std::array<int64_t, 2> apfs_file_time(int64_t seconds, int64_t nanoseconds) {
+    constexpr int64_t scale = 1000000000;
+    constexpr auto lo = INT64_MIN, hi = INT64_MAX;
+    const int64_t quotient = nanoseconds / scale, remainder = nanoseconds % scale;
+    const int64_t limit = seconds <= 0 ? lo : hi;
+    int64_t total = limit;
+    if (!((quotient > 0 && seconds > hi - quotient) ||
+          (quotient < 0 && seconds < lo - quotient))) {
+        const int64_t adjusted = seconds + quotient;
+        if (adjusted >= lo / scale && adjusted <= hi / scale) {
+            const int64_t base = adjusted * scale;
+            if (!((remainder > 0 && base > hi - remainder) ||
+                  (remainder < 0 && base < lo - remainder)))
+                total = base + remainder;
+        }
+    }
+    return {total / scale, total % scale};
+}
+
 std::string cache_path(const DyldCache::File& file) {
     const auto name = file.path.filename().u8string();
     return std::string(cache_directory).append(reinterpret_cast<const char*>(name.data()), name.size());
@@ -108,23 +133,36 @@ std::optional<VolumeSpace> data_volume_space(const std::filesystem::path& direct
     return VolumeSpace{uint64_t(total) * page, uint64_t(free) * page};
 #endif
 }
+// The statfs identity of a mount: f_type (vfs_typenum), f_iosize,
+// f_mntonname and f_mntfromname, as getfsstat reports them.
+struct VolumeIdentity { uint32_t type, io_size; const char* mount_point; const char* mounted_from; };
 std::vector<uint8_t> volume_attributes(uint32_t device, uint32_t flags, const uint32_t* attrs,
-                                       uint64_t options, uint64_t capacity, const std::optional<VolumeSpace>& space) {
+                                       uint64_t options, uint64_t capacity, const std::optional<VolumeSpace>& space,
+                                       const VolumeIdentity& identity) {
     constexpr uint32_t returned = 0x80000000, birth_time = 0x200;
-    constexpr uint32_t vol_size = 4, vol_free = 8, vol_available = 0x10, vol_used = 0x800000;
-    constexpr uint32_t vol_name = 0x2000, mountflags = 0x4000, caps = 0x20000, uuid = 0x40000, attr_info = 0x40000000;
+    constexpr uint32_t fs_type = 1, vol_size = 4, vol_free = 8, vol_available = 0x10, vol_used = 0x800000, io_block = 0x80;
+    constexpr uint32_t mount_point = 0x1000, vol_name = 0x2000, mountflags = 0x4000, mounted_device = 0x8000;
+    constexpr uint32_t caps = 0x20000, uuid = 0x40000, attr_info = 0x40000000;
+    constexpr uint32_t packed = fs_type | io_block | mount_point | mountflags | mounted_device | caps | attr_info;
     const uint32_t common = attrs[1], volume = attrs[2];
     if (!volume || (common & ~(returned | birth_time | 6u)) ||
-        (volume & ~(0x80000000u | (space ? vol_size | vol_free | vol_available | vol_used : 0) | vol_name | mountflags | caps | uuid | attr_info)) ||
+        (volume & ~(0x80000000u | (space ? vol_size | vol_free | vol_available | vol_used : 0) | packed | vol_name | uuid)) ||
         attrs[3] || attrs[4] || attrs[5] || (options & ~0xdu)) return {};
     const bool with_mask = (common & returned) != 0;
     const bool pack_invalid = (options & 8) != 0;
-    std::array<uint32_t, 5> actual{common & (returned | 6u), volume & (vol_size | vol_free | vol_available | vol_used | mountflags | caps | attr_info)};
+    std::array<uint32_t, 5> actual{common & (returned | 6u), volume & (vol_size | vol_free | vol_available | vol_used | packed)};
     std::vector<uint8_t> out(4);
     auto append = [&](const auto& value) {
         const size_t start = out.size();
         out.resize(start + sizeof value);
         std::memcpy(out.data() + start, &value, sizeof value);
+    };
+    // attrlist_pack_string: an attrreference in the fixed section, the
+    // string in the variable section in packing order.
+    std::vector<std::pair<size_t, std::string>> strings;
+    auto reference = [&](std::string text) {
+        strings.emplace_back(out.size(), std::move(text));
+        append(uint64_t(0));
     };
     if (with_mask) append(actual);
     if (common & 2) append(device);
@@ -135,14 +173,21 @@ std::vector<uint8_t> volume_attributes(uint32_t device, uint32_t flags, const ui
         else omitted += width;
     };
     if (common & birth_time) unavailable(16);
-    // getvolattrlist writes the space attributes in this order, before the name.
+    // getvolattrlist packs the volume attributes in bit order.
+    if (volume & fs_type) append(identity.type);
     if (volume & vol_size) append(space->size);
     if (volume & vol_free) append(space->free);
     if (volume & vol_available) append(space->free);
     if (volume & vol_used) append(space->size - space->free);
-    const size_t name_offset = out.size();
-    if (volume & vol_name) unavailable(8);
+    if (volume & io_block) append(identity.io_size);
+    if (volume & mount_point) reference(identity.mount_point);
+    // No label: f_vol_name is the empty string allocated by getvolattrlist.
+    if (volume & vol_name) {
+        if (pack_invalid) reference("");
+        else omitted += 8;
+    }
     if (volume & mountflags) append(flags); // getvolattrlist packs uint32_t mnt_flag here
+    if (volume & mounted_device) reference(identity.mounted_from);
     if (volume & caps) {
         // getvolattrlist supplies ATTRLIST and USERACCESS, marks EXTENDED_SECURITY
         // known but absent, and validates NO_IMMUTABLE_FILES and NO_PERMISSIONS.
@@ -153,13 +198,14 @@ std::vector<uint8_t> volume_attributes(uint32_t device, uint32_t flags, const ui
         // xnu VFS_DFLT_ATTR_{CMN,VOL,DIR,FILE,CMN_EXT}, followed by nativeattr.
         append(std::array<uint32_t, 10>{0xc63fcdbf, 0x7013d0ff, 5, 0x362f, 0x3f8});
     }
-    // getvolattrlist calculates fixedsize before removing unsupported fields.
+    // getvolattrlist calculates fixedsize before removing unsupported fields;
+    // the variable section starts after it.
     out.resize(out.size() + omitted);
-    if (pack_invalid && (volume & vol_name)) {
-        // attrlist_pack_string on f_vol_name's allocated empty string.
-        const uint32_t reference[] = {uint32_t(out.size() - name_offset), 1};
-        std::memcpy(out.data() + name_offset, reference, sizeof reference);
-        out.resize(out.size() + 4);
+    for (const auto& [at, text] : strings) {
+        const uint32_t fields[] = {uint32_t(out.size() - at), uint32_t(text.size() + 1)};
+        std::memcpy(out.data() + at, fields, sizeof fields);
+        out.insert(out.end(), text.begin(), text.end());
+        out.resize((out.size() + 1 + 3) & ~size_t(3));
     }
     const uint32_t length = uint32_t(options & 4 ? out.size() : std::min<uint64_t>(capacity, out.size()));
     std::memcpy(out.data(), &length, 4);
@@ -189,10 +235,31 @@ struct DataDirectory { const char* path; uint32_t mode, uid; };
 constexpr uint32_t data_device = 2; // virtual data volume; root has fsid 1
 constexpr DataDirectory kDataVolume[] = {
     {"/private/var", 0755, 0},
+    // 21D61 ContainerManagerCommon 0x1d24a1b50..1bd0 creates this as
+    // root with 0755. Only its Bundle child is on the read-only mount.
+    {"/private/var/containers", 0755, 0},
     {"/private/var/mobile", 0755, 501},
     {"/private/var/mobile/Library", 0755, 501},
     {"/private/var/mobile/Library/Caches", 0755, 501},
     {"/private/var/mobile/Library/Preferences", 0755, 501},
+    // mobile's TMPDIR (passwd home + /tmp, as launchd sets it): a daemon
+    // running as mobile (geod) downloads into it. Mode as the home; not yet
+    // compared with a device listing.
+    {"/private/var/mobile/tmp", 0755, 501},
+    // root's passwd home: containermanagerd (root) stops with
+    // USER_HOME_DIRECTORY_MISSING without it. Mode as /private/var; not yet
+    // compared with a device listing.
+    {"/private/var/root", 0755, 0},
+    // _installd (33:33), the --bundle-container-owner of containermanagerd,
+    // whose passwd home it checks at start.
+    {"/private/var/installd", 0755, 33},
+    // trustd (_trustd, 282:282) keeps its trust settings, OTA PKI assets
+    // and exception counters under /private/var/protected/trustd
+    // (SecCopyURLForFileInParameterizedKeychainDirectory) and cannot create
+    // it below root's /private/var/protected. Modes as /private/var; not yet
+    // compared with a device listing.
+    {"/private/var/protected", 0755, 0},
+    {"/private/var/protected/trustd", 0755, 282},
     {"/private/var/tmp", 01777, 0},
 };
 }
@@ -215,15 +282,26 @@ void KernelFiles::Node::mark_modified() {
 // getattrlist_setupvattr, attr_pack_common/dir/file/common_extended,
 // attrlist_pack_string and getattrlist_pack. Variable data follows the full
 // requested fixed-size region even when unavailable attributes are omitted.
-uint32_t KernelFiles::user_access(const Node& n) {
-    // vnode_authorize on the writable data volume: owner bits for the mobile
-    // uid (501), otherwise the "other" bits. Nothing can write the other mounts.
-    if (n.data_volume || n.random_device) return (n.uid == 501 ? n.mode >> 6 : n.mode) & 7;
-    return n.directory ? 5 : 4;
+uint32_t KernelFiles::access_bits(const Process& p, const Node& n) {
+    // xnu-10002.81.5 bsd/vfs/vfs_subr.c vnode_authorize_posix: the owner
+    // bits when the vnode's uid is the caller's euid, else the group bits
+    // when its gid is the caller's egid, else the other bits. The superuser
+    // (vnode_authorize_callback_int, kauth_cred_issuser) may read and write
+    // anything, and execute a file only with some execute bit (a directory
+    // can always be searched).
+    const uint32_t mode = n.posix_mode() & 0777;
+    if (p.euid() == 0) return 6 | (n.directory || (mode & 0111) ? 1 : 0);
+    return (n.uid == p.euid() ? mode >> 6 : p.group_member(n.gid) ? mode >> 3 : mode) & 7;
 }
 
-std::vector<uint8_t> KernelFiles::vnode_attributes(const Node& n, const uint32_t* a, uint64_t options,
-                                                  uint64_t capacity) const {
+uint32_t KernelFiles::user_access(const Process& p, const Node& n) {
+    // Nothing can write the mounts other than the data volume (EROFS).
+    const uint32_t bits = access_bits(p, n);
+    return n.data_volume || n.random_device ? bits : bits & 5;
+}
+
+std::vector<uint8_t> KernelFiles::vnode_attributes(const Process& p, const Node& n, const uint32_t* a, uint64_t options,
+                                                  uint64_t capacity) {
     constexpr uint32_t returned = 0x80000000;
     constexpr uint32_t entry_error = 0x20000000; // ATTR_CMN_ERROR, bsd/sys/attr.h
     const bool with_bitmap = (a[1] & returned) != 0;
@@ -243,7 +321,7 @@ std::vector<uint8_t> KernelFiles::vnode_attributes(const Node& n, const uint32_t
     const bool pack_invalid = options & 8;
     if (pack_invalid && !with_bitmap) return {};
     if (a[2] || (a[1] & ~(0xdf3f9e2fu | finder_info | entry_error)) ||
-        (dir_attrs & ~5u) || (file_attrs & ~0x362fu) || (a[5] & ~0x240u) ||
+        (dir_attrs & ~7u) || (file_attrs & ~0x362fu) || (a[5] & ~0x370u) ||
         (options & ~0x2dull) || (a[5] && !(options & 0x20))) return {};
     std::array<uint32_t, 5> actual{returned};
     std::vector<uint8_t> out(sizeof(uint32_t) + (with_bitmap ? sizeof actual : 0));
@@ -305,10 +383,22 @@ std::vector<uint8_t> KernelFiles::vnode_attributes(const Node& n, const uint32_t
     // values when RETURNED_ATTRS is requested without PACK_INVAL_ATTRS.
     if (a[1] & 0x80000) unavailable(4);
     if (a[1] & 0x100000) unavailable(4);
-    field(0, 0x200000, user_access(n)); // attr_pack_common ATTR_CMN_USERACCESS
+    field(0, 0x200000, user_access(p, n)); // attr_pack_common ATTR_CMN_USERACCESS
     if (a[1] & 0x1000000) unavailable(16);
     field(0, 0x2000000, n.inode);
-    if (a[1] & 0x4000000) return {}; // parent identity needs its resolved vnode
+    if ((a[1] & 0x4000000) && n.path == "/") {
+        // vfs_attrlist.c vattr_get_alt_data / getattrlist_fixupattrs:
+        // our namespace root has neither va_parentid nor a cached v_parent.
+        unavailable(8);
+    } else if (a[1] & 0x4000000) {
+        // ATTR_CMN_PARENTID: file ID of the directory that holds the name.
+        const auto parent = n.path.substr(0, std::max<size_t>(1, n.path.rfind('/')));
+        uint64_t id = 0;
+        if (const auto it = nodes_.find(parent); it != nodes_.end() && it->second->inode) id = it->second->inode;
+        else if (const auto known = inode_numbers_.find(parent); known != inode_numbers_.end()) id = known->second;
+        else return {};
+        field(0, 0x4000000, id);
+    }
     string_field(0x8000000, n.path);
     if (a[1] & 0x10000000) unavailable(16); // ATTR_CMN_ADDEDTIME
     if (a[1] & protection_class) {
@@ -317,9 +407,12 @@ std::vector<uint8_t> KernelFiles::vnode_attributes(const Node& n, const uint32_t
     }
     if (n.directory) {
         field(2, 1, uint32_t(1));
+        // vfs_attrlist.c attr_pack_dir: ATTR_DIR_ENTRYCOUNT is va_nchildren
+        // (sys/vnode.h), before the synthetic dot entries of getdirentries.
+        if (dir_attrs & 2) field(2, 2, uint32_t(directory_children(p, n.path).size()));
         field(2, 4, uint32_t(n.path == "/" || n.path == "/System/Library/Caches/com.apple.dyld"));
     } else {
-        field(3, 1, uint32_t(1));
+        field(3, 1, uint32_t(n.links)); // ATTR_FILE_LINKCOUNT
         const auto length = n.data_length();
         // vfs_attrlist.c::attr_pack_file. The same allocation and I/O size
         // are reported by fstat. Our regular files have no device number.
@@ -342,7 +435,18 @@ std::vector<uint8_t> KernelFiles::vnode_attributes(const Node& n, const uint32_t
         field(3, 0x1000, resource_length); // ATTR_FILE_RSRCLENGTH
         field(3, 0x2000, resource_allocation); // ATTR_FILE_RSRCALLOCSIZE
     }
+    // attr_pack_common_extended, in its order. ATTR_CMNEXT_LINKID: these
+    // mounts have no va_linkid, so it is va_fileid.
+    field(4, 0x10, uint64_t(n.inode));
+    if (a[5] & 0x20) {
+        // vfs_attrlist.c ATTR_CMNEXT_NOFIRMLINKPATH: build_path with
+        // BUILDPATH_NO_FIRMLINK. iOS has no firmlinks, so it is the path (as
+        // F_GETPATH_NOFIRMLINK below), packed in the variable data after the name.
+        strings.push_back({out.size(), n.path});
+        field(4, 0x20, uint64_t(0));
+    }
     field(4, 0x40, n.device);
+    if (a[5] & 0x100) unavailable(8); // ATTR_CMNEXT_CLONEID: no va_clone_id (no clones)
     if (a[5] & 0x200) unavailable(8); // va_extflags is unavailable on this mount
     out.resize(out.size() + unused);
     for (const auto& s : strings) {
@@ -360,6 +464,23 @@ std::vector<uint8_t> KernelFiles::vnode_attributes(const Node& n, const uint32_t
 
 void KernelFiles::add_file(std::string path, std::vector<uint8_t> bytes, const VerifiedCode* signature,
                            uint64_t slice_offset) {
+    std::lock_guard lock(mutex_);
+    add_node(std::move(path), std::move(bytes), signature, slice_offset);
+}
+
+bool KernelFiles::has_file(const std::string& path) {
+    std::lock_guard lock(mutex_);
+    return nodes_.contains(path);
+}
+
+bool KernelFiles::install_system_files(const std::function<bool()>& install) {
+    std::lock_guard lock(namespace_->system_mutex);
+    if (!namespace_->system_files) namespace_->system_files = install();
+    return *namespace_->system_files;
+}
+
+void KernelFiles::add_node(std::string path, std::vector<uint8_t> bytes, const VerifiedCode* signature,
+                           uint64_t slice_offset) {
     auto node = std::make_shared<Node>();
     node->path = normalize(path);
     node->bytes = std::move(bytes);
@@ -374,8 +495,9 @@ void KernelFiles::add_file(std::string path, std::vector<uint8_t> bytes, const V
 }
 
 bool KernelFiles::add_system_symlink(const std::string& path, std::string target) {
+    std::lock_guard lock(mutex_);
     if (nodes_.contains(path) || normalize(path) != path) return false;
-    add_file(path, {});
+    add_node(path, {});
     auto& node = *nodes_.at(path);
     node.symlink = true;
     node.link = std::move(target);
@@ -384,6 +506,7 @@ bool KernelFiles::add_system_symlink(const std::string& path, std::string target
 }
 
 bool KernelFiles::set_system_file_mode(const std::string& path, uint32_t mode, uint32_t owner, uint32_t group) {
+    std::lock_guard lock(mutex_);
     const auto it = nodes_.find(path);
     if (it == nodes_.end() || it->second->directory || it->second->symlink ||
         it->second->from_system_image || mode > 07777) return false;
@@ -450,7 +573,7 @@ std::shared_ptr<KernelFiles::Node> KernelFiles::lookup(Process& p, const std::st
         // Runtime system configuration is not part of the captured sealed
         // volume. Refresh on lookup; existing open files keep their snapshot.
         auto config = network_resolver_config();
-        add_file(path, std::vector<uint8_t>(config.begin(), config.end()));
+        add_node(path, std::vector<uint8_t>(config.begin(), config.end()));
         auto node = nodes_.at(path);
         node->uid = node->gid = 0; node->mode = 0444;
         return node;
@@ -459,7 +582,7 @@ std::shared_ptr<KernelFiles::Node> KernelFiles::lookup(Process& p, const std::st
     if (path == "/dev/random" || path == "/dev/urandom") {
         // xnu-10002.81.5 bsd/dev/random/randomdev.c random_init: two
         // character devices, same CSPRNG, root:wheel 0666. No stored bytes.
-        add_file(path, {});
+        add_node(path, {});
         auto node = nodes_.at(path);
         node->random_device = path == "/dev/random" ? 1 : 2;
         node->uid = node->gid = 0; node->mode = 0666;
@@ -468,7 +591,7 @@ std::shared_ptr<KernelFiles::Node> KernelFiles::lookup(Process& p, const std::st
     // Mount roots take precedence over inferred directory ancestors of the IPA.
     if (p.rootfs) for (const auto& d : kDataVolume) {
         if (path != d.path) continue;
-        add_file(path, {});
+        add_node(path, {});
         auto node = nodes_[path];
         node->directory = node->data_volume = true;
         node->device = data_device;
@@ -478,7 +601,7 @@ std::shared_ptr<KernelFiles::Node> KernelFiles::lookup(Process& p, const std::st
     }
     if (p.cache && path.starts_with(cache_directory)) for (const auto& file : p.cache->files()) {
         if (path != cache_path(file)) continue;
-        add_file(path, {});
+        add_node(path, {});
         auto node = nodes_[path];
         node->mapped_bytes = file.data;
         node->mapped_size = file.size;
@@ -491,7 +614,7 @@ std::shared_ptr<KernelFiles::Node> KernelFiles::lookup(Process& p, const std::st
         const auto rel = path.substr(bundle_root.size() + 1);
         if (p.bundle->exists(rel)) {
             if (const auto view = p.bundle->view(rel); view && !view->empty()) {
-                add_file(path, {});
+                add_node(path, {});
                 auto node = nodes_[path];
                 node->mapped_bytes = view->data();
                 node->mapped_size = view->size();
@@ -499,7 +622,7 @@ std::shared_ptr<KernelFiles::Node> KernelFiles::lookup(Process& p, const std::st
             }
             auto bytes = p.bundle->read(rel);
             if (!bytes) return {};
-            add_file(path, std::move(*bytes));
+            add_node(path, std::move(*bytes));
             return nodes_[path];
         }
     }
@@ -516,7 +639,7 @@ std::shared_ptr<KernelFiles::Node> KernelFiles::lookup(Process& p, const std::st
     // directly; modes, owners and times come from the archive.
     if (!directory && p.rootfs) {
         if (const auto e = p.rootfs->find(path)) {
-            add_file(path, {});
+            add_node(path, {});
             auto node = nodes_[path];
             node->from_root = true;
             namespace_paths_.erase(path);
@@ -543,7 +666,7 @@ std::shared_ptr<KernelFiles::Node> KernelFiles::lookup(Process& p, const std::st
         if (p.opts.trace_kernel) std::fprintf(stderr, "[vfs] missing %s\n", path.c_str());
         return {};
     }
-    add_file(path, {});
+    add_node(path, {});
     nodes_[path]->directory = true;
     return nodes_[path];
 }
@@ -613,8 +736,7 @@ std::optional<std::string> KernelFiles::resolve(Process& p, const std::string& p
             if (it != nodes_.end() && it->second->data_volume && !it->second->symlink) {
                 const auto& dir = *it->second;
                 if (!dir.directory) { error = 20; return {}; }
-                const uint32_t search = dir.uid == 501 ? 0100 : dir.gid == 501 ? 0010 : 0001;
-                if (!(dir.mode & search)) { error = 13; return {}; }
+                if (!(access_bits(p, dir) & 1)) { error = 13; return {}; }
             }
         }
         const auto e = p.rootfs && !virtual_owns(p, cur) ? p.rootfs->find(cur) : std::nullopt;
@@ -650,7 +772,8 @@ void KernelFiles::prepare_descriptor(Descriptor& descriptor) {
     if (descriptor.file->necp)
         descriptor.read_source = std::make_shared<NecpReadSource>(NecpReadSource{descriptor.file->necp});
     if (descriptor.file->pipe) descriptor.pipe_token = std::make_shared<uint8_t>(0);
-    if (descriptor.file->socket && (descriptor.file->socket->host || descriptor.file->socket->local || descriptor.file->socket->domain == 32))
+    if (descriptor.file->socket && (descriptor.file->socket->host || descriptor.file->socket->mp || descriptor.file->socket->local || descriptor.file->socket->domain == 32 ||
+                                    descriptor.file->socket->domain == 17))
         descriptor.socket_token = std::make_shared<uint8_t>(0);
 }
 
@@ -661,7 +784,7 @@ int KernelFiles::allocate_fd(Descriptor descriptor, int minimum) {
     // kern_descrip.c fdalloc: grow to NDEXTENT, then double up to RLIMIT_NOFILE.
     // Closing a descriptor frees a slot without shrinking the allocated table.
     while (fd >= descriptor_capacity_)
-        descriptor_capacity_ = std::min(limit, std::max(50, 2 * descriptor_capacity_));
+        descriptor_capacity_ = std::min(limit, std::max(50, 2 * descriptor_capacity_.load()));
     prepare_descriptor(descriptor);
     descriptors_.emplace(fd, std::move(descriptor));
     return fd;
@@ -672,9 +795,70 @@ int KernelFiles::descriptor_limit() {
     return int(std::min<uint64_t>(nofile_limits_[0], max_files_per_process));
 }
 
-int KernelFiles::descriptor_capacity() {
+// proc_info.c proc_fdlist_internal: fdt_foreach under proc_fdlock, in fd
+// order. file_internal.h DTYPE_* / proc_info.h PROX_FDTYPE_*.
+bool KernelFiles::descriptor_list(size_t limit, std::vector<FdInfo>& result) {
     std::lock_guard lock(mutex_);
-    return descriptor_capacity_;
+    result.reserve(std::min(limit, descriptors_.size()));
+    for (const auto& [fd, descriptor] : descriptors_) {
+        if (result.size() == limit) break;
+        const auto& f = *descriptor.file;
+        const uint32_t type = f.node ? 1 : f.socket ? 2 : f.shm ? 3 : f.semaphore ? 4 :
+                              f.queue ? 5 : f.pipe ? 6 : f.necp ? 9 : 0;
+        if (!type) return false;
+        result.push_back({fd, type});
+    }
+    return true;
+}
+
+int KernelFiles::proc_fd_socketinfo_snapshot(int32_t fd, ProcFdSocketInfoSnapshot& snapshot) {
+    // xnu-10002.81.5 bsd/kern/proc_info.c proc_pidfdinfo: fp_get_ftype
+    // checks just this fileproc. Hold the fd lock across the snapshot to
+    // exclude both close/reuse and option changes on a dup alias.
+    std::lock_guard lock(mutex_);
+    const auto it = descriptors_.find(fd);
+    if (it == descriptors_.end()) return 9; // EBADF
+    const auto& descriptor = it->second;
+    const auto& file = *descriptor.file;
+    if (!file.socket) return 38; // ENOTSOCK
+
+    // proc_info.c fill_fileinfo, sys/proc_info.h PROC_FP_* and
+    // sys/fcntl.h FFLAGS: all socket fileglobs start with O_RDWR here.
+    // Only include descriptor-local status bits. PROC_FP_SHARED requires
+    // fg_count, which temporary OpenFile shared_ptr owners don't represent.
+    snapshot.open_flags = file.flags + 1;
+    snapshot.status = (descriptor.fd_flags & 1 ? 2u : 0u) |
+                      (descriptor.fd_flags & 2 ? 8u : 0u) |
+                      (descriptor.guard_flags ? 4u : 0u);
+    snapshot.guard_flags = descriptor.guard_flags & 15u;
+    const auto& socket = *file.socket;
+    snapshot.domain = socket.domain;
+    snapshot.type = socket.type;
+    snapshot.protocol = socket.protocol;
+    if (socket.host) snapshot.transport = socket.host->observed_state();
+    snapshot.bound = socket.bound;
+    snapshot.host = bool(socket.host);
+    // bsd/kern/socket_info.c fill_sockbuf_info and kern_clock.c hz/tick.
+    // Narrow before the one-tick adjustment, even on a 16-bit wrap.
+    for (size_t i = 0; i < snapshot.timeout_ticks.size(); ++i) {
+        const auto [seconds, micros] = socket.timeouts[i];
+        const auto ticks = int16_t(uint64_t(seconds) * 100 + uint64_t(micros) / 10000);
+        snapshot.timeout_ticks[i] = !ticks && micros ? 1 : ticks;
+    }
+    if (socket.control) fill_control_info(descriptor, snapshot);
+    return 0;
+}
+
+int KernelFiles::descriptor_capacity() {
+    return descriptor_capacity_.load();
+}
+
+int KernelFiles::open_shm(const std::shared_ptr<PosixShm>& object, uint32_t access) {
+    std::lock_guard lock(mutex_);
+    auto file = std::make_shared<OpenFile>();
+    file->shm = object;
+    file->flags = access;
+    return allocate_fd({std::move(file), 1}); // posix_shm.c shm_open: FP_CLOEXEC
 }
 
 int KernelFiles::open_semaphore(const std::shared_ptr<Port>& port, uint32_t access) {
@@ -742,7 +926,7 @@ std::function<bool(uint64_t, std::span<uint8_t>)> KernelFiles::file_reader(int f
     const auto& file = *entry->second.file;
     auto node = file.node;
     if (!node || node->directory || node->symlink || node->random_device ||
-        (file.flags & 3) == 1 || (file.flags & 0x8000)) return {};
+        (file.flags & 3) == 1 || (file.flags & 0x40008000u)) return {};
     size = node->size();
     return [this, node](uint64_t offset, std::span<uint8_t> out) {
         std::lock_guard guard(mutex_);
@@ -779,16 +963,28 @@ void KernelFiles::Node::write_bytes(uint64_t offset, const uint8_t* in, uint64_t
         auto lo = std::max(offset, it->first), hi = std::min(end, it->first + GuestMemory::kPage);
         std::memcpy(it->second->data() + (lo - it->first), in + (lo - offset), hi - lo);
     }
+    if (eof) eof->store(size(), std::memory_order_release);
 }
 
 bool KernelFiles::Node::resize_bytes(uint64_t length) {
     if (length < size()) {
+        // xnu-10002.81.5 ubc_setsize_ex: publish the new size, then take the
+        // pages wholly past it out of every view; their next access faults
+        // with SIGBUS. A page still mapped keeps its identity, zeroed, so a
+        // later extension shows zeros through the same aliases.
+        if (eof) eof->store(length, std::memory_order_release);
         auto first = shared_pages.lower_bound(GuestMemory::page_ceil(length));
-        // Whole pages beyond EOF need a faulting vnode pager (ubc_setsize_ex).
-        // An existing guest view retains a second reference to its FilePage.
         for (auto it = first; it != shared_pages.end(); ++it)
-            if (it->second.use_count() > 1) return false;
-        shared_pages.erase(first, shared_pages.end());
+            for (const auto& [memory, address] : it->second->views())
+                if (!GuestMemory::revoke_file_page(memory, address, it->second.get())) {
+                    if (eof) eof->store(size(), std::memory_order_release);
+                    return false;
+                }
+        for (auto it = first; it != shared_pages.end();) {
+            if (it->second.use_count() == 1) { it = shared_pages.erase(it); continue; }
+            std::memset(it->second->data(), 0, GuestMemory::kPage);
+            ++it;
+        }
     }
     if (length != size()) {
         auto boundary = std::min<uint64_t>(length, size());
@@ -798,6 +994,7 @@ bool KernelFiles::Node::resize_bytes(uint64_t length) {
     }
     if (storage) storage->resize(length);
     else bytes.resize(length);
+    if (eof) eof->store(size(), std::memory_order_release);
     return true;
 }
 
@@ -820,8 +1017,7 @@ int KernelFiles::watch_vnode(uint64_t fd, uint32_t mask, std::shared_ptr<VnodeWa
     return 0;
 }
 
-void KernelFiles::list_directory(Process& p, OpenFile& descriptor) {
-    const auto& path = descriptor.node->path;
+std::map<std::string, KernelFiles::DirectoryEntry> KernelFiles::directory_children(const Process& p, const std::string& path) {
     const auto prefix = path == "/" ? path : path + "/";
     std::map<std::string, DirectoryEntry> children;
     auto consider = [&](const std::string& full, bool directory, uint64_t inode = 0, bool symlink = false) {
@@ -835,7 +1031,10 @@ void KernelFiles::list_directory(Process& p, OpenFile& descriptor) {
     consider(bundle_root, true);
     if (p.bundle && (path == bundle_root || path.starts_with(bundle_root + "/")))
         for (const auto& member : p.bundle->list(true)) consider(bundle_root + "/" + member, false);
-    for (const auto& [name, node] : nodes_) consider(name, node->directory, node->inode, node->symlink);
+    for (auto it = nodes_.lower_bound(prefix); it != nodes_.end() && it->first.starts_with(prefix); ++it) {
+        const auto& [name, node] = *it;
+        consider(name, node->directory, node->inode, node->symlink);
+    }
     if (p.cache) for (const auto& file : p.cache->files()) consider(cache_path(file), false, file.file_id);
     if (p.rootfs)
         for (const auto view : p.rootfs->children(path)) {
@@ -846,6 +1045,12 @@ void KernelFiles::list_directory(Process& p, OpenFile& descriptor) {
                     children[name] = {name, e->inode, e->type == RootVolume::Type::Directory,
                                       e->type == RootVolume::Type::Symlink};
             }
+    return children;
+}
+
+void KernelFiles::list_directory(Process& p, OpenFile& descriptor) {
+    const auto& path = descriptor.node->path;
+    auto children = directory_children(p, path);
     descriptor.entries.push_back({".", descriptor.node->inode, true});
     descriptor.entries.push_back({"..", inode_for(normalize(path + "/..")), true});
     for (auto& [_, entry] : children) descriptor.entries.push_back(std::move(entry));
@@ -963,6 +1168,47 @@ std::string KernelFiles::working_directory() {
     return directory_;
 }
 
+// launchd's job setup: getrlimit, replace the soft and/or hard value, then
+// setrlimit as root (no raise check). dosetrlimit refuses soft > hard.
+bool KernelFiles::set_launch_nofile_limits(std::optional<uint64_t> soft, std::optional<uint64_t> hard) {
+    std::lock_guard lock(mutex_);
+    auto limits = nofile_limits_;
+    if (soft) limits[0] = *soft;
+    if (hard) limits[1] = *hard;
+    if (limits[0] > limits[1]) return false;
+    nofile_limits_ = limits;
+    return true;
+}
+
+int KernelFiles::passthrough_access(Process& p, uint64_t fd, uint64_t flags) {
+    // 21D61 Sandbox 0xfffffff02a15fa1c, reached through the policy syscall
+    // switch (call 12): {fd, flags} is copied in by the caller. A descriptor
+    // of 2^31 or more, or a flag outside 0x107, is EINVAL. The descriptor's
+    // vnode (vnode_getfromfd, EBADF) or, with 0x100, its parent
+    // (vnode_getparent; none is ENOENT) is authorized with
+    // KAUTH_VNODE_ACCESS for: 4 read data; 2 write data, or for a directory
+    // add file and add subdirectory; 1 execute/search. No right asked is 0.
+    // vnode_authorize: the POSIX bits of access_bits, and write rights on a
+    // read-only mount are EROFS (vnode_authorize_checkimmutable). The
+    // caller has no Seatbelt profile here, so the MAC check adds nothing.
+    if ((fd >> 31) || (flags & ~uint64_t(0x107))) return 22;
+    std::lock_guard lock(mutex_);
+    const auto it = descriptors_.find(int(fd));
+    if (it == descriptors_.end()) return 9;
+    auto node = it->second.file->node;
+    if (!node) return 9; // vnode_getfromfd: not a vnode (file_vnode)
+    if (flags & 0x100) {
+        if (node->path == "/") return 2;
+        const auto slash = node->path.rfind('/');
+        node = lookup(p, slash ? node->path.substr(0, slash) : "/");
+        if (!node) return 2;
+    }
+    const uint32_t wanted = (flags & 4 ? 4u : 0u) | (flags & 2 ? 2u : 0u) | (flags & 1 ? 1u : 0u);
+    if (!wanted) return 0;
+    if ((wanted & 2) && !node->data_volume && !node->random_device) return 30;
+    return (wanted & ~access_bits(p, *node)) ? 13 : 0;
+}
+
 bool KernelFiles::path_information(Process& p, const std::string& path, uint8_t* out) {
     std::lock_guard lock(mutex_);
     const auto node = lookup(p, path);
@@ -971,7 +1217,7 @@ bool KernelFiles::path_information(Process& p, const std::string& path, uint8_t*
     const auto put = [&](size_t at, auto value) { std::memcpy(out + at, &value, sizeof value); };
     put(0, node->device);
     put(4, uint16_t(node->posix_mode()));
-    put(6, uint16_t(1));
+    put(6, uint16_t(node->directory ? 1 : node->links));
     put(8, node->inode);
     put(16, node->uid);
     put(20, node->gid);
@@ -1007,7 +1253,12 @@ bool KernelFiles::extended_call(Cpu& c, int64_t syscall) {
         if (*entries && *entries != UINT32_MAX) return c.fault("access control lists are not implemented", c.pc() - 4, 0), true;
     }
     constexpr uint32_t none = uint32_t(-101); // KAUTH_UID_NONE
-    if ((uid != none && uid != 501) || (gid != none && gid != 501)) return result(c, 1, true), true;
+    // Only the superuser may give a file to another owner or group; this
+    // call does not apply one, so that request stops instead.
+    if ((uid != none && uid != c.proc.euid()) || (gid != none && !c.proc.group_member(gid))) {
+        if (c.proc.euid() != 0) return result(c, 1, true), true;
+        return c.fault("extended file call with another owner by the superuser is not implemented", c.pc() - 4, 0), true;
+    }
     if (open) {
         c.set_x(2, mode);
         return handle(c, 5);
@@ -1021,7 +1272,27 @@ bool KernelFiles::extended_call(Cpu& c, int64_t syscall) {
 }
 
 bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
-    if (syscall == 277 || syscall == 282 || syscall == 283 || syscall == 292 || (syscall >= 341 && syscall <= 343)) return extended_call(c, syscall);
+    // vfs_syscalls.c chmod_extended_init: an explicit ACL (or removal)
+    // is active even when mode is unchanged. Resolve the vnode as for chmod.
+    const bool acl = (syscall == 282 || syscall == 283) && c.x(4) &&
+        uint32_t(c.x(1)) == uint32_t(-101) && uint32_t(c.x(2)) == uint32_t(-101); // KAUTH_UID/GID_NONE
+    if (acl) {
+        const uint64_t security = c.x(4);
+        if (security != 1) { // _FILESEC_REMOVE_ACL
+            // kern_authorization.c kauth_copyinfilesec, sys/kauth.h:
+            // 44-byte header, up to 32 ACEs on the same page, retry for more.
+            const auto guess = std::min<uint64_t>(32, ((0ull - security - 44) & 16383) / 24);
+            if (!c.proc.mem.check(security, 44 + 24 * guess, kProtRead)) return result(c, 14, true), true;
+            const auto magic = c.proc.mem.load<uint32_t>(security), entries = c.proc.mem.load<uint32_t>(security + 36);
+            if (!magic || !entries) return result(c, 14, true), true;
+            if (*magic != 0x012cc16d || (*entries != UINT32_MAX && *entries > 128)) return result(c, 22, true), true;
+            if (*entries != UINT32_MAX && *entries > guess && !c.proc.mem.check(security, 44 + 24 * *entries, kProtRead))
+                return result(c, 14, true), true;
+        }
+        syscall = syscall == 282 ? 15 : 124;
+    } else if (syscall == 277 || syscall == 282 || syscall == 283 || syscall == 292 || (syscall >= 341 && syscall <= 343)) {
+        return extended_call(c, syscall);
+    }
     const bool short_stat = (syscall >= 188 && syscall <= 190) || syscall == 469; // stat, fstat, lstat, fstatat
     if (short_stat) syscall = syscall == 188 ? 338 : syscall == 189 ? 339 : syscall == 190 ? 340 : 470;
     if (syscall == 480 || syscall == 481) {
@@ -1079,7 +1350,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         break;
     case 5: case 398: case 463: case 464: case 6: case 399:
     case 15: case 16: case 124: case 467: case 34: case 35: case 138: case 139:
-    case 441: case 442: case 485: case 486:
+    case 441: case 442: case 444: case 485: case 486:
     case 234: case 235: case 236: case 237: case 238: case 239: case 240: case 241:
     case 3: case 396: case 153: case 414: case 338: case 339: case 340:
     case 92: case 406: case 427: case 347: case 220: case 221: case 191: case 197: case 54: case 344: case 41: case 42: case 90:
@@ -1087,16 +1358,17 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
     case 135: case 27: case 28: case 401: case 402: case 120: case 411:
     case 57: case 474: case 131: case 65: case 405:
     case 93: case 407: case 394: case 395: case 230: case 417:
-    case 4: case 397: case 33: case 97: case 98: case 409: case 447: case 448: case 362: case 550: case 58: case 473: case 199:
+    case 4: case 397: case 33: case 284: case 97: case 98: case 409: case 447: case 448: case 362: case 550: case 58: case 473: case 199:
     case 30: case 404: case 106:
     case 31: case 32: case 104: case 105: case 118: case 121: case 412: case 134:
     case 136: case 475: case 470: case 216: case 154: case 415: case 95: case 408: case 201:
-    case 10: case 137: case 472: case 128: case 465: case 501: case 502: case 345: case 346: case 466: case 461: case 228: case 165:
+    case 157: case 158: case 9: case 471: case 10: case 137: case 472: case 128: case 465: case 488: case 501: case 502: case 345: case 346: case 466: case 461: case 228: case 165:
     case 12: case 13: case 348: case 349: case 60: case 187: case 200: case 192: case 229: case 476: case 524: case 462: case 517: case 551:
     case 123: case 364: case 468: case 242: case 245: break;
     default: return false;
     }
     std::unique_lock lock(mutex_);
+    finish_retired();
     switch (syscall) {
     case 3: case 4: case 396: case 397: case 153: case 154: case 414: case 415: // read, write, pread, pwrite
     case 5: case 398: case 463: case 464: case 6: case 399: // open (a new file goes through add_file), close
@@ -1110,9 +1382,12 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         accept_capacity = c.proc.mem.load<uint32_t>(c.x(2));
         if (!accept_capacity) { result(c, 14, true); return true; }
     }
+    if ((syscall == 105 || syscall == 118) && int(c.x(1)) == 0xffff &&
+        socket_attribution(c, syscall == 105, lock)) return true;
+    if (route_socket_call(c, syscall, lock)) return true;
     if (control_socket_call(c, syscall, lock)) return true;
     if (local_socket_call(c, syscall, lock)) return true;
-    if (c.proc.opts.network && network_call(c, syscall, lock, accept_capacity)) return true;
+    if (network_call(c, syscall, lock, accept_capacity)) return true;
     auto fail = [&](int e) { result(c, e, true); return true; };
     bool vnode_wakeup = false;
     // xnu-10002.81.5 vfs_vnops.c::filt_vnode_common accumulates the
@@ -1139,7 +1414,8 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         return true;
     };
     // xnu-10002.81.5 bsd/kern/kern_resource.c::dosetrlimit, getrlimit,
-    // proc_limitgetcur_nofile. The fd table and limit share the same lock.
+    // proc_limitgetcur_nofile (set_launch_nofile_limits applies the same
+    // rules for launchd's root setrlimit). The fd table and limit share the same lock.
     // Lowering the soft limit affects allocation, including dup, not open fds.
     if (syscall == 194)
         return c.proc.mem.write(c.x(1), nofile_limits_.data(), sizeof nofile_limits_) ? done() : fail(14);
@@ -1240,7 +1516,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         const auto node = lookup(c.proc, path);
         if (!node) return fail(2);
         if (!node->directory) return fail(20);
-        if (!(user_access(*node) & 1)) return fail(13);
+        if (!(user_access(c.proc, *node) & 1)) return fail(13);
         (own ? c.thread.directory : directory_) = path;
         return done();
     }
@@ -1250,8 +1526,11 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             if (!path) return true;
             if (!lookup(c.proc, *path)) return fail(2);
         } else if (!descriptors_.contains(int(c.x(0)))) return fail(9);
-        // The commands of group A belong to APFS. No volume here is one.
-        if ((c.x(1) >> 8 & 0xff) == 'A') return fail(25); // ENOTTY
+        // vfs_syscalls.c fsctl_internal passes the remaining commands to
+        // VNOP_IOCTL. Groups A and J (APFSIOC_*, e.g. J 68 marks a cache
+        // file purgeable) are file-system commands of APFS, and no volume
+        // here is one: a file system without the command answers ENOTTY.
+        if (const auto group = c.x(1) >> 8 & 0xff; group == 'A' || group == 'J') return fail(25); // ENOTTY
         return unsupported("fsctl command " + std::to_string(uint32_t(c.x(1))));
     }
     if (syscall == 60) { // umask
@@ -1302,8 +1581,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             // vn_listxattr requires KAUTH_VNODE_READ_EXTATTRIBUTES. Each
             // visible name includes its NUL; default_listxattr allows
             // earlier complete names to reach the caller before ERANGE.
-            const auto read_bit = node->uid == 501 ? 0400u : node->gid == 501 ? 0040u : 0004u;
-            if (!(node->posix_mode() & read_bit)) return fail(13);
+            if (!(access_bits(c.proc, *node) & 4)) return fail(13);
             const uint64_t dest = c.x(1), capacity = c.x(2);
             uint64_t used = 0;
             for (const auto& [key, value] : node->xattrs) {
@@ -1333,7 +1611,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             if (int e = find_node()) return e < 0 ? true : fail(e);
         if ((options & 6) == 6 || !valid_xattr_name(*name)) return fail(22);
         if (!node->data_volume && !get) return fail(30);
-        const uint32_t access = (node->uid == 501 ? node->posix_mode() >> 6 : node->posix_mode()) & 7;
+        const uint32_t access = access_bits(c.proc, *node);
         if (!(access & (get ? 4 : 2))) return fail(13);
         const bool copy_value = get && c.x(2) && (by_fd ? size != 0 : size != UINT32_MAX && size != UINT64_MAX);
         if ((!get || copy_value) && !remove && uint32_t(c.x(4)) && *name != "com.apple.ResourceFork") return fail(22);
@@ -1401,10 +1679,13 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         // vfs_subr.c::vnode_authattr checks third-party ownership and group
         // membership before vnode_authorize. The guest has one group and
         // no ACL grants TAKE_OWNERSHIP or WRITE_SECURITY on another's vnode.
+        // The superuser (kauth_cred_issuser) skips both checks and needs
+        // only KAUTH_VNODE_CHECKIMMUTABLE; these vnodes have no BSD flags.
         const auto euid = c.proc.audit_token[1], egid = c.proc.audit_token[2];
-        if ((change_owner && uid != euid) || (change_group && gid != egid)) return fail(1);
+        const bool superuser = euid == 0;
+        if (!superuser && ((change_owner && uid != euid) || (change_group && gid != egid))) return fail(1);
         if (!node->data_volume) return fail(30); // kpi_vfs.c::vnode_setattr, EROFS
-        if ((change_owner || change_group) && euid != node->uid) return fail(1);
+        if (!superuser && (change_owner || change_group) && euid != node->uid) return fail(1);
         if (uid != UINT32_MAX || gid != UINT32_MAX) {
             if (change_owner) node->uid = uid;
             if (change_group) node->gid = gid;
@@ -1437,8 +1718,17 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             if (!node) return fail(2);
         }
         if (!node->data_volume) return fail(30); // EROFS
-        const auto mode = uint32_t(c.x(at ? 2 : 1)) & 07777;
-        if (mode != node->mode && (node->uid != 501 || ((mode & 02000) && node->gid != 501))) return fail(1);
+        const auto requested = uint32_t(c.x(acl ? 3 : at ? 2 : 1));
+        const auto mode = acl && requested == UINT32_MAX ? node->mode : requested & 07777;
+        if (mode != node->mode && c.proc.euid() != 0 &&
+            (node->uid != c.proc.euid() || ((mode & 02000) && !c.proc.group_member(node->gid)))) return fail(1);
+        if (acl) {
+            // vfs_subr.c vnode_authattr: adding an ACL needs WRITE_SECURITY.
+            // kpi_vfs.c vnode_setattr rejects va_acl on our non-extended
+            // mounts (see getvolattrlist above), before changing any mode.
+            if (c.x(4) != 1 && c.proc.euid() && node->uid != c.proc.euid()) return fail(1);
+            return fail(45); // ENOTSUP
+        }
         node->mode = mode;
         node->changed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1448,7 +1738,8 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
     if (syscall == 34 || syscall == 35) {
         // xnu-10002.81.5 vfs_syscalls.c::{chflags,fchflags,chflags1}: follow
         // links, require ownership, then VNOP_SETATTR. No vnode of the data
-        // volume carries file flags, so clearing them is the supported request.
+        // volume carries file flags, so a request that leaves none set is
+        // the supported one.
         std::shared_ptr<Node> node;
         if (syscall == 35) {
             auto it = descriptors_.find(int(c.x(0)));
@@ -1462,8 +1753,16 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             if (!node) return fail(2);
         }
         if (!node->data_volume) return fail(30); // EROFS
-        if (node->uid != 501) return fail(1);
-        if (uint32_t(c.x(1))) return unsupported("chflags flags " + std::to_string(uint32_t(c.x(1))));
+        if (node->uid != c.proc.euid() && c.proc.euid() != 0) return fail(1);
+        uint32_t flags = uint32_t(c.x(1)) & ~0xc0000000u; // vnode_authattr drops SF_SYNTHETIC
+        // vfs_subr.c vnode_authattr: a user sets only UF_SETTABLE flags.
+        if (c.proc.euid() != 0 && (flags & ~0xffffu)) return fail(1);
+        // decmpfs.c decmpfs_update_attributes: UF_COMPRESSED is turned on only
+        // for a file that already carries the com.apple.decmpfs attribute;
+        // without it the bit is removed from the request.
+        constexpr uint32_t compressed = 0x20;
+        if ((flags & compressed) && !node->xattrs.contains("com.apple.decmpfs")) flags &= ~compressed;
+        if (flags) return unsupported("chflags flags " + std::to_string(flags));
         node->changed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         post_vnode(*node, 0x08); // NOTE_ATTRIB
@@ -1553,20 +1852,53 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
                                       (int(c.x(1)) == 2 && (int(c.x(2)) == 0 || int(c.x(2)) == 17)));
         // uipc_proto.c localsw: both stream and datagram use unp_attach.
         const bool local = int(c.x(0)) == 1 && (int(c.x(1)) == 1 || int(c.x(1)) == 2) && int(c.x(2)) == 0;
-        if (!tcp && !local)
+        // in_proto.c inetsw: SOCK_DGRAM / IPPROTO_ICMP with icmp_dgram_usrreqs,
+        // open to unprivileged processes (ping without root).
+        const bool icmp = family == 2 && int(c.x(1)) == 2 && int(c.x(2)) == 1;
+        // net/rtsock.c routesw, rts_attach: raw_attach without SS_PRIV.
+        // The peer is route_src inside the guest, never a host raw socket.
+        const bool route = family == 17 && int(c.x(1)) == 3 &&
+                           (int(c.x(2)) == 0 || int(c.x(2)) == 2 || int(c.x(2)) == 30);
+        // mp_proto.c mpsw, socreate_internal: only SOCK_STREAM/IPPROTO_TCP.
+        if (family == 39 && (int(c.x(1)) != 1 || (int(c.x(2)) && int(c.x(2)) != 6))) {
+            const int fd = allocate_fd({std::make_shared<OpenFile>(), 0});
+            if (fd < 0) return fail(24);
+            descriptors_.erase(fd);
+            return fail(int(c.x(2)) == 6 ? 41 : 43);
+        }
+        if (!tcp && !local && !icmp && !route && family != 39)
             return unsupported("socket domain/type/protocol " + std::to_string(c.x(0)) + "/" +
                                std::to_string(c.x(1)) + "/" + std::to_string(c.x(2)));
         auto file = std::make_shared<OpenFile>(OpenFile{nullptr, 0, 2 /* O_RDWR */});
-        file->socket = Socket{int(c.x(0)), int(c.x(1)), c.proc.audit_token[1], c.proc.audit_token[2]};
+        file->socket.emplace(family, int(c.x(1)), c.proc);
+        // in_proto.c inetsw / in6_proto.c inet6sw: pffindtype selects
+        // TCP or UDP when the application does not request a protocol.
+        if (internet) file->socket->protocol = icmp ? 1 : file->socket->type == 1 ? 6 : 17;
+        if (file->socket->protocol == 6) file->socket->buffer_bytes = {1448 * 256, 1448 * 384};
+        if (family == 39) {
+            // mptcp_usrreq.c mptcp_attach, tcp_usrreq.c tcp_{send,recv}space.
+            file->socket->mp = std::make_shared<Multipath>();
+            file->socket->buffer_bytes = {1448 * 256, 1448 * 384};
+        }
+        if (route) {
+            // raw_cb.c raw_attach: one listener per socket, shared by dup/fileport.
+            auto& listeners = namespace_->route_listeners;
+            std::erase_if(listeners, [](auto& w) { return w.expired(); });
+            listeners.emplace_back(file);
+            file->socket->route_protocol = int(c.x(2));
+            file->socket->buffer_bytes = {8192, 8192}; // net/raw_cb.h RAWSNDQ, RAWRCVQ
+            file->socket->options |= 0x40; // sys/socket.h SO_USELOOPBACK
+        }
 #ifdef _WIN32
         if (internet && c.proc.opts.network) {
             ensure_network(c.proc);
             int error = 0;
-            file->socket->host = network_->open(int(c.x(0)), int(c.x(1)), error);
+            file->socket->host = icmp ? network_->open_icmp(error) : network_->open(int(c.x(0)), int(c.x(1)), error);
             if (error) return fail(error);
         }
 #endif
         const int fd = allocate_fd({file, 0});
+        if (family == 39 && c.proc.opts.trace_network) std::fprintf(stderr, "[mp] socket fd=%d protocol=%d\n", fd, int(c.x(2)));
         return fd < 0 ? fail(24 /* EMFILE */) : done(fd);
     }
     if (syscall == 136 || syscall == 475) {
@@ -1585,14 +1917,14 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (!parent) return fail(2);
         if (!parent->directory) return fail(20);
         if (!parent->data_volume) return fail(30); // EROFS: system volume and runner namespaces
-        const uint32_t bits = (parent->uid == 501 ? parent->mode >> 6 : parent->mode) & 7;
+        const uint32_t bits = access_bits(c.proc, *parent);
         if ((bits & 3) != 3) return fail(13); // EACCES: needs write and search
-        add_file(*path, {});
+        add_node(*path, {});
         auto node = nodes_[*path];
         node->directory = node->data_volume = true;
         node->device = data_device;
         node->mode = uint32_t(c.x(at ? 2 : 1)) & 0777 & ~creation_mask_;
-        node->uid = node->gid = 501;
+        node->uid = c.proc.euid(), node->gid = c.proc.egid();
         dirty_path(*path);
         if (c.proc.opts.trace_kernel) std::fprintf(stderr, "[vfs] mkdir %s\n", path->c_str());
         post_vnode(*parent, 0x12); // NOTE_LINK | NOTE_WRITE
@@ -1603,7 +1935,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (!dir) return 2;
         if (!dir->directory) return 20;
         if (!dir->data_volume) return 30; // EROFS
-        const uint32_t bits = (dir->uid == 501 ? dir->mode >> 6 : dir->mode) & 7;
+        const uint32_t bits = access_bits(c.proc, *dir);
         return (bits & 3) == 3 ? 0 : 13;
     };
     auto parent_of = [](const std::string& path) { return path.substr(0, std::max<size_t>(1, path.rfind('/'))); };
@@ -1624,13 +1956,13 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (*path == "/" || lookup(c.proc, *path)) return fail(17);
         auto parent = lookup(c.proc, parent_of(*path));
         if (int e = writable_dir(parent)) return fail(e);
-        add_file(*path, {});
+        add_node(*path, {});
         auto node = nodes_[*path];
         node->symlink = node->data_volume = has_system_symlinks_ = true;
         node->link = std::move(contents);
         node->device = data_device;
         node->mode = 0755;
-        node->uid = node->gid = 501;
+        node->uid = c.proc.euid(), node->gid = c.proc.egid();
         dirty_path(*path);
         post_vnode(*parent, 2); // NOTE_WRITE
         return done();
@@ -1643,9 +1975,9 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (int64_t(c.x(1)) < 0) return fail(22);
         if (node->directory) return fail(21);
         if (!node->data_volume) return fail(30);
-        if (!(user_access(*node) & 2)) return fail(13);
+        if (!(user_access(c.proc, *node) & 2)) return fail(13);
         prepare_file(*node);
-        if (!node->resize_bytes(c.x(1))) return unsupported("truncate beyond-EOF active shared file view");
+        if (!node->resize_bytes(c.x(1))) return unsupported("truncate: host could not detach a shared file view");
         node->mark_modified();
         post_vnode(*node, 0x08);
         return done();
@@ -1656,14 +1988,73 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         auto it = descriptors_.find(int(c.x(0)));
         if (it == descriptors_.end()) return fail(9);
         auto& f = *it->second.file;
+        if (f.shm && syscall == 201) {
+            // vfs_syscalls.c ftruncate (negative length EINVAL), then
+            // posix_shm.c pshm_truncate: once per object, without an FWRITE
+            // check, page-rounded zero-filled memory.
+            if (int64_t(c.x(1)) < 0) return fail(22);
+            std::lock_guard shm_lock(f.shm->mutex);
+            if (f.shm->allocated) return fail(22);
+            const uint64_t total = GuestMemory::page_ceil(c.x(1));
+            if (total) {
+                f.shm->backing = GuestMemory::create_named_entry(total);
+                if (!f.shm->backing) return fail(22); // mach_make_memory_entry_64 failure
+            }
+            f.shm->allocated = true;
+            f.shm->length = total;
+            return done();
+        }
         if (!f.node) return fail(syscall == 201 ? 22 : 45);
         if (syscall != 201) return flush_volume(f.node.get()) ? done() : fail(5); // EIO on host sync failure
         if (!f.node->data_volume || !(f.flags & 3)) return fail(f.node->data_volume ? 9 : 30);
         if (f.node->directory) return fail(22);
         if (int64_t(c.x(1)) < 0) return fail(22);
-        if (!f.node->resize_bytes(c.x(1))) return unsupported("ftruncate beyond-EOF active shared file view");
+        const bool grown = c.x(1) > f.node->size();
+        if (!f.node->resize_bytes(c.x(1))) return unsupported("ftruncate: host could not detach a shared file view");
         f.node->mark_modified();
+        if (grown) post_vnode(*f.node, 4); // ubc_setsize_ex: NOTE_EXTEND
         post_vnode(*f.node, 0x08); // vfs_syscalls.c::truncaterequest, va_data_size
+        return done();
+    }
+    if (syscall == 9 || syscall == 471) {
+        // xnu-10002.81.5 vfs_syscalls.c link/linkat -> linkat_internal.
+        // link() follows a symlink source (AT_SYMLINK_FOLLOW); linkat takes
+        // only that flag (EINVAL). The source must exist; a directory is
+        // EPERM (no MNTK_DIR_HARDLINKS). The new name is looked up without
+        // following; vnode_authorize(KAUTH_VNODE_LINKTARGET), part of
+        // KAUTH_VNODE_WRITE_RIGHTS, gives EROFS on a read-only mount; an
+        // existing name is EEXIST, different mounts EXDEV, then ADD_FILE on
+        // the directory.
+        const bool at = syscall == 471;
+        const uint64_t flag = at ? c.x(4) : 0x40;
+        if (flag & ~uint64_t(0x40)) return fail(22);
+        auto from = resolved(path_arg(c.x(at ? 1 : 0), at ? int(c.x(0)) : -2), (flag & 0x40) != 0);
+        if (!from) return true;
+        auto source = lookup(c.proc, *from);
+        if (!source) return fail(2);
+        if (source->directory) return fail(1);
+        auto to = resolved(path_arg(c.x(at ? 3 : 1), at ? int(c.x(2)) : -2), false);
+        if (!to) return true;
+        auto dir = lookup(c.proc, parent_of(*to));
+        if (!dir) return fail(2);
+        if (!dir->directory) return fail(20);
+        if (!source->data_volume) return fail(30);
+        if (lookup(c.proc, *to)) return fail(17);
+        if (source->device != dir->device) return fail(18);
+        if (int e = writable_dir(dir)) return fail(e);
+        // VNOP_LINK: the vnode gets another name with its identity (inode),
+        // contents and attributes; st_nlink counts the names. LINK_MAX for
+        // APFS is not in xnu; the count stops at the stat field's range.
+        if (source->links == UINT16_MAX) return unsupported("link count above 65535");
+        nodes_[*to] = source;
+        namespace_paths_.insert(*to);
+        inode_numbers_[*to] = source->inode;
+        ++source->links;
+        source->changed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        dirty_names(*source);
+        post_vnode(*source, 0x10); // NOTE_LINK
+        post_vnode(*dir, 2);       // NOTE_WRITE
         return done();
     }
     if (syscall == 10 || syscall == 137 || syscall == 472) {
@@ -1689,22 +2080,38 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         namespace_paths_.erase(*path);
         nodes_.erase(*path);
         inode_numbers_.erase(*path);
+        drop_name(node, *path);
         post_vnode(*node, 0x11); // NOTE_DELETE | NOTE_LINK
         post_vnode(*parent, node->directory ? 0x12 : 2);
         return done();
     }
-    if (syscall == 128 || syscall == 465) {
-        // rename/renameat -> renameat_internal: both names on the data
-        // volume (EXDEV otherwise), writable parents, a file may replace a
-        // file, a directory may replace an empty directory, a directory
-        // cannot move inside itself (EINVAL). Children move with it.
-        const bool at = syscall == 465;
-        auto from = resolved(path_arg(c.x(at ? 1 : 0), at ? int(c.x(0)) : -2), false);
+    if (syscall == 128 || syscall == 465 || syscall == 488) {
+        // rename/renameat/renameatx_np -> renameat_internal: both names on
+        // the data volume (EXDEV otherwise), writable parents, a file may
+        // replace a file, a directory may replace an empty directory, a
+        // directory cannot move inside itself (EINVAL). Children move with it.
+        // renameatx_np (vfs_syscalls.c): flags RENAME_SECLUDE 1, RENAME_SWAP
+        // 2, RENAME_EXCL 4, RENAME_NOFOLLOW_ANY 0x10; others, or SWAP with
+        // EXCL, are EINVAL.
+        const bool at = syscall != 128;
+        const uint32_t flags = syscall == 488 ? uint32_t(c.x(4)) : 0;
+        if ((flags & ~0x17u) || (flags & 6) == 6) return fail(22);
+        // Secluded rename is a file-system operation (kpi_vfs.c VNOP_RENAMEX
+        // with VFS_RENAME_SECLUDE); its APFS semantics are not in xnu.
+        if (flags & 1) return unsupported("renameatx_np RENAME_SECLUDE");
+        const bool swap = flags & 2, exclusive = flags & 4, nofollow_any = flags & 0x10;
+        auto from = resolved(path_arg(c.x(at ? 1 : 0), at ? int(c.x(0)) : -2), false, nofollow_any);
         if (!from) return true;
-        auto to = resolved(path_arg(c.x(at ? 3 : 1), at ? int(c.x(2)) : -2), false);
+        auto to = resolved(path_arg(c.x(at ? 3 : 1), at ? int(c.x(2)) : -2), false, nofollow_any);
         if (!to) return true;
         auto source = lookup(c.proc, *from);
         if (!source) return fail(2);
+        auto target = lookup(c.proc, *to);
+        // renameat_internal after both lookups: a swap needs the target, an
+        // exclusive rename fails on any existing one (this volume is case
+        // sensitive, so _PC_CASE_SENSITIVE leaves no exception).
+        if (swap && !target) return fail(2);
+        if (exclusive && target) return fail(17);
         if (!source->data_volume) return fail(30);
         auto src_dir = lookup(c.proc, parent_of(*from));
         auto dst_dir = lookup(c.proc, parent_of(*to));
@@ -1712,16 +2119,55 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (int e = writable_dir(dst_dir)) return fail(e == 30 ? 18 : e);
         if (*from == *to) return done();
         if (to->starts_with(*from + "/")) return fail(22);
-        auto target = lookup(c.proc, *to);
+        if (swap) {
+            // The file system checks that neither name contains the other.
+            if (from->starts_with(*to + "/")) return fail(22);
+            if (!target->data_volume) return fail(18);
+            if (source->directory != target->directory)
+                return unsupported("renameatx_np RENAME_SWAP of a file with a directory");
+            std::vector<std::pair<std::string, std::shared_ptr<Node>>> swapped;
+            std::vector<std::pair<std::string, uint64_t>> inodes;
+            for (auto it = nodes_.begin(); it != nodes_.end();) {
+                const bool in_from = it->first == *from || it->first.starts_with(*from + "/");
+                const bool in_to = it->first == *to || it->first.starts_with(*to + "/");
+                if (!in_from && !in_to) { ++it; continue; }
+                const std::string name = in_from ? *to + it->first.substr(from->size()) : *from + it->first.substr(to->size());
+                swapped.emplace_back(name, it->second);
+                dirty_path(it->first);
+                dirty_path(name);
+                if (auto ino = inode_numbers_.find(it->first); ino != inode_numbers_.end()) {
+                    inodes.emplace_back(name, ino->second);
+                    inode_numbers_.erase(ino);
+                }
+                namespace_paths_.erase(it->first);
+                it = nodes_.erase(it);
+            }
+            for (auto& [name, number] : inodes) inode_numbers_[name] = number;
+            for (auto& [name, node] : swapped) {
+                node->path = name;
+                namespace_paths_.insert(name);
+                if (node->links > 1) dirty_names(*node);
+                nodes_[name] = std::move(node);
+            }
+            post_vnode(*src_dir, 2);
+            if (src_dir != dst_dir) post_vnode(*dst_dir, 2);
+            post_vnode(*source, 0x20);
+            post_vnode(*target, 0x20);
+            return done();
+        }
         if (target) {
             if (source->directory && !target->directory) return fail(20);
             if (!source->directory && target->directory) return fail(21);
             if (target->directory)
                 for (auto it = nodes_.lower_bound(*to + "/"); it != nodes_.end() && it->first.starts_with(*to + "/"); ++it)
                     return fail(66);
+            // rename(2) of one name of a vnode onto another of the same
+            // vnode does nothing (vfs_syscalls.c renameat_internal fvp == tvp).
+            if (target == source) return done();
             namespace_paths_.erase(*to);
             nodes_.erase(*to);
             inode_numbers_.erase(*to);
+            drop_name(target, *to);
         }
         std::vector<std::pair<std::string, std::shared_ptr<Node>>> moved;
         for (auto it = nodes_.begin(); it != nodes_.end();) {
@@ -1740,6 +2186,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         for (auto& [name, node] : moved) {
             node->path = name;
             namespace_paths_.insert(name);
+            if (node->links > 1) dirty_names(*node);
             nodes_[name] = std::move(node);
         }
         const bool link_changed = source->directory && ((src_dir == dst_dir) == bool(target));
@@ -1748,6 +2195,74 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (target) post_vnode(*target, 1);
         post_vnode(*source, 0x20);
         return done();
+    }
+    if (syscall == 284) {
+        // xnu-10002.81.5 bsd/vfs/vfs_syscalls.c access_extended, sys/unistd.h
+        // accessx_descriptor: offset, flags, two pad words. The earliest
+        // string bounds the array; validate it all before doing any lookup.
+        struct DescriptorInput { uint32_t offset, flags, pad[2]; };
+        const auto size = c.x(1);
+        if (size > 16 * 1024) return fail(12); // ACCESSX_MAX_TABLESIZE
+        if (size < sizeof(DescriptorInput) + 2) return fail(22);
+        std::vector<char> input(size);
+        if (!c.proc.mem.read(c.x(0), input.data(), size)) return fail(14);
+        input.back() = 0;
+        const auto descriptor = [&](size_t index) {
+            DescriptorInput d;
+            std::memcpy(&d, input.data() + index * sizeof d, sizeof d);
+            return d;
+        };
+        const auto limit = (size - 2) / sizeof(DescriptorInput);
+        size_t count = limit;
+        for (size_t i = 0; i < count; ++i) {
+            const auto offset = descriptor(i).offset;
+            const auto j = offset / sizeof(DescriptorInput);
+            if (j > limit || (j && j <= i) || offset >= size || (!j && !i)) return fail(22);
+            if (j) count = std::min(count, j);
+        }
+        if (count > 100) return fail(12); // ACCESSX_MAX_DESCRIPTORS
+        // kauth_cred_copy_real: not the supplied uid. Our access_bits and
+        // namei use effective IDs, which must be identical for this path.
+        if (c.proc.audit_token[3] != c.proc.euid() || c.proc.audit_token[4] != c.proc.egid())
+            return unsupported("access_extended with differing real and effective credentials");
+        std::vector<int32_t> errors(count);
+        std::shared_ptr<Node> node;
+        int error = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const auto d = descriptor(i);
+            if (d.offset) {
+                // namei(FOLLOW). A zero offset reuses the last lookup, not
+                // its authorization result. Other lookup errors abort copyout.
+                std::string name(input.data() + d.offset);
+                if (name.size() >= 1024) return fail(63); // MAXPATHLEN
+                error = name.empty() ? 2 : 0;
+                if (!error) {
+                    if (name.front() != '/') name = (c.thread.directory.empty() ? directory_ : c.thread.directory) + "/" + name;
+                    if (auto path = resolve(c.proc, normalize(name), true, false, error)) {
+                        node = lookup(c.proc, *path);
+                        if (!node) error = 2;
+                        else if (!node->directory && name.back() == '/') error = 20;
+                    }
+                }
+            }
+            if (error) {
+                if (error != 2 && error != 13 && error != 1 && error != 20) return fail(error);
+                errors[i] = error;
+                continue;
+            }
+            // access1 / vfs_subr.c vnode_authorize_simple: extended flags
+            // supersede the POSIX bits. READ_DATA, WRITE_DATA, EXECUTE,
+            // APPEND_DATA and DELETE_CHILD reduce to the mode checks below.
+            uint32_t mode = d.flags & 7;
+            if (d.flags & 0x003ffe00u) {
+                if (d.flags & ~0x6effu) return unsupported("access_extended actions " + std::to_string(d.flags));
+                mode = (d.flags & 0x200 ? 4 : 0) | (d.flags & 0x6400 ? 2 : 0) | (d.flags & 0x800 ? 1 : 0);
+            }
+            // vnode_authorize_callback_int checks MNT_RDONLY before mode.
+            if (!node->data_volume && !node->random_device && (mode & 2)) errors[i] = 30;
+            else if (mode & ~user_access(c.proc, *node)) errors[i] = 13;
+        }
+        return c.proc.mem.write(c.x(2), errors.data(), count * sizeof(int32_t)) ? done() : fail(14);
     }
     if (syscall == 33 || syscall == 466) {
         // xnu-10002.81.5 bsd/vfs/vfs_syscalls.c access/faccessat_internal/
@@ -1773,7 +2288,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (mode & 0x003ffe00u) return unsupported("extended access actions " + std::to_string(mode));
         mode &= 7u;
         if (!node->data_volume && (mode & 2)) return fail(30); // EROFS
-        return (mode & ~user_access(*node)) ? fail(13) : done(); // EACCES
+        return (mode & ~user_access(c.proc, *node)) ? fail(13) : done(); // EACCES
     }
     if (syscall == 133 || syscall == 413 || syscall == 29 || syscall == 403 ||
         syscall == 98 || syscall == 409 || syscall == 447 || syscall == 448 || syscall == 104 || syscall == 105 || syscall == 118 ||
@@ -1787,7 +2302,20 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (it == descriptors_.end()) return fail(9);
         if (!it->second.file->socket) return fail(38); // ENOTSOCK
         auto& socket = *it->second.file->socket;
-        const bool internet = socket.domain != 1;
+        const bool route = socket.domain == 17;
+        const bool internet = socket.domain == 2 || socket.domain == 30;
+        if (route && (syscall == 31 || syscall == 32)) {
+            // uipc_syscalls.c getpeername/getsockname, raw_usrreq.c
+            // raw_upeeraddr/raw_usockaddr: only rcb_faddr is set.
+            const auto size = c.proc.mem.load<uint32_t>(c.x(2));
+            if (!size) return fail(14);
+            if (syscall == 32) return fail(22);
+            const uint8_t peer[] = {2, 17}; // rtsock.c route_src
+            if (*size && !c.proc.mem.write(c.x(1), peer, std::min<size_t>(*size, sizeof peer))) return fail(14);
+            return c.proc.mem.store<uint32_t>(c.x(2), sizeof peer) ? done() : fail(14);
+        }
+        if (route && syscall != 105 && syscall != 118)
+            return unsupported("PF_ROUTE socket syscall " + std::to_string(syscall));
         if (syscall == 106 || syscall == 30 || syscall == 404) {
             if (socket.type != 1) return fail(102); // solisten / accept_nocancel: EOPNOTSUPP
             if (socket.local || syscall != 106) return fail(22); // not a listening socket
@@ -1835,7 +2363,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             const bool set = syscall == 105;
             const int level = int(c.x(1)), name = int(c.x(2));
             const bool bit = level == 0xffff && (name == 4 || name == 8 || name == 0x10 ||
-                                                  name == 0x20 || name == 0x200);
+                                                  name == 0x20 || (route && name == 0x40) || name == 0x200);
             const bool no_sigpipe = level == 0xffff && name == 0x1022;
             const bool no_delay = internet && socket.type == 1 && level == 6 && name == 1;
             const bool type = level == 0xffff && name == 0x1008;
@@ -1853,7 +2381,11 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
                 const uint32_t bytes = timeout ? 16 : 8;
                 std::array<int64_t, 2> value{};
                 if (timeout) value = socket.timeouts[which];
-                else std::memcpy(value.data(), socket.linger.data(), 8);
+                else {
+                    auto linger_value = socket.linger;
+                    if (socket.control && name == 0x1080) linger_value[1] /= 100;
+                    std::memcpy(value.data(), linger_value.data(), 8);
+                }
                 if (!set) {
                     uint32_t count = 0;
                     if (c.x(3)) {
@@ -1870,10 +2402,53 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
                     value[1] = int32_t(value[1]); // tv_usec, then padding
                     if (value[0] < 0 || value[1] < 0 || value[1] >= 1000000) return fail(33); // EDOM
                     socket.timeouts[which] = value;
-                } else std::memcpy(socket.linger.data(), value.data(), 8);
+                } else {
+                    std::memcpy(socket.linger.data(), value.data(), 8);
+                    if (socket.control) {
+                        // uipc_socket.c sosetoptlock SO_LINGER / SO_LINGER_SEC, hz=100.
+                        socket.linger[0] = socket.linger[0] != 0;
+                        socket.linger[1] = int16_t(int64_t(socket.linger[1]) * (name == 0x1080 ? 100 : 1));
+                        socket.options = socket.linger[0] ? socket.options | 0x80u : socket.options & ~0x80u;
+                    }
+                }
                 return done();
             }
             const bool buffer = level == 0xffff && (name == 0x1001 || name == 0x1002);
+            // uipc_socket.c sosetoptlock, sogetoptlock and uipc_socket2.c
+            // sbreserve. Never mutate guest state after a rejected change.
+            if (socket.protocol == 6 && level == 0xffff && name >= 0x1001 && name <= 0x1004) {
+                const size_t side = name == 0x1002 || name == 0x1004;
+                auto& high = socket.buffer_bytes[side];
+                auto& low = socket.tcp_low[side];
+                if (!set) {
+                    const auto size = c.x(3) ? c.proc.mem.load<uint32_t>(c.x(4)) : std::optional<uint32_t>(0);
+                    if (!size) return fail(14);
+                    const uint32_t n = std::min(*size, 4u);
+                    const auto value = buffer ? high : low;
+                    if (n && !c.proc.mem.write(c.x(3), &value, n)) return fail(14);
+                    return c.proc.mem.store<uint32_t>(c.x(4), n) ? done() : fail(14);
+                }
+                if (uint32_t(c.x(4)) < 4) return fail(22);
+                const auto input = c.proc.mem.load<int32_t>(c.x(3));
+                if (!input) return fail(14);
+                if (*input < 1) return fail(22);
+                if (buffer) {
+                    if (*input > socket_abi::max_reservation) return fail(55);
+                    if (socket.host) {
+                        auto bytes = *input;
+                        const int error = socket.host->option(true, level, name, bytes);
+                        if (error < 0) return unsupported("TCP buffer reservation");
+                        if (error) return fail(error);
+                    }
+                    high = *input;
+                    socket.tcp_user_size[side] = true;
+                    low = std::min(low, high);
+                } else {
+                    low = std::min(*input, high);
+                }
+                if (socket.host) network_->wake(); // sorwakeup / sowwakeup
+                return done();
+            }
             // netinet/tcp.h keepalive timing, netinet6/in6.h IPV6_UNICAST_HOPS,
             // IPV6_V6ONLY, IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_TCLASS and IPV6_DONTFRAG.
             const bool keepalive = (internet && socket.type == 1 && level == 6 && (name == 0x10 || name == 0x101 || name == 0x102)) ||
@@ -1885,6 +2460,12 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
                     const auto value = c.proc.mem.load<int32_t>(c.x(3));
                     if (!value) return fail(14);
                     if (buffer ? *value < 1 : *value < 0) return fail(22);
+                    if (buffer && socket.control) {
+                        if (*value > socket_abi::max_reservation) return fail(55); // sbreserve
+                        const int side = name == 0x1002;
+                        socket.control->user_size[side] = true;
+                        socket.control->low[side] = std::min(socket.control->low[side], uint32_t(*value));
+                    }
                     kept = buffer ? std::min(*value, 8 << 20) : *value; // uipc_socket2.c sb_max
                     return done();
                 }
@@ -1896,7 +2477,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
                 size = std::min<uint32_t>(*capacity, sizeof(int32_t));
             }
             if (!(bit || no_sigpipe || no_delay || ipv4 || defunct_ok || buffer || keepalive || (!set && (type || error || is_defunct))))
-                return unsupported(std::string(set ? "setsockopt" : "getsockopt") + (internet ? " internet" : " AF_LOCAL") + " level/name " +
+                return unsupported(std::string(set ? "setsockopt" : "getsockopt") + (route ? " PF_ROUTE" : internet ? " internet" : " AF_LOCAL") + " level/name " +
                                    std::to_string(level) + "/" + std::to_string(name));
             if (set) {
                 if (uint32_t(c.x(4)) < sizeof(int32_t)) return fail(22);
@@ -2012,7 +2593,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             if (error == 32) return broken_pipe(c, lock);
             return error ? fail(error) : done(transferred);
         }
-        if (file->semaphore) return fail(6);
+        if (file->semaphore || file->shm) return fail(6); // fo_no_write
         if (!file->node) return unsupported("writev to a non-vnode device");
         auto& node = *file->node;
         if (node.random_device) return write_random(node.random_device, vectors);
@@ -2021,6 +2602,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         const size_t start = (file->flags & 8) ? node.size() : file->offset;
         size_t offset = start;
         if (offset > INT64_MAX - total) return fail(27); // EFBIG
+        const uint64_t before = node.size();
         std::array<uint8_t, 16384> bytes;
         for (auto [address, remaining] : vectors) {
             while (remaining) {
@@ -2037,6 +2619,11 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
                 remaining -= n;
             }
         }
+        // The filesystem grows the file through ubc_subr.c ubc_setsize_ex,
+        // which posts NOTE_EXTEND by itself; kpi_vfs.c::VNOP_WRITE then
+        // posts NOTE_WRITE. Two hints: a note sees the ones it asked for.
+        if (node.size() > before) post_vnode(node, 4);
+        if (total) post_vnode(node, 2);
         return done(total);
     }
     if (syscall == 4 || syscall == 397 || syscall == 154 || syscall == 415 || syscall == 485 || syscall == 486) {
@@ -2081,10 +2668,14 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             if (!count) return done();
             std::vector<uint8_t> data(count);
             if (!c.proc.mem.read(c.x(guarded ? 2 : 1), data.data(), count)) return fail(14);
-            if (offset + count > node.size()) node.resize_bytes(offset + count);
+            const bool extended = offset + count > node.size();
+            if (extended) node.resize_bytes(offset + count);
             node.write_bytes(offset, data.data(), count);
             node.mark_modified();
-            dirty_path(node.path);
+            // ubc_setsize_ex posts NOTE_EXTEND when the file grew, then
+            // kpi_vfs.c::VNOP_WRITE posts NOTE_WRITE (and dirties the path).
+            if (extended) post_vnode(node, 4);
+            post_vnode(node, 2);
             if (!positional) f.offset = offset + count;
             return done(count);
         }
@@ -2095,12 +2686,22 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         }
         if (it == descriptors_.end() || it->second.file->node) return fail(9);
         // posix_sem.c::psemops uses kern_descrip.c::fo_no_write after FWRITE validation.
-        if (it->second.file->semaphore) return fail(it->second.file->flags == 0 ? 9 : 6);
+        // posix_shm.c::pshmops likewise.
+        if (it->second.file->semaphore || it->second.file->shm) return fail((it->second.file->flags & 3) == 0 ? 9 : 6);
         return unsupported(it->second.file->queue ? "write to a kqueue" : "write to a local datagram socket");
     }
     if (syscall == 54) {
         const int fd = int(c.x(0));
         if (!descriptors_.contains(fd)) return fail(9);
+        // sys_generic.c ioctl(): FIONCLEX and FIOCLEX change FP_CLOEXEC of
+        // any descriptor before fo_ioctl; clearing it on a guarded one raises
+        // kGUARD_EXC_NOCLOEXEC as F_SETFD does.
+        if (c.x(1) == 0x20006601 || c.x(1) == 0x20006602) {
+            auto& descriptor = descriptors_.at(fd);
+            if (c.x(1) == 0x20006602 && descriptor.guard_flags) return guard_fault("NOCLOEXEC", fd);
+            descriptor.fd_flags = c.x(1) == 0x20006601 ? descriptor.fd_flags | 1u : descriptor.fd_flags & ~1u;
+            return done();
+        }
         if (descriptors_.contains(fd) && descriptors_.at(fd).file->node && descriptors_.at(fd).file->node->random_device) {
             // random_ioctl accepts nonblocking/asynchronous flags only.
             if (c.x(1) != 0x8004667e && c.x(1) != 0x8004667d) return fail(19);
@@ -2110,7 +2711,8 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             flags = *value ? flags | bit : flags & ~bit;
             return done();
         }
-        if (descriptors_.contains(fd) && (descriptors_.at(fd).file->semaphore || descriptors_.at(fd).file->necp))
+        if (descriptors_.contains(fd) && (descriptors_.at(fd).file->semaphore || descriptors_.at(fd).file->shm ||
+                                          descriptors_.at(fd).file->necp))
             return fail(25); // fo_no_ioctl
         if (descriptors_.contains(fd) && descriptors_.at(fd).file->pipe) {
             // xnu-10002.81.5 sys/filio.h, sys_pipe.c::pipe_ioctl.
@@ -2127,6 +2729,48 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
                 return done();
             }
             return fail(25); // ENOTTY
+        }
+        if (descriptors_.at(fd).file->socket && c.x(1) == 0xc0206911) {
+            // sys/sockio.h SIOCGIFFLAGS, net/if.c ifioctl[_ifreq], ifunit_extract.
+            // Terminate ifr_name, replace only ifru_flags (short) in the union.
+            struct Ifreq { char name[16]; uint16_t flags; uint8_t rest[14]; };
+            auto req = c.proc.mem.load<Ifreq>(c.x(2));
+            if (!req) return fail(14);
+            req->name[15] = 0;
+            if (c.proc.opts.trace_network) std::fprintf(stderr, "[network] SIOCGIFFLAGS fd=%d name=%s\n", fd, req->name);
+            std::string name(req->name);
+            const size_t start = name.find_last_not_of("0123456789") + 1;
+            if (!start || start == name.size() || !c.proc.opts.network) return fail(6); // ENXIO
+            unsigned unit = 0;
+            for (size_t i = start; i < name.size(); ++i) {
+                unit = unit * 10 + (name[i] - '0');
+                if (unit > 1000000) return fail(6);
+            }
+            name = name.substr(0, start) + std::to_string(unit);
+            lock.unlock();
+            for (const auto& iface : network_interfaces()) if (iface.name == name) {
+                req->flags = uint16_t(iface.flags);
+                return c.proc.mem.store(c.x(2), *req) ? done() : fail(14);
+            }
+            return fail(6);
+        }
+        if (descriptors_.at(fd).file->socket && c.x(1) == 0xc00c6924) {
+            // xnu-10002.81.5 sys/sockio.h SIOCGIFCONF64, net/if.h packed
+            // ifconf64 {int len; user64_addr_t buf;}, net/if.c ifioctl_ifconf.
+            const auto len = c.proc.mem.load<int32_t>(c.x(2));
+            const auto buf = c.proc.mem.load<uint64_t>(c.x(2) + 4);
+            if (!len || !buf) return fail(14);
+            lock.unlock();
+            std::vector<uint8_t> rows;
+            // Same device namespace as NET_RT_IFLIST: no ifnets offline.
+            if (c.proc.opts.network) {
+                try { rows = network_ifconf(size_t(*len)); }
+                catch (const std::exception& e) { c.fault(e.what(), c.pc()-4, 0); return true; }
+            }
+            if (!rows.empty() && !c.proc.mem.write(*buf, rows.data(), rows.size())) return fail(14);
+            if (!c.proc.mem.store<int32_t>(c.x(2), int32_t(rows.size())) ||
+                !c.proc.mem.store<uint64_t>(c.x(2) + 4, *buf)) return fail(14);
+            return done();
         }
         if (descriptors_.contains(fd) && descriptors_.at(fd).file->socket && c.x(1) == 0x8004667e) {
             // sys/filio.h FIONBIO; sys_generic.c::ioctl and sys_socket.c::soo_ioctl.
@@ -2178,7 +2822,14 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         constexpr uint32_t resilient_codesign = 0x2000;
         if ((flags & jit) && (!(flags & anon) || (flags & (fixed | shared | resilient_codesign | resilient_media | tpro))))
             return fail(22);
-        if ((flags & resilient_media) && (flags & (anon | jit | tpro))) return fail(22);
+        if ((flags & (resilient_media | resilient_codesign)) && (flags & (anon | jit | tpro))) return fail(22);
+        // kern_mman.c::mmap: a code-signing resilient mapping cannot be
+        // executable (nor writable when shared); map_file_retry then limits
+        // maxprot to prot. Its faults bypass page signature validation
+        // (vm_map.c vme_resilient_codesign -> cs_bypass); pages that can
+        // never be executable are not validated by this runner either.
+        if ((flags & resilient_codesign) && (prot & ((flags & priv) ? kProtExec : kProtWrite | kProtExec)))
+            return fail(1);
         // kern_mman.c lists MAP_NORESERVE among the valid flags but does
         // not pass it to the VM allocator.
         constexpr uint32_t noreserve = 0x40;
@@ -2187,7 +2838,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         // External pages have a different page-cache policy.
         constexpr uint32_t nocache = 0x400;
         const uint32_t cache_flags = (flags & anon) ? nocache : 0;
-        if (flags & ~(shared | priv | fixed | anon | unix03 | resilient_media | noreserve | cache_flags | jit))
+        if (flags & ~(shared | priv | fixed | anon | unix03 | resilient_media | resilient_codesign | noreserve | cache_flags | jit))
             return unsupported("mmap flags " + std::to_string(flags));
         if (prot & ~7u) return unsupported("mmap protection " + std::to_string(prot));
         if (prot & (kProtWrite | kProtExec)) prot |= kProtRead;
@@ -2221,6 +2872,36 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (!(flags & anon)) {
             const auto fd = descriptors_.find(int(c.x(4)));
             if (fd == descriptors_.end()) return fail(9);
+            if (const auto shm = fd->second.file->shm) {
+                // posix_shm.c pshm_mmap with kern_mman.c's rounded size and
+                // page-aligned object offset: shared only, no write without
+                // FWRITE, inside the length set by ftruncate.
+                if (!size) return done(addr);
+                if (!(flags & shared)) return fail(22);
+                int max_shm = kProtRead | kProtWrite; // VM_PROT_DEFAULT
+                if ((fd->second.file->flags & 3) == 0) {
+                    if (prot & kProtWrite) return fail(1);
+                    max_shm &= ~kProtWrite;
+                }
+                std::shared_ptr<MemoryEntryBacking> backing;
+                {
+                    std::lock_guard shm_lock(shm->mutex);
+                    if (!shm->allocated || size > shm->length || file_start > shm->length - size || !shm->backing)
+                        return fail(22);
+                    backing = shm->backing;
+                }
+                if (flags & fixed) return unsupported("mmap of POSIX shared memory at a fixed address");
+                if (prot & ~max_shm) return fail(13); // vm_map_enter_mem_object: KERN_PROTECTION_FAILURE
+                uint64_t target = std::max(addr, layout::kMmapBase);
+                std::string why;
+                const int kr = c.proc.mem.map_memory_entry(target, size, backing, file_start, int(prot), max_shm, false, why,
+                                                           true, false, 0, c.proc.map_limit());
+                if (!why.empty()) return unsupported("mmap of POSIX shared memory: " + why);
+                if (kr == 1 || kr == 3) return fail(12); // KERN_INVALID_ADDRESS, KERN_NO_SPACE
+                if (kr == 2) return fail(13);            // KERN_PROTECTION_FAILURE
+                if (kr) return fail(22);
+                return done(target + pageoff);
+            }
             node = fd->second.file->node;
             if (node && node->random_device) return fail(19); // random_cdevsw eno_mmap
             if (!node || node->directory) return fail(22); // kern_mman.c: DTYPE_SOCKET
@@ -2231,11 +2912,18 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             maxprot = kProtExec | (access != 1 ? kProtRead : 0);
             if (!(flags & shared) || (node->data_volume && access != 0)) maxprot |= kProtWrite;
             if (prot & ~maxprot) return fail(13);
-            // The pager must raise SIGBUS for whole pages beyond EOF. Until
-            // such faults are supported, stop instead of inventing zero data.
-            if (file_start > GuestMemory::page_ceil(node->size()) ||
-                size > GuestMemory::page_ceil(node->size()) - file_start)
-                return unsupported("mmap beyond-EOF pager");
+            if (flags & resilient_codesign) maxprot &= prot; // kern_mman.c map_file_retry
+            // Registration alone does not validate pages (ubc_subr.c cs_validate_page).
+            for (const auto& [base, sig] : node->signatures)
+                if (!sig.detached_directory.empty() && file_start < base + sig.end_offset && base < file_start + size)
+                    return unsupported("mmap detached signature page validation");
+            // The pager raises SIGBUS for whole pages beyond EOF. Shared views
+            // of data-volume files fault against the vnode size; a private
+            // copy of such pages would need a copy-on-write vnode object.
+            if ((file_start > GuestMemory::page_ceil(node->size()) ||
+                 size > GuestMemory::page_ceil(node->size()) - file_start) &&
+                !(node->data_volume && (flags & shared)))
+                return unsupported("mmap private or read-only volume beyond-EOF pager");
         }
         // MAP_ANON|MAP_SHARED: kern_mman.c mmap gives a fresh zero-filled
         // anonymous object and only changes the inheritance to
@@ -2294,13 +2982,16 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
                     auto it = node->shared_pages.find(off);
                     if (it == node->shared_pages.end()) {
                         auto page = std::make_shared<FilePage>();
-                        node->read_bytes(off, page->data(), std::min(GuestMemory::kPage, node->size() - off));
+                        if (off < node->size())
+                            node->read_bytes(off, page->data(), std::min(GuestMemory::kPage, node->size() - off));
                         it = node->shared_pages.emplace(off, std::move(page)).first;
                     }
                     pages.push_back(it->second);
                 }
+                if (!node->eof) node->eof = std::make_shared<std::atomic<uint64_t>>(node->size());
             } catch (const std::bad_alloc&) { return fail(12); }
-            if (!c.proc.mem.map_file_pages(start, pages, prot, maxprot, "mmap:" + node->path)) return fail(12);
+            if (!c.proc.mem.map_file_pages(start, pages, prot, maxprot, "mmap:" + node->path, node->eof, file_start))
+                return fail(12);
             if (volume_) {
                 std::erase_if(mapped_files_, [](const auto& weak) { return weak.expired(); });
                 if (std::none_of(mapped_files_.begin(), mapped_files_.end(), [&](const auto& weak) {
@@ -2379,7 +3070,19 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (!owner && !(node.posix_mode() & (node.gid == egid ? 0020 : 0002))) return 13;
         return 0;
     };
-    auto timestamps_changed = [&](Node& node) {
+    auto timestamps_changed = [&](Node& node, bool explicit_birth = false, bool any_time = true) {
+        // 21D61 APFS 0xfffffff02a1e95ac..95bc: when creation time is not
+        // explicitly supplied, bound it by mtime using an unsigned comparison
+        // of the stored nanoseconds. Unsigned arithmetic preserves negative
+        // timestamps' two's-complement representation without signed overflow.
+        if (any_time && !explicit_birth) {
+            const auto birth = node.birth_time.value_or(node.stat_time());
+            const auto modified = node.modification_time.value_or(node.stat_time());
+            const auto encoded = [](const std::array<int64_t, 2>& t) {
+                return uint64_t(t[0]) * 1000000000u + uint64_t(t[1]);
+            };
+            if (encoded(modified) < encoded(birth)) node.birth_time = modified;
+        }
         node.changed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         post_vnode(node, 0x08); // kpi_vfs.c::VNOP_SETATTR, NOTE_ATTRIB
@@ -2413,11 +3116,10 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         }
         if (int error = timestamp_error(*node, use_now))
             return fail(!use_now && error == 13 ? 1 : error); // setutimes maps explicit EACCES to EPERM
-        for (const auto& t : times)
-            if (t.micros < 0 || t.micros >= 1000000)
-                return unsupported("utimes with noncanonical microseconds");
-        node->access_time = std::array<int64_t, 2>{times[0].seconds, int64_t(times[0].micros) * 1000};
-        node->modification_time = std::array<int64_t, 2>{times[1].seconds, int64_t(times[1].micros) * 1000};
+        // getutimes at 0xfffffff027fc4f58 sign-extends tv_usec and multiplies
+        // in 64 bits. It does not reject a rounded Foundation value of 1000000.
+        node->access_time = apfs_file_time(times[0].seconds, int64_t(times[0].micros) * 1000);
+        node->modification_time = apfs_file_time(times[1].seconds, int64_t(times[1].micros) * 1000);
         return timestamps_changed(*node);
     }
     if (syscall == 221 || syscall == 229 || syscall == 524) {
@@ -2458,7 +3160,8 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         std::vector<uint8_t> payload(static_cast<size_t>(arg(3)));
         if (!payload.empty() && !c.proc.mem.read(arg(2), payload.data(), payload.size())) return fail(14);
         constexpr uint32_t times = 0x1600, owner = 0x8000, group = 0x10000, access = 0x20000; // CRTIME, MODTIME, ACCTIME
-        if (common && !(common & ~(times | owner | group | access)) && !volume && !attrs[3] && !attrs[4] && !attrs[5]) {
+        constexpr uint32_t protection = 0x40000000; // ATTR_CMN_DATA_PROTECT_FLAGS
+        if (common && !(common & ~(times | owner | group | access | protection)) && !volume && !attrs[3] && !attrs[4] && !attrs[5]) {
             // The fields are in the order of their bits.
             size_t at = 0;
             const auto take = [&](auto& value) {
@@ -2473,23 +3176,29 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
                 if (common & bits[i]) {
                     std::array<int64_t, 2> time;
                     if (!take(time)) return fail(22);
-                    if (time[1] < 0 || time[1] >= 1000000000)
-                        return unsupported("setattrlist time with noncanonical nanoseconds");
-                    found[i] = time;
+                    found[i] = apfs_file_time(time[0], time[1]);
                 }
             uint32_t uid = node->uid, gid = node->gid, mode = node->posix_mode();
-            if (((common & owner) && !take(uid)) || ((common & group) && !take(gid)) || ((common & access) && !take(mode))) return fail(22);
+            uint32_t protection_class = 0;
+            if (((common & owner) && !take(uid)) || ((common & group) && !take(gid)) || ((common & access) && !take(mode)) ||
+                ((common & protection) && !take(protection_class))) return fail(22);
             if (common & times)
                 if (int error = timestamp_error(*node, options & 0x400)) return fail(error); // FSOPT_UTIMES_NULL
             if (common & (owner | group | access)) {
                 if (!node->data_volume) return fail(30);
-                if (node->uid != 501 || uid != node->uid || gid != node->gid) return fail(1);
+                if ((node->uid != c.proc.euid() && c.proc.euid() != 0) || uid != node->uid || gid != node->gid) return fail(1);
                 node->mode = mode & 07777;
             }
             if (found[0]) node->birth_time = found[0];
             if (found[1]) node->modification_time = found[1];
             if (found[2]) node->access_time = found[2];
-            return timestamps_changed(*node);
+            // vnode_setattr refuses a read-only mount. These mounts have no
+            // file protection: VNOP_SETATTR leaves va_dataprotect_class
+            // unsupported, vnode_setattr_fallback handles only ACLs, and
+            // setattrlist succeeds (getattrlist and F_GETPROTECTIONCLASS
+            // still report no class).
+            if (common == protection) return node->data_volume ? done() : fail(30);
+            return timestamps_changed(*node, found[0].has_value(), common & times);
         }
         std::ostringstream detail;
         detail << "setattrlist " << node->path << std::hex << " common=0x" << attrs[1]
@@ -2528,8 +3237,12 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             if (attrs[3] || attrs[4] || (attrs[5] && !(arg(4) & 0x20))) return fail(22);
             if (!returned && ((arg(4) & 8) || (attrs[1] & 0x200) || (attrs[2] & 0x42000))) return fail(22);
             const auto flags = mount_flags(node->device == 1 && !node->data_volume, node->data_volume);
+            // The same mounts as getfsstat below.
+            const VolumeIdentity identity = node->data_volume ? VolumeIdentity{2, 16384, "/private/var", "guest-memory"}
+                : node->device == 1 ? VolumeIdentity{1, 16384, "/", "bundle-and-exec"}
+                : VolumeIdentity{1, 16384, "/System/Library/Caches/com.apple.dyld", "local-dyld-cache"};
             auto packed = volume_attributes(node->device, flags, attrs, arg(4), arg(3),
-                                            node->data_volume ? data_volume_space(volume_directory_) : std::nullopt);
+                                            node->data_volume ? data_volume_space(volume_directory_) : std::nullopt, identity);
             if (!packed.empty()) {
                 const size_t count = std::min<uint64_t>(packed.size(), arg(3));
                 if (!c.proc.mem.write(arg(2), packed.data(), count)) return fail(14);
@@ -2556,7 +3269,8 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             // without RETURNED_ATTRS fails EINVAL before any copyout. None
             // of our mounts supplies va_dataprotect_class.
             if (!(attrs[1] & 0x80000000u) && ((attrs[1] & 0x40000000u) || (arg(4) & 8))) return fail(22);
-            auto packed = vnode_attributes(*node, attrs, arg(4), arg(3));
+            if (!(attrs[1] & 0x80000000u) && (attrs[1] & 0x4000000) && node->path == "/") return fail(22);
+            auto packed = vnode_attributes(c.proc, *node, attrs, arg(4), arg(3));
             if (!packed.empty()) {
                 const size_t count = std::min<uint64_t>(packed.size(), arg(3));
                 if (count && !c.proc.mem.write(arg(2), packed.data(), count)) return fail(14);
@@ -2574,7 +3288,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         return unsupported("getattrlist attribute packing");
     }
 
-    if (syscall == 345 || syscall == 346 || syscall == 347) {
+    if (syscall == 345 || syscall == 346 || syscall == 347 || syscall == 157 || syscall == 158) {
         // xnu-10002.81.5 vfs_syscalls.c getfsstat64[_callback]() and
         // bsd/sys/mount.h __DARWIN_STRUCT_STATFS64 (2168 bytes). Enumerate
         // the mounts backing this namespace: read-only bundle/exec tree and
@@ -2591,7 +3305,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             // vfs_syscalls.c::statfs64 uses namei(FOLLOW), fstatfs64 uses
             // file_vnode. Both export the same mount through vfs_get_statfs64.
             std::shared_ptr<Node> node;
-            if (syscall == 345) {
+            if (syscall == 345 || syscall == 157) {
                 auto path = resolved(path_arg(c.x(0), -2), true);
                 if (!path) return true;
                 node = lookup(c.proc, *path);
@@ -2656,6 +3370,32 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             std::memcpy(st + 72, type_name, std::strlen(type_name) + 1);
             std::memcpy(st + 88, mount_path, std::strlen(mount_path) + 1);
             std::memcpy(st + 1112, source, std::strlen(source) + 1);
+            if (syscall == 157 || syscall == 158) {
+                // statfs/fstatfs -> statfs_internal -> munge_statfs(is_64_bit,
+                // partial_copy): struct user64_statfs (bsd/sys/mount_internal.h,
+                // kernel MNAMELEN 90) without f_reserved3/f_reserved4, 303 of
+                // its 336 bytes. f_otype/f_oflags stay zero; names go through
+                // strlcpy into MFSNAMELEN (15) and MNAMELEN (90) bytes.
+                uint8_t old[336] = {};
+                auto set = [&](size_t at, auto value) { std::memcpy(old + at, &value, sizeof value); };
+                auto get32 = [&](size_t at) { uint32_t v; std::memcpy(&v, st + at, 4); return v; };
+                auto get64 = [&](size_t at) { uint64_t v; std::memcpy(&v, st + at, 8); return v; };
+                set(8, int64_t(get32(0))); set(16, int64_t(int32_t(get32(4))));
+                for (size_t k = 0; k < 5; ++k) set(24 + 8 * k, get64(8 + 8 * k));
+                std::memcpy(old + 64, st + 48, 8);                 // f_fsid
+                set(72, get32(56));                                // f_owner
+                set(76, int16_t(get32(68)));                       // f_reserved1 = f_fssubtype
+                set(78, int16_t(get32(60)));                       // f_type = vfc_typenum
+                set(80, int64_t(get32(64)));                       // f_flags & MNT_VISFLAGMASK
+                auto copy_name = [&](size_t at, const char* text, size_t room) {
+                    std::memcpy(old + at, text, std::min(std::strlen(text), room - 1));
+                };
+                copy_name(104, type_name, 15);
+                copy_name(119, mount_path, 90);
+                copy_name(209, source, 90);
+                if (!c.proc.mem.write(output, old, 303)) return fail(14);
+                continue;
+            }
             if (!c.proc.mem.write(output + i * sizeof st, st, sizeof st)) return fail(14);
         }
         return done(syscall == 347 ? output_count : 0);
@@ -2707,7 +3447,10 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             descriptor.guard = *guard;
         }
         descriptor.fd_flags = ((flags & 0x1000000) ? 1 : 0) | ((guarded || (flags & 0x8000000)) ? 2 : 0);
-        if ((flags & 3) == 3) return fail(22);
+        // vfs_syscalls.c open1: O_EXEC (O_SEARCH with O_DIRECTORY) opens
+        // without FREAD or FWRITE, so it cannot carry an access mode.
+        constexpr uint32_t open_exec = 0x40000000;
+        if ((flags & 3) == 3 || ((flags & 3) && (flags & open_exec))) return fail(22);
         if (next_fd() < 0) return fail(24); // open1 calls falloc before vn_open_auth and O_TRUNC
         // O_NOFOLLOW (0x100): a final symlink is not followed and the open fails
         // with ELOOP; O_NOFOLLOW_ANY (0x20000000): any symlink fails (vfs_lookup.c).
@@ -2725,8 +3468,21 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         const uint32_t create_mode = uint32_t(c.x(guarded || syscall == 216 ? 4 : at ? 3 : 2)) & (guarded ? 0777 : 07777);
         constexpr uint32_t creat = 0x200, trunc = 0x400, excl = 0x800, append = 0x8;
         auto existing = lookup(c.proc, *path);
+        if ((flags & open_exec) && (flags & (creat | trunc)))
+            return unsupported("O_EXEC with O_CREAT or O_TRUNC");
+        // vfs_subr.c vn_authorize_open_existing: O_EXEC of a directory needs
+        // O_DIRECTORY (O_SEARCH) and search permission; of anything else, a
+        // regular file with execute permission.
+        auto exec_error = [&](const Node& node) -> int {
+            if (!(flags & open_exec)) return 0;
+            if (node.directory) return (flags & 0x100000) ? ((access_bits(c.proc, node) & 1) ? 0 : 13) : 21;
+            if (flags & 0x100000) return 20;
+            if (node.symlink || node.random_device) return 13;
+            return (access_bits(c.proc, node) & 1) ? 0 : 13;
+        };
         if (existing && existing->random_device) {
             if (flags & 0x100000) return fail(20);
+            if (int error = exec_error(*existing)) return fail(error);
             if ((flags & (creat | excl)) == (creat | excl)) return fail(17);
             // O_NOCTTY only suppresses terminal acquisition; random is not a tty.
             if (flags & ~(3u | 4u | 8u | creat | trunc | excl | 0x100u | 0x20000u | 0x1000000u | 0x8000000u))
@@ -2745,58 +3501,159 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             // the new mode is mode & ~CMASK (022); O_TRUNC empties it.
             // open1 retains FASYNC. Regular files/directories have no SIGIO
             // notifications (vfs_vnops.c vn_ioctl's FIOASYNC no-op).
+            constexpr uint32_t shared_lock = 0x10, exclusive_lock = 0x20; // O_SHLOCK, O_EXLOCK
             constexpr uint32_t supported = 3 | append | creat | trunc | excl | 0x100 | 0x100000 | 0x1000000 | 0x4 | 0x40 |
-                                           open_symlink | 0x20000000 | 0x8000000 | 0x8000 /* O_EVTONLY */;
+                                           open_symlink | 0x20000000 | 0x8000000 | 0x8000 /* O_EVTONLY */ |
+                                           shared_lock | exclusive_lock | open_exec;
             if (flags & ~supported) return unsupported("open flags " + std::to_string(flags));
             const bool write = (flags & 3) != 0;
+            bool truncate = false;
             if (existing) {
                 if ((flags & (creat | excl)) == (creat | excl)) return fail(17);
                 if (existing->symlink && !(flags & open_symlink)) return fail(62);
                 if ((flags & 0x100000) && !existing->directory) return fail(20);
                 if (existing->directory && write) return fail(21); // EISDIR
-                const uint32_t bits = (existing->uid == 501 ? existing->mode >> 6 : existing->mode) & 7;
-                if ((write && !(bits & 2)) || ((flags & 3) != 1 && !(bits & 4))) return fail(13);
-                if ((flags & trunc) && write) {
-                    prepare_file(*existing);
-                    if (!existing->resize_bytes(0)) return unsupported("O_TRUNC beyond-EOF active shared file view");
-                    existing->mark_modified();
-                    post_vnode(*existing, 0x08); // vn_open_auth truncation via vnode_setattr
-                }
+                if (int error = exec_error(*existing)) return fail(error);
+                const uint32_t bits = access_bits(c.proc, *existing);
+                if ((write && !(bits & 2)) || ((flags & 3) != 1 && !(flags & open_exec) && !(bits & 4))) return fail(13);
+                truncate = (flags & trunc) && write;
             } else {
                 if (!(flags & creat)) return fail(2);
                 if (!parent->directory) return fail(20);
-                const uint32_t bits = (parent->uid == 501 ? parent->mode >> 6 : parent->mode) & 7;
+                const uint32_t bits = access_bits(c.proc, *parent);
                 if ((bits & 3) != 3) return fail(13);
-                add_file(*path, {});
+                add_node(*path, {});
                 existing = nodes_[*path];
                 existing->data_volume = true;
                 existing->device = data_device;
                 existing->mode = create_mode & 07777 & ~creation_mask_;
-                existing->uid = existing->gid = 501;
+                existing->uid = c.proc.euid(), existing->gid = c.proc.egid();
                 dirty_path(existing->path);
             }
             prepare_file(*existing);
             if ((flags & 0x40) && existing->symlink) return unsupported("async symlink open");
-            descriptor.file = std::make_shared<OpenFile>(OpenFile{existing, 0, flags & 0x804fu}); // FASYNC | FMASK | O_EVTONLY
+            descriptor.file = std::make_shared<OpenFile>(OpenFile{existing, 0, flags & 0x4000804fu}); // FASYNC | FMASK | O_EVTONLY
+            // kern_cs.c csvnode_invalidate_flags, vfs_subr.c vnode_rele_internal,
+            // ubc_cs_free_and_vnode_unlock: invalid blobs remain discoverable
+            // until inactive. Reap at the next open after all fileglobs left.
+            if (!existing->active_files) existing->active_files = std::make_shared<uint8_t>();
+            if (existing->signatures_invalid && existing->active_files.use_count() == 1) {
+                existing->signatures.clear();
+                existing->signatures_invalid = false;
+            }
+            descriptor.file->vnode_use = existing->active_files;
+            // vfs_vnops.c vn_open_auth_finish, 21D61 AMFI mpo_vnode_notify_open
+            // 0xfffffff029047bf4: FWRITE (not the subsequent write syscall).
+            if (write && !existing->signatures.empty()) {
+                existing->signatures_invalid = true;
+                for (auto& [base, sig] : existing->signatures) sig.flags &= ~1u; // CS_VALID
+            }
+            if (flags & (shared_lock | exclusive_lock)) {
+                // vfs_syscalls.c open1: an flock of the new open file, taken
+                // before the truncation; O_NONBLOCK makes it not wait. A file
+                // this open created stays when the lock fails.
+                auto& file = *descriptor.file;
+                if (const int error = whole_file_lock(c, file, (flags & exclusive_lock ? 2u : 1u) | (flags & 4 ? 4u : 0u), lock))
+                    return fail(error);
+            }
+            if (truncate) {
+                if (!existing->resize_bytes(0)) {
+                    release_file_locks(*descriptor.file, descriptor.file.get());
+                    return unsupported("O_TRUNC: host could not detach a shared file view");
+                }
+                existing->mark_modified();
+                post_vnode(*existing, 0x08); // vn_open_auth truncation via vnode_setattr
+            }
+            auto opened = descriptor.file;
             const int fd = allocate_fd(std::move(descriptor));
-            if (fd < 0) return fail(24);
+            if (fd < 0) {
+                release_file_locks(*opened, opened.get());
+                return fail(24);
+            }
             if (c.proc.opts.trace_kernel) std::fprintf(stderr, "[vfs] open %s flags=%#x -> %d (data)\n", path->c_str(), flags, fd);
             return done(fd);
         }
         if (syscall == 216 && !existing && !(flags & creat)) return fail(2);
         if (flags & (3 | 0x200 | 0x400 | 0x8)) return fail(30); // EROFS
-        constexpr uint32_t supported = open_symlink | 0x100 | 0x100000 | 0x1000000 | 0x8000000 | 0x4 | 0x40 | 0x20000000;
+        // O_EVTONLY (0x8000) as on the data volume: kept on the open file for
+        // vnode watches; a read-only mount has no unmount to hold back.
+        constexpr uint32_t supported = open_symlink | 0x100 | 0x100000 | 0x1000000 | 0x8000000 | 0x4 | 0x40 | 0x20000000 |
+                                       0x8000 | open_exec;
         if (flags & ~supported) return unsupported("open flags " + std::to_string(flags));
         auto node = lookup(c.proc, *path);
         if (!node) return fail(2);
         if (node->symlink && !(flags & open_symlink)) return fail(62);
         if ((flags & 0x100000) && !node->directory) return fail(20);
+        if (int error = exec_error(*node)) return fail(error);
         if ((flags & 0x40) && node->symlink) return unsupported("async symlink open");
-        descriptor.file = std::make_shared<OpenFile>(OpenFile{node, 0, flags & 0x804fu});
+        descriptor.file = std::make_shared<OpenFile>(OpenFile{node, 0, flags & 0x4000804fu});
         const int fd = allocate_fd(std::move(descriptor));
         if (fd < 0) return fail(24);
         if (c.proc.opts.trace_kernel) std::fprintf(stderr, "[vfs] open %s -> %d\n", path->c_str(), fd);
         return done(fd);
+    }
+    // xnu-10002.81.5 kern_guarded.c::change_fdguard_np: add, replace or
+    // remove a descriptor guard. fd_flags bit 0 is FP_CLOEXEC, bit 1 FP_CLOFORK.
+    if (syscall == 444) {
+        uint64_t old_guard = 0, new_guard = 0;
+        uint32_t new_fd_flags = 0;
+        const uint64_t guard_at = c.x(1), new_guard_at = c.x(3), flags_at = c.x(5);
+        const uint32_t guard_flags = uint32_t(c.x(2)), new_guard_flags = uint32_t(c.x(4));
+        if (guard_at) {
+            auto value = c.proc.mem.load<uint64_t>(guard_at);
+            if (!value) return fail(14);
+            old_guard = *value;
+        }
+        if (new_guard_at) {
+            auto value = c.proc.mem.load<uint64_t>(new_guard_at);
+            if (!value) return fail(14);
+            new_guard = *value;
+        }
+        if (flags_at) {
+            auto value = c.proc.mem.load<uint32_t>(flags_at);
+            if (!value) return fail(14);
+            new_fd_flags = *value;
+        }
+        auto it = descriptors_.find(int(c.x(0)));
+        if (it == descriptors_.end()) return fail(9);
+        Descriptor& d = it->second;
+        if (flags_at) {
+            const uint32_t old_flags = (d.fd_flags & 1 ? 1u : 0u) | (d.fd_flags & 2 ? 2u : 0u); // FD_CLOEXEC 1, FD_CLOFORK 2
+            if (!c.proc.mem.store<uint32_t>(flags_at, old_flags)) return fail(14);
+        }
+        if (d.guard_flags) {
+            if (!guard_at || !guard_flags) return fail(22);
+            if (!old_guard) return fail(1);
+        } else if (guard_at || guard_flags) {
+            return fail(22);
+        }
+        constexpr uint32_t required = 2, all = 31; // GUARD_DUP; GUARD_CLOSE..GUARD_WRITE
+        if (new_guard_at) {
+            if (!new_guard || (new_guard_flags & required) != required || (new_guard_flags & ~all)) return fail(22);
+            if (d.guard_flags) {
+                if (old_guard != d.guard || guard_flags != d.guard_flags) return fail(1);
+                if (d.guard_flags & 1) d.fd_flags &= ~2u;
+                d.guard = new_guard;
+                d.guard_flags = new_guard_flags;
+                if ((new_guard_flags & 1) || (new_fd_flags & 2)) d.fd_flags |= 2u;
+            } else {
+                const auto& file = *d.file;
+                // DTYPE_VNODE, DTYPE_PIPE, DTYPE_SOCKET, DTYPE_KQUEUE, DTYPE_NETPOLICY
+                if (!file.node && !file.pipe && !file.socket && !file.queue && !file.necp) return fail(45);
+                d.guard = new_guard;
+                d.guard_flags = new_guard_flags;
+                if (new_guard_flags & 1) d.fd_flags |= 2u;
+                d.fd_flags |= 1u;
+            }
+        } else {
+            if (!d.guard_flags) return fail(22);
+            if (new_guard_flags) return fail(22);
+            if (old_guard != d.guard || guard_flags != d.guard_flags) return fail(1);
+            d.guard = 0;
+            d.guard_flags = 0;
+            d.fd_flags = (new_fd_flags & 2 ? 2u : 0u) | (new_fd_flags & 1 ? 1u : 0u);
+        }
+        return done();
     }
     // bsd/kern/kern_descrip.c close_internal(); descriptor ceases to exist.
     if (syscall == 6 || syscall == 399 || syscall == 442 || syscall == 90) {
@@ -2919,7 +3776,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (it == descriptors_.end()) return fail(9);
         auto& d = *it->second.file;
         if (!d.node) return fail(45);
-        if ((d.flags & 3) == 1) return fail(9);
+        if ((d.flags & 3) == 1 || (d.flags & 0x40000000u)) return fail(9); // no FREAD
         if (!d.node->directory) return fail(20);
         uint32_t attrs[6];
         if (!c.proc.mem.read(c.x(1), attrs, sizeof attrs)) return fail(14);
@@ -2934,7 +3791,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             auto child = lookup(c.proc, prefix + entry.name);
             if (!child) { ++d.offset; continue; }
             const auto left = c.x(3) - bytes;
-            auto record = vnode_attributes(*child, attrs, c.x(4) | 0x24, left);
+            auto record = vnode_attributes(c.proc, *child, attrs, c.x(4) | 0x24, left);
             if (record.empty()) {
                 std::ostringstream detail;
                 detail << "getattrlistbulk " << prefix << std::hex << "common=0x" << attrs[1]
@@ -3010,8 +3867,8 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         descriptor = &it->second;
         node = descriptor->file->node;
         if (descriptor->file->necp && (syscall == 3 || syscall == 396)) return fail(6); // fo_no_read
-        if (descriptor->file->semaphore && (syscall == 3 || syscall == 396))
-            return fail(descriptor->file->flags == 1 ? 9 : 6); // FREAD check then fo_no_read
+        if ((descriptor->file->semaphore || descriptor->file->shm) && (syscall == 3 || syscall == 396))
+            return fail((descriptor->file->flags & 3) == 1 ? 9 : 6); // FREAD check then fo_no_read
         if (descriptor->file->pipe && (syscall == 3 || syscall == 396 || syscall == 153 || syscall == 414)) {
             auto file = descriptor->file;
             if (syscall == 153 || syscall == 414) return fail(29);
@@ -3021,9 +3878,10 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             const int error = pipe_io(c, *file, false, c.x(1), c.x(2), transferred, lock);
             return error ? fail(error) : done(transferred);
         }
-        if (!node && !(syscall == 339 && (descriptor->file->pipe || descriptor->file->socket)) &&
+        if (!node && !(syscall == 339 && (descriptor->file->pipe || descriptor->file->socket || descriptor->file->queue ||
+                                         descriptor->file->shm)) &&
             syscall != 92 && syscall != 406 && syscall != 199) {
-            const char* kind = descriptor->file->semaphore ? "POSIX semaphore" :
+            const char* kind = descriptor->file->semaphore ? "POSIX semaphore" : descriptor->file->shm ? "POSIX shared memory" :
                                descriptor->file->queue ? "kqueue" : descriptor->file->necp ? "NECP" : "socket";
             return unsupported(std::string(kind) + " descriptor syscall " + std::to_string(syscall));
         }
@@ -3047,7 +3905,9 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         return done(descriptor->file->offset);
     }
     if (syscall == 3 || syscall == 396 || syscall == 153 || syscall == 414) {
-        // bsd/kern/sys_generic.c dofileread(): pread preserves descriptor offset.
+        // bsd/kern/sys_generic.c dofileread(): pread preserves descriptor
+        // offset. A descriptor without FREAD (O_WRONLY, O_EXEC) is EBADF.
+        if ((descriptor->file->flags & 3) == 1 || (descriptor->file->flags & 0x40000000u)) return fail(9);
         if (node->directory) return fail(21);
         const bool positional = syscall == 153 || syscall == 414;
         const uint64_t offset = positional ? c.x(3) : descriptor->file->offset;
@@ -3106,7 +3966,8 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
                     bytes = state.bytes;
                     read_closed = state.read_closed;
                     write_closed = state.write_closed;
-                    if (int error = socket.host->option(false, 0xffff, 0x1001, block_size)) return fail(error);
+                    if (socket.protocol != 6)
+                        if (int error = socket.host->option(false, 0xffff, 0x1001, block_size)) return fail(error);
                 }
             } else {
                 return unsupported("fstat for socket domain " + std::to_string(socket.domain));
@@ -3115,13 +3976,33 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             put(4, mode);
             put(16, socket.uid); put(20, socket.gid);
             put(96, bytes); put(112, block_size);
+        } else if (descriptor && descriptor->file->queue) {
+            // xnu-10002.81.5 kern_event.c kqueue_stat (fstat64 only reaches it
+            // through vn_stat's DTYPE_KQUEUE case): zeroed, S_IFIFO without
+            // permission bits, st_size = kq_count, st_blksize = the latched
+            // event ABI size (kevent_qos_s 72, kevent64_s 48, user64_kevent 32).
+            // Kqueues belong to the kernel lock, taken before the fd table.
+            auto queue = descriptor->file->queue;
+            lock.unlock();
+            const auto [pending, block] = c.proc.kernel.kqueue_stat(*queue);
+            put(4, uint16_t(0010000));
+            put(96, pending); put(112, block);
+            return c.proc.mem.write(c.x(1), stat, sizeof stat) ? done() : fail(14);
+        } else if (descriptor && descriptor->file->shm) {
+            // xnu-10002.81.5 posix_shm.c pshm_stat: a zeroed stat64 with the
+            // object's permission bits (no file type), owner and length.
+            auto& shm = *descriptor->file->shm;
+            std::lock_guard shm_lock(shm.mutex);
+            put(4, uint16_t(shm.mode));
+            put(16, shm.uid); put(20, shm.gid);
+            put(96, int64_t(shm.length));
         } else if (!node) {
             // xnu-10002.81.5 sys_pipe.c pipe_stat: both ends report the reader's buffer.
             const auto& file = *descriptor->file;
             const auto& pipe = *file.pipe;
             put(4, uint16_t(0010660)); // S_IFIFO and user/group read/write
             put(8, file.pipe_inode);
-            put(16, uint32_t(501)); put(20, uint32_t(501));
+            put(16, c.proc.euid()); put(20, c.proc.egid()); // pipe_stat: the caller's credential
             put(32, (file.flags & 3) ? pipe.created : pipe.read_time);
             put(48, pipe.write_time); put(64, pipe.write_time);
             const size_t size = pipe.reader_open ? pipe.used : 0;
@@ -3132,7 +4013,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             // Root-volume vnodes report the archive's type, permissions, owner and
             // mtime (S_IFLNK 0120000 for lstat of a link); others keep this mount's defaults.
             put(4, uint16_t(node->posix_mode()));
-            put(6, uint16_t(1)); put(8, node->inode);
+            put(6, uint16_t(node->directory ? 1 : node->links)); put(8, node->inode);
             put(16, node->uid); put(20, node->gid);
             // random_init allocates a major dynamically. This virtual devfs
             // assigns major 6 to its random driver, with XNU's minors 0 and 1.
@@ -3166,8 +4047,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         // or encryption keys (see getattrlist ATTR_CMN_DATA_PROTECT_FLAGS).
         if (!node) return fail(9);
         if (cmd == 64) {
-            const auto write_bit = node->uid == 501 ? 0200 : node->gid == 501 ? 0020 : 0002;
-            if (!node->data_volume || !(node->posix_mode() & write_bit)) return fail(9);
+            if (!node->data_volume || !(access_bits(c.proc, *node) & 2)) return fail(9);
         }
         return fail(45); // ENOTSUP on volumes without file protection.
     }
@@ -3184,30 +4064,65 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
         if (file.use_count() == 1) release_file_locks(*file, file.get());
         return error ? fail(error) : done();
     }
-    if (cmd == 97 || cmd == 98) {
-        // xnu-10002.81.5 bsd/kern/kern_descrip.c F_ADDFILESIGS_RETURN /
-        // F_CHECK_LV: DTYPE_VNODE, copyin LP64 fsignatures / fchecklv.
-        if (!node || node->directory) return fail(9);
+    if (cmd == 59 || cmd == 97 || cmd == 98) {
+        // kern_descrip.c fcntl_nocancel: F_ADDSIGS and F_ADDFILESIGS_RETURN
+        // copy in the 24-byte user_fsignatures prefix. No FREAD/FWRITE test.
+        if (!node || (cmd == 98 && node->directory)) return fail(9);
         uint64_t args[3];
         if (!c.proc.mem.read(c.x(2), args, sizeof args)) return fail(14);
         const auto slice = args[0];
-        auto verified = node->signatures.find(slice);
-        if (cmd == 97) {
-            if (verified == node->signatures.end()) {
-                if (args[2] > 40 * 1024 * 1024) return fail(7); // CS_MAX_BLOB_SIZE -> E2BIG
+        auto& blobs = node->signatures;
+        auto verified = cmd == 98 ? blobs.find(slice) : blobs.end();
+        if (cmd != 98) {
+            // ubc_cs_blob_get(CPU_TYPE_ANY): coverage, not equality, before
+            // checking the size or touching fs_blob_start. -1 disables lookup.
+            auto next = blobs.upper_bound(slice);
+            if (slice != UINT64_MAX && next != blobs.begin()) {
+                auto prev = std::prev(next);
+                if (slice - prev->first < prev->second.end_offset) verified = prev;
+            }
+            if (verified == blobs.end() && args[2] > 40 * 1024 * 1024) return fail(7); // CS_MAX_BLOB_SIZE
+            if (cmd == 59) {
+                if (verified != blobs.end()) return done(); // no copyout for F_ADDSIGS
+                std::vector<uint8_t> bytes;
+                try { bytes.resize(args[2]); } catch (const std::bad_alloc&) { return fail(12); }
+                if (args[2] && !c.proc.mem.read(args[1], bytes.data(), bytes.size())) return fail(14);
+                VerifiedCode code{};
+                std::string stop;
+                const auto error = check_detached_signature(bytes, c.proc.static_trust_path,
+                                                           c.proc.cryptex_trust_path, code, stop);
+                if (!error) return unsupported("F_ADDSIGS: " + stop);
+                if (c.proc.opts.trace_kernel) std::fprintf(stderr, "[codesign] F_ADDSIGS %s offset=%llu size=%zu policy=%d\n",
+                    node->path.c_str(), (unsigned long long)slice, bytes.size(), *error);
+                if (*error) return fail(*error);
+                // ubc_cs_blob_add: MAC precedes signed off_t coverage, UBC
+                // existence and signer/overlap checks under the vnode lock.
+                if (!code.end_offset || slice > INT64_MAX - code.end_offset) return fail(22);
+                if (node->directory || node->symlink || node->random_device) return fail(2);
+                if (next != blobs.end() && next->first < slice + code.end_offset) return fail(37); // EALREADY
+                for (const auto& [base, other] : blobs)
+                    if (other.detached_directory.empty()) return unsupported("F_ADDSIGS mixed embedded signer comparison");
+                if (!node->shared_pages.empty()) return unsupported("F_ADDSIGS on shared file pages");
+                blobs.emplace(slice, std::move(code));
+                return done();
+            }
+            if (verified == blobs.end()) {
+                if (node->directory) return fail(9);
+                for (const auto& [base, other] : blobs)
+                    if (!other.detached_directory.empty()) return unsupported("F_ADDFILESIGS_RETURN mixed detached signer comparison");
                 if (node->mapped_bytes && node->path.starts_with(cache_directory))
                     return unsupported("adding a signature to a shared cache vnode");
-                if (node->mapped_bytes) {  // root-volume or unpacked bundle file: parse from an owned copy
-                    node->bytes.assign(node->mapped_bytes, node->mapped_bytes + node->mapped_size);
-                    node->mapped_bytes = nullptr;
-                    node->mapped_size = 0;
-                }
+                // Root-volume and unpacked bundle files are parsed in place
+                // (mapped_bytes); written files are read into a copy.
                 std::vector<uint8_t> signature_bytes;
+                std::span<const uint8_t> file_bytes;
                 if (node->storage || !node->shared_pages.empty()) {
                     signature_bytes.resize(node->size());
                     node->read_bytes(0, signature_bytes.data(), node->size());
-                }
-                auto parsed = macho::parse(node->storage || !node->shared_pages.empty() ? signature_bytes : node->bytes, true);
+                    file_bytes = signature_bytes;
+                } else file_bytes = {node->data(), size_t(node->size())};
+                // fs_file_start selects the slice of a universal file (ubc_cs_blob_add).
+                auto parsed = macho::parse(file_bytes, true, slice);
                 if (!parsed.image || parsed.image->slice_off != slice ||
                     parsed.image->code_signature.off != args[1] || parsed.image->code_signature.size != args[2])
                     return fail(85); // ubc_subr.c cs_validate_csblob -> EBADEXEC
@@ -3225,6 +4140,8 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall) try {
             if (!c.proc.mem.store<uint64_t>(c.x(2), verified->second.end_offset)) return fail(14);
             return done();
         }
+        if (verified != blobs.end() && !verified->second.detached_directory.empty())
+            return unsupported("F_CHECK_LV for a detached platform signature");
         // security/mac_file.c mac_file_check_library_validation dispatches to
         // 21D61 AMFI mpo_file_check_library_validation at 0xfffffff029043cf0.
         // Ordinary non-platform processes/libraries: a valid target csblob,

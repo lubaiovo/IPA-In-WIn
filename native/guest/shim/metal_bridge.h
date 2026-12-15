@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 // Process-local handles. The bridge copies plain data across the guest boundary.
 enum IPAMetalOp {
@@ -24,7 +25,10 @@ enum IPAMetalOp {
     IPAMetalAttachSurface, // (texture, guest pixels, row stride); shares storage with matching aliases
     IPAMetalOverlayLayers, // (array of IPAMetalOverlayLayer, count), back to front
     IPAMetalFilteredOverlayLayers, // extended planes with live backdrop filters
-    IPAMetalLastOp = IPAMetalFilteredOverlayLayers
+    IPAMetalArgumentLayout, // IPAMetalArgumentQuery -> 1, or 0 when the buffer index is no argument buffer
+    IPAMetalFunctionArguments, // IPAMetalArgumentsRequest -> JSON length
+    IPAMetalFunctionConstants, // IPAMetalArgumentsRequest -> JSON length of the function constants
+    IPAMetalLastOp = IPAMetalFunctionConstants
 };
 // Set in the ticket of IPAMetalSchedule: GPU writes to shared buffers become
 // visible to the CPU, and to later command buffers, in IPAMetalComplete.
@@ -52,8 +56,34 @@ typedef struct {
     IPAMetalOverlayLayer plane;
     float sigma_x, sigma_y; // Gaussian radius in normalized screen units
     float saturation;
-    uint32_t backdrop; // plane bitmap supplies coverage
+    uint32_t backdrop; // 1: filtered backdrop, the bitmap is its coverage; 2 (ABI 12): the texture through the bitmap's coverage
+    // ABI 11, applied first: the QuartzCore luminanceCurve, a cubic in the
+    // luminance (Horner coefficients, highest first) mixed in by curve_amount;
+    // then saturation, then brightness added to the premultiplied color.
+    float curve[4], curve_amount, brightness;
+    // ABI 12: the part of the plane's picture that is shown, as origin and
+    // size relative to the picture; all zero shows all of it.
+    float crop[4];
+    // ABI 16. Mode 1 applies three RGB rows to premultiplied RGBA, leaving
+    // alpha unchanged. Each row's fourth value is the alpha-scaled bias.
+    float color_matrix[12];
+    uint32_t color_matrix_mode; // 0: legacy colors, 1: alpha-preserving matrix
+    uint32_t reserved;
 } IPAFilteredOverlayLayer;
+
+#if defined(__cplusplus)
+static_assert(sizeof(IPAFilteredOverlayLayer) == 152, "filtered overlay ABI 16 size");
+static_assert(offsetof(IPAFilteredOverlayLayer, crop) == 80, "filtered overlay crop");
+static_assert(offsetof(IPAFilteredOverlayLayer, color_matrix) == 96, "filtered overlay matrix");
+static_assert(offsetof(IPAFilteredOverlayLayer, color_matrix_mode) == 144, "filtered overlay mode");
+static_assert(offsetof(IPAFilteredOverlayLayer, reserved) == 148, "filtered overlay reserved");
+#else
+_Static_assert(sizeof(IPAFilteredOverlayLayer) == 152, "filtered overlay ABI 16 size");
+_Static_assert(offsetof(IPAFilteredOverlayLayer, crop) == 80, "filtered overlay crop");
+_Static_assert(offsetof(IPAFilteredOverlayLayer, color_matrix) == 96, "filtered overlay matrix");
+_Static_assert(offsetof(IPAFilteredOverlayLayer, color_matrix_mode) == 144, "filtered overlay mode");
+_Static_assert(offsetof(IPAFilteredOverlayLayer, reserved) == 148, "filtered overlay reserved");
+#endif
 
 typedef struct {
     uint32_t type, format, width, height, depth, levels, array_length, samples, usage;
@@ -79,6 +109,16 @@ typedef struct {
     uint64_t error, error_capacity;  // text for a link error, when 0 is returned
     uint64_t linkage;                // result: identity of a vertex function's outputs
     uint64_t max_total_threads;      // result: 0 when the kernel does not state it
+    // MTLFunctionConstantValues of the function (air_constants.h
+    // read_constant_values); 0, 0 when it was made without values.
+    uint64_t constants, constants_length;
+    // Kernel: setThreadgroupMemoryLength:atIndex: in bytes, for the
+    // [[threadgroup(n)]] pointer arguments; 0 where none was set.
+    uint32_t threadgroup_memory[32];
+    uint32_t point_size; // result: the vertex function writes [[point_size]]
+    // Fragment: the pipeline's rasterSampleCount. Framebuffer fetch reads the
+    // current sample of a multisample attachment.
+    uint32_t samples;
 } IPAMetalTranslation;
 enum IPAMetalHeapMetricKind { IPAMetalHeapSize, IPAMetalHeapUsed, IPAMetalHeapLargest };
 
@@ -105,6 +145,9 @@ typedef struct {
     IPAMetalAttribute attributes[31];
     IPAMetalVertexLayout layouts[31];
     uint32_t depth_format, stencil_format, samples, topology, alpha_to_coverage, rasterization;
+    uint32_t gl_clip; // SPI openGLModeEnabled: clip space z in [-w, w]
+    uint32_t clip_distances; // SPI clipDistanceEnableMask (0xff for a new descriptor)
+    uint32_t depth_stencil_write_disabled; // SPI: the pipeline writes neither depth nor stencil
 } IPAMetalPipelineInfo;
 
 typedef struct {
@@ -122,6 +165,26 @@ typedef struct {
     IPAMetalTransfer region;
 } IPAMetalBufferTextureCopy;
 typedef struct { uint64_t handle, offset; } IPAMetalBufferBinding;
+// Argument buffers. A resource member holds one 64-bit handle for each element:
+// a buffer's gpuAddress (its handle above IPAMetalAddressOffsetBits, plus the
+// byte offset) or a texture's or sampler's gpuResourceID (its handle).
+#define IPAMetalAddressOffsetBits 36
+typedef struct {
+    uint32_t id, kind, offset, count, size; // kind: 0 buffer, 1 texture, 2 sampler, 3 constant data
+} IPAMetalArgumentMember;
+typedef struct {
+    uint64_t library, index; // a function of a precompiled library
+    uint32_t buffer_index, capacity;
+    uint64_t members;        // array of `capacity` IPAMetalArgumentMember
+    uint32_t length, alignment, count; // out; count may exceed capacity
+    uint32_t reserved;
+} IPAMetalArgumentQuery;
+// The declared resource arguments of a function of a precompiled library, as
+// a UTF-8 JSON array (the "arguments" of a function compiled from source).
+typedef struct {
+    uint64_t library, index;
+    uint64_t result, result_capacity; // written only when the JSON fits
+} IPAMetalArgumentsRequest;
 typedef struct {
     IPAMetalBufferBinding buffers[31];
     uint64_t textures[128], samplers[16];
@@ -142,6 +205,13 @@ typedef struct {
     float blend_color[4];
     float depth_bias, slope_scale, bias_clamp;
     uint32_t fill_mode, clip_mode;
+    uint32_t provoking_vertex; // SPI MTLProvokingVertexMode: 0 first (Metal's default), 1 last (OpenGL)
+    uint32_t no_restart;       // SPI setPrimitiveRestartEnabled:NO
+    uint32_t point_coord_flip; // SPI MTLRenderPassDescriptor pointCoordYFlipEnabled
+    // SPI yInvert of the attachments: their height in pixels, else 0. The
+    // viewport and scissor arrive already flipped (Metal.m); the host flips
+    // the winding, [[position]].y, dfdy and point coordinates back.
+    uint32_t y_invert;
     uint64_t indirect_buffer, indirect_offset; // MTLDraw(Indexed)PrimitivesIndirectArguments
 } IPAMetalDraw;
 typedef struct {
@@ -154,7 +224,10 @@ enum IPAMetalCommandKind { IPAMetalClearColor = 1, IPAMetalCopyBuffer, IPAMetalF
     IPAMetalBeginGroup, IPAMetalEndGroup, IPAMetalSignpost, IPAMetalResolveColor, IPAMetalRasterDraw, IPAMetalDispatchCall,
     IPAMetalCopyTexture, IPAMetalGenerateMipmaps, // the latter uses clear.texture
     // Counts the samples that pass, as a 64-bit value in the buffer after completion.
-    IPAMetalBeginVisibility, IPAMetalEndVisibility };
+    IPAMetalBeginVisibility, IPAMetalEndVisibility,
+    // The depth plane of one whole subresource (image_copy source and
+    // destination with their level and slice; ABI 10).
+    IPAMetalCopyDepthPlane };
 typedef struct {
     uint64_t kind;
     union { IPAMetalClear clear; IPAMetalBufferCopy copy; };

@@ -7,7 +7,10 @@ Idempotent. Changes:
      counter registers S3_4_C15_C10_5/6 read the same counter as CNTPCT_EL0.
   3. Copies native/dynarmic_ext/ipa_a64_ext.cpp into the translator and adds it
      to dynarmic's CMake source list.
-  4. Routes scalar half-precision FCMP/FCMPE through the extended translator.
+  4. Routes scalar half-precision FCMP/FCMPE through the extended translator,
+     and the other scalar FP16 data processing dynarmic refuses (FADD, FMUL,
+     FDIV, FSQRT, FCSEL, SCVTF/UCVTF ...) to ipa_a64_ext.cpp, which also
+     implements the vector FP16 forms enabled in the decoder.
   5. Adds IR opcodes and inline x64 code for the LSE atomics, loads acquire with
      a plain move and drops the host fence of one-direction DMBs.
   6. Replaces the per-Jit code cache with code shared by all threads of a process
@@ -35,6 +38,26 @@ ENABLE = [
     "XPAC_1", "PACIA_1", "PACIB_1", "AUTIA_1", "AUTIB_1", "PACDA", "PACDB", "AUTDA", "AUTDB", "PACGA",
     "BLRA", "BRA", "RETA", "LDRA", "MSR_imm",
     "CASP", "CASB", "CASH", "CAS",
+    "FJCVTZS",
+    # FEAT_FP16 (ipa_a64_ext.cpp)
+    "FMULX_vec_1", "FCMGE_reg_1", "FCMGT_reg_1", "FACGE_1", "FACGT_1", "FABD_1",
+    "FADDP_pair_1", "FMAXP_pair_1", "FMINP_pair_1", "FMAXNMP_pair_1", "FMINNMP_pair_1",
+    "FMUL_elt_1", "FMULX_elt_1", "FCMGT_zero_1", "FCMGE_zero_1", "FCMLE_1", "FCMLT_1",
+    "FADD_1", "FSUB_1", "FMUL_vec_1", "FDIV_1", "FMAX_1", "FMIN_1", "FMAXNM_1", "FMINNM_1",
+    "FMULX_vec_3", "FABD_3", "FCMGE_reg_3", "FCMGT_reg_3", "FACGE_3", "FACGT_3",
+    "FADDP_vec_1", "FMAXP_vec_1", "FMINP_vec_1", "FMAXNMP_vec_1", "FMINNMP_vec_1",
+    "FMUL_elt_3", "FMULX_elt_3", "FSQRT_1", "FCMGT_zero_3", "FCMGE_zero_3", "FCMLE_3", "FCMLT_3",
+    "FMAXV_1", "FMINV_1", "FMAXNMV_1", "FMINNMV_1",
+    "SCVTF_int_1", "UCVTF_int_1", "SCVTF_int_3", "UCVTF_int_3",
+    "FCVTNS_1", "FCVTPS_1", "FCVTMS_1", "FCVTZS_int_1", "FCVTAS_1",
+    "FCVTNU_1", "FCVTPU_1", "FCVTMU_1", "FCVTZU_int_1", "FCVTAU_1",
+    "FCVTNS_3", "FCVTPS_3", "FCVTMS_3", "FCVTZS_int_3", "FCVTAS_3",
+    "FCVTNU_3", "FCVTPU_3", "FCVTMU_3", "FCVTZU_int_3", "FCVTAU_3",
+    # FEAT_FHM, FEAT_BF16 conversions, SQRSHL/UQRSHL (ipa_a64_ext.cpp)
+    "FMLAL_vec_1", "FMLSL_vec_1", "FMLAL_vec_2", "FMLSL_vec_2",
+    "FMLAL_elt_1", "FMLAL_elt_2", "FMLSL_elt_1", "FMLSL_elt_2",
+    "BFCVT", "BFCVTN",
+    "SQRSHL_1", "UQRSHL_1", "SQRSHL_2", "UQRSHL_2",
     *[f"{op}{size}" for op in ("LDADD", "LDCLR", "LDEOR", "LDSET", "LDSMAX", "LDSMIN", "LDUMAX", "LDUMIN", "SWP")
       for size in ("B", "H", "")],
 ]
@@ -160,6 +183,63 @@ def patch_half_compare() -> bool:
     if (!datasize) {""")
     path.write_text(text, encoding="utf-8")
     return True
+
+
+HALF_DECLS = """// ipa-runner patch: FEAT_FP16 (ipa_a64_ext.cpp)
+bool IPAHalfScalar(TranslatorVisitor&, u8, Vec, Vec, Vec);
+bool IPAHalfSelect(TranslatorVisitor&, Cond, Vec, Vec, Vec);
+bool IPAFixedToHalf(TranslatorVisitor&, size_t, bool, size_t, Reg, Vec);
+"""
+# file, function, text in the function to replace, its replacement. The
+# operation numbers are ipa_a64_ext.cpp's (add 0, sub 1, mul 2, div 3, max 4,
+# min 5, maxnm 6, minnm 7, nmul 10, sqrt 11).
+_GUARD = "    const auto datasize = FPGetDataSize(type);\n"
+HALF_ROUTES = [
+    *[("floating_point_data_processing_two_register.cpp", name, _GUARD,
+       _GUARD + f"    if (datasize && *datasize == 16) return IPAHalfScalar(*this, {op}, Vm, Vn, Vd);  // ipa-runner patch\n")
+      for name, op in (("FMUL_float", 2), ("FDIV_float", 3), ("FADD_float", 0), ("FSUB_float", 1), ("FMAX_float", 4),
+                       ("FMIN_float", 5), ("FMAXNM_float", 6), ("FMINNM_float", 7), ("FNMUL_float", 10))],
+    ("floating_point_data_processing_one_register.cpp", "FSQRT_float", _GUARD,
+     _GUARD + "    if (datasize && *datasize == 16) return IPAHalfScalar(*this, 11, Vn, Vn, Vd);  // ipa-runner patch\n"),
+    ("floating_point_conditional_select.cpp", "FCSEL_float", _GUARD,
+     _GUARD + "    if (datasize && *datasize == 16) return IPAHalfSelect(*this, cond, Vm, Vn, Vd);  // ipa-runner patch\n"),
+    *[("floating_point_conversion_integer.cpp", name, "    const auto fltsize = FPGetDataSize(type);\n",
+       "    const auto fltsize = FPGetDataSize(type);\n"
+       f"    if (fltsize && *fltsize == 16) return IPAFixedToHalf(*this, intsize, {flag}, 0, Rn, Vd);  // ipa-runner patch\n")
+      for name, flag in (("SCVTF_float_int", "false"), ("UCVTF_float_int", "true"))],
+    *[("floating_point_conversion_fixed_point.cpp", name, "    if (!fltsize || *fltsize == 16) {\n",
+       "    if (!fltsize) {  // ipa-runner patch: FP16 below\n")
+      for name in ("SCVTF_float_fix", "UCVTF_float_fix")],
+    *[("floating_point_conversion_fixed_point.cpp", name, "    const u8 fracbits = 64 - scale.ZeroExtend<u8>();\n",
+       "    const u8 fracbits = 64 - scale.ZeroExtend<u8>();\n"
+       f"    if (*fltsize == 16) return IPAFixedToHalf(*this, intsize, {flag}, fracbits, Rn, Vd);  // ipa-runner patch\n")
+      for name, flag in (("SCVTF_float_fix", "false"), ("UCVTF_float_fix", "true"))],
+]
+
+
+def patch_half_arith() -> int:
+    """Routes the scalar FP16 forms dynarmic refuses to ipa_a64_ext.cpp."""
+    changed = 0
+    impl = DYN / "frontend/A64/translate/impl"
+    for file in sorted({route[0] for route in HALF_ROUTES}):
+        path = impl / file
+        text = path.read_text(encoding="utf-8")
+        if "IPAHalfScalar(TranslatorVisitor&" in text:
+            continue
+        namespace = "namespace Dynarmic::A64 {\n"
+        if text.count(namespace) != 1:
+            sys.exit(f"{file}: expected one A64 namespace")
+        text = text.replace(namespace, namespace + "\n" + HALF_DECLS)
+        for _, name, old, new in (route for route in HALF_ROUTES if route[0] == file):
+            start = text.find(f"bool TranslatorVisitor::{name}(")
+            end = text.find("\n}\n", start)
+            if start < 0 or end < 0 or text.count(old, start, end) != 1:
+                sys.exit(f"{file}: {name}: anchor not found: {old.strip()}")
+            body = text[start:end].replace(old, new, 1)
+            text = text[:start] + body + text[end:]
+        path.write_text(text, encoding="utf-8")
+        changed += 1
+    return changed
 
 
 def replace_once(path: Path, old: str, new: str, done: str) -> bool:
@@ -301,6 +381,11 @@ def main() -> None:
         sys.exit(f"missing {DYN}")
     # The complete files of step 7 contain the results of the steps before.
     if "IsSideExit" in (DYN / "ir" / "microinstruction.h").read_text(encoding="utf-8"):
+        # Decoder entries and the extension source are not part of the
+        # superblock files; both steps are idempotent, so refresh them too.
+        print(f"decoder entries newly enabled: {patch_decoder()} (total wanted {len(ENABLE)})")
+        print(f"extension source registered: {install_ext()} (file copied)")
+        print(f"scalar FP16 arithmetic: {patch_half_arith()} file(s)")
         print(f"blocks with side exits: {install_superblocks()} file(s)")
         return
     print(f"decoder entries newly enabled: {patch_decoder()} (total wanted {len(ENABLE)})")
@@ -309,6 +394,7 @@ def main() -> None:
     print(f"extension source registered: {install_ext()} (file copied)")
     print(f"EL0 top-byte ignore for data accesses: {patch_user_data_tbi()}")
     print(f"scalar FP16 compare: {patch_half_compare()}")
+    print(f"scalar FP16 arithmetic: {patch_half_arith()} file(s)")
     print(f"inline LSE atomics: {patch_inline_atomics()} file(s)")
     print(f"emitted block hook: {patch_block_hook()} file(s)")
     print(f"host memory ordering: {patch_host_ordering()} file(s)")

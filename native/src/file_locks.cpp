@@ -16,6 +16,70 @@ void KernelFiles::release_file_locks(OpenFile& file, const void* owner) {
         file_locks_changed_.notify_all();
 }
 
+void KernelFiles::Namespace::finish_close(std::shared_ptr<OpenFile> file) {
+    // vfs_vnops.c vn_closefile: the last reference to an open file drops the
+    // locks that open file owns.
+    if (file.use_count() != 1 || !file->node) return;
+    if (std::erase_if(file->node->locks, [&](const FileLock& held) { return held.owner == file.get(); }))
+        changed.notify_all();
+}
+
+void KernelFiles::finish_retired() {
+    if (!namespace_->has_retired.exchange(false)) return;
+    std::vector<std::shared_ptr<OpenFile>> retired;
+    {
+        std::lock_guard lock(namespace_->retired_mutex);
+        retired.swap(namespace_->retired);
+    }
+    for (auto& file : retired) namespace_->finish_close(std::move(file));
+}
+
+int KernelFiles::fileport_reference(int fd, std::shared_ptr<void>& file, std::shared_ptr<void>& space,
+                                    std::string& unsupported) {
+    // sys_fileport_makeport: fp_lookup, fg_sendable (EINVAL), then the
+    // GUARD_FILEPORT (1 << 3) check, then fg_ref.
+    std::lock_guard lock(mutex_);
+    const auto it = descriptors_.find(fd);
+    if (it == descriptors_.end()) return 9;
+    const auto& open = it->second.file;
+    if (open->queue || open->semaphore || open->confined) return 22; // not sendable, or FG_CONFINED
+    if (it->second.guard_flags & 8) return -1;
+    // Sockets, pipes, shared memory and NECP descriptors are sendable too;
+    // their state here belongs to one task.
+    if (!open->node || open->pipe || open->socket || open->shm || open->necp) {
+        unsupported = "fileport of a descriptor that is not a vnode";
+        return 0;
+    }
+    file = open;
+    space = namespace_;
+    return 0;
+}
+
+int KernelFiles::fileport_descriptor(const std::shared_ptr<void>& file, const std::shared_ptr<void>& space, int& fd,
+                                     std::string& unsupported) {
+    // fileport_makefd: a new descriptor for the same fileglob, FP_CLOEXEC.
+    if (space != std::shared_ptr<void>(namespace_)) {
+        unsupported = "fileport of an open file of another file system";
+        return 0;
+    }
+    std::lock_guard lock(mutex_);
+    fd = allocate_fd({std::static_pointer_cast<OpenFile>(file), 1});
+    return fd < 0 ? 24 : 0;
+}
+
+void KernelFiles::fileport_release(std::shared_ptr<void> file, const std::shared_ptr<void>& space) {
+    auto names = std::static_pointer_cast<Namespace>(space);
+    auto open = std::static_pointer_cast<OpenFile>(std::move(file));
+    if (!names || !open) return;
+    if (std::unique_lock lock(names->mutex, std::try_to_lock); lock.owns_lock()) {
+        names->finish_close(std::move(open));
+        return;
+    }
+    std::lock_guard lock(names->retired_mutex);
+    names->retired.push_back(std::move(open));
+    names->has_retired = true;
+}
+
 int KernelFiles::whole_file_lock(Cpu& c, OpenFile& file, uint32_t operation, std::unique_lock<std::mutex>& lock) {
     // xnu-10002.81.5 kern_descrip.c sys_flock: LOCK_SH 1, LOCK_EX 2, LOCK_NB 4,
     // LOCK_UN 8. The open description owns the lock, whatever its access mode.

@@ -91,7 +91,7 @@ uint32_t Kernel::ConditionQueue::signal(uint32_t first, uint32_t upto, uint64_t 
 bool Kernel::psynch_condition(Cpu& c, int64_t number) {
     // xnu-10002.81.5 bsd/kern/syscalls.master 303-305 and 312;
     // bsd/pthread/pthread_shims.c delegates to libpthread-519 kern/kern_synch.c
-    // _psynch_cv{wait,signal,broad,clrprepost}. All state below is process-private.
+    // _psynch_cv{wait,signal,broad,clrprepost}.
     const bool wait = number == 305, broad = number == 303, clear = number == 312;
     const auto flags = uint32_t(c.x(wait ? 5 : broad ? 3 : clear ? 6 : 7));
     auto reply = [&](uint32_t value, bool error = false) {
@@ -99,12 +99,11 @@ bool Kernel::psynch_condition(Cpu& c, int64_t number) {
         c.set_pstate(error ? c.pstate() | (1u << 29) : c.pstate() & ~(1u << 29));
         return true;
     };
-    const auto addr = c.x(0);
-    if ((flags & 0x30) == 0x10) {
-        c.fault("psynch condition shared VM object lookup is not implemented", c.pc() - 4, addr);
-        return true;
-    }
     std::unique_lock lock(mutex_);
+    // ksyn_wqfind: PTHREAD_PROCESS_SHARED finds the queue by VM object.
+    const bool shared = (flags & 0x30) == 0x10;
+    uint64_t addr = c.x(0);
+    if (shared && !sync_key(c, c.x(0), addr)) return reply(22, true);
     if (clear) {
         // _psynch_cvclrprepost is also used by first-fit pthread mutex destroy.
         if (flags & 0x2000) {
@@ -148,7 +147,9 @@ bool Kernel::psynch_condition(Cpu& c, int64_t number) {
     if (!wait) return finish(broad ? q->broadcast(l) : q->signal(first, l, target_thread));
     if (c.x(3)) {
         const auto next = uint32_t(c.x(4) >> 32) + step;
-        drop_mutex_locked(c.x(3), next, (flags & 0x1c0) == 0x80);
+        uint64_t mutex = c.x(3);
+        if (shared && !sync_key(c, c.x(3), mutex)) return reply(22, true);
+        drop_mutex_locked(mutex, next, (flags & 0x1c0) == 0x80);
     }
     auto pos = q->position(l);
     if (pos != q->entries.end() && !pos->awakened) {

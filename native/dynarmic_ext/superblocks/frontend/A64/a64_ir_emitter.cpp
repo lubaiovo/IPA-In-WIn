@@ -224,6 +224,23 @@ IR::UAny IREmitter::AtomicCAS(size_t bitsize, const IR::U64& vaddr, const IR::UA
     }
 }
 
+// ipa-runner: FJCVTZS. Bits 31:0 hold the converted word, bit 32 the Z flag.
+IR::U64 IREmitter::IpaFPDoubleToJSInt32(const IR::U64& value) {
+    return Inst<IR::U64>(Opcode::IpaFPDoubleToJSInt32, value);
+}
+
+IR::U16 IREmitter::IpaFPHalf(const IR::U16& a, const IR::U16& b, u8 op) {
+    return Inst<IR::U16>(Opcode::IpaFPHalf, a, b, Imm8(op));
+}
+
+IR::U128 IREmitter::IpaFPVectorHalf(const IR::U128& a, const IR::U128& b, u8 op) {
+    return Inst<IR::U128>(Opcode::IpaFPVectorHalf, a, b, Imm8(op));
+}
+
+IR::U16 IREmitter::IpaFPFixedToHalf(const IR::U64& value, u8 fbits, bool is_unsigned) {
+    return Inst<IR::U16>(Opcode::IpaFPFixedToHalf, value, Imm8(fbits), Imm1(is_unsigned));
+}
+
 IR::U32 IREmitter::GetW(Reg reg) {
     if (reg == Reg::ZR)
         return Imm32(0);

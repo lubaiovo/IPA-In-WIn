@@ -54,7 +54,10 @@ def layouts(source):
     # Metal Shading Language Specification, matrix types and alignment:
     # float4x4 consists of four float4 columns, each aligned to 16 bytes.
     types["float4x4"] = Layout(64, 16, {})
-    for name, body in re.findall(r"struct\s+(\w+)\s*\{([^}]*)\}\s*;", source):
+    # struct name { ... };  and the C form  typedef struct [tag] { ... } name;
+    declared = [(m[1], m[2]) if m[1] else (m[4], m[3]) for m in
+                re.finditer(r"\b(?:struct\s+(\w+)\s*\{([^}]*)\}\s*;|typedef\s+struct\s*\w*\s*\{([^}]*)\}\s*(\w+)\s*;)", source)]
+    for name, body in declared:
         if "[[" in body:
             continue
         fields, at, align = {}, 0, 1
@@ -200,9 +203,12 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
     before, params, body = source[:stage.start()], source[stage.end():end], source[end + 1:]
     types = layouts(before)
     signature, globals_, static_samplers, resources = [], [], [], []
+    # MTLArgument reflection of the declared resources. "active" is whether the
+    # entry body names the argument, before any rewriting of that body.
+    arguments, declared_body = [], body
     buffer_strides, comparison_samplers = {}, []
     array_textures = set()
-    kernel_inputs = []
+    kernel_inputs, vertex_inputs = [], []
     varying_structs = {result} if kind == "vertex" else set()
     # Each Metal argument has a closing attribute pair; the type can include
     # template commas, so separate arguments at ]] rather than at those commas.
@@ -219,9 +225,23 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
                 varying_structs.add(decl.split()[0])
         elif kind == "fragment" and attribute == "position":
             signature.append(f"{decl} : SV_Position")
-        elif attribute in ("instance_id", "base_instance", "thread_position_in_grid", "threadgroup_position_in_grid", "thread_position_in_threadgroup", "front_facing"):
-            semantic = {"instance_id": "SV_InstanceID", "base_instance": "SV_StartInstanceLocation",
-                        "thread_position_in_grid": "SV_DispatchThreadID", "threadgroup_position_in_grid": "SV_GroupID",
+        elif attribute in ("vertex_id", "instance_id", "base_vertex", "base_instance"):
+            # Metal's IDs include the draw's base vertex (vertexStart for
+            # non-indexed draws) and base instance; D3D12's count from zero.
+            # The draw supplies both bases in b0, space3, as for translated AIR.
+            m = re.fullmatch(r"(?:const\s+)?(uint|ushort)\s+(\w+)", decl)
+            if kind != "vertex" or not m:
+                raise Unsupported(f"{attribute} argument {decl} in a {kind} function")
+            vertex = "vertex" in attribute
+            value = "ipa_base_" + ("vertex" if vertex else "instance")
+            if not attribute.startswith("base_"):
+                system = "ipa_" + attribute
+                if not any(p.startswith(f"uint {system} ") for p in signature):
+                    signature.append(f"uint {system} : {'SV_VertexID' if vertex else 'SV_InstanceID'}")
+                value = f"{system} + {value}"
+            vertex_inputs.append(f"{m[1]} {m[2]} = ({m[1]})({value});")
+        elif attribute in ("thread_position_in_grid", "threadgroup_position_in_grid", "thread_position_in_threadgroup", "front_facing"):
+            semantic = {"thread_position_in_grid": "SV_DispatchThreadID", "threadgroup_position_in_grid": "SV_GroupID",
                         "thread_position_in_threadgroup": "SV_GroupThreadID", "front_facing": "SV_IsFrontFace"}[attribute]
             signature.append(f"{decl} : {semantic}")
         elif kind == "kernel" and attribute == "threads_per_simdgroup":
@@ -261,12 +281,15 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
                 raise Unsupported(decl)
             globals_.append(f"{prefix} {binding_name} : register({register}{idx}, space1);")
             resources.append([attribute, int(idx), register, 1, ident])
+            arguments.append(dict(name=ident, type="buffer", index=int(idx),
+                                  access="read_write" if register == "u" else "read_only"))
         elif attribute == "sampler":
             compare = bool(re.search(r"\.\s*sample_compare\s*\(\s*" + re.escape(ident) + r"\s*,", body))
             if compare:
                 comparison_samplers.append(int(idx))
             globals_.append(f"{'SamplerComparisonState' if compare else 'SamplerState'} {ident} : register(s{idx});")
             resources.append([attribute, int(idx), "s", 0, ident])
+            arguments.append(dict(name=ident, type="sampler", index=int(idx), access="read_only"))
         elif attribute == "texture":
             # Metal texture templates default to access::sample when the
             # second argument is omitted. Only explicit access::write needs a UAV.
@@ -282,6 +305,9 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
             register = "u" if rw else "t"
             globals_.append(f"{'RW' if rw else ''}Texture{dim}<{data}> {ident} : register({register}{idx});")
             resources.append([attribute, int(idx), register, 0, ident])
+            arguments.append(dict(name=ident, type="texture", index=int(idx),
+                                  access="write_only" if rw else "read_only",
+                                  texture=m[2], data=m[3], depth=m[1] == "depth"))
         else:
             raise Unsupported(f"stage argument attribute {attribute}")
 
@@ -296,7 +322,8 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
     before, body = re.sub(pattern, immutable_sampler, before), re.sub(pattern, immutable_sampler, body)
     remap = re.search(r"#define\s+XLT_REMAP_O\s+\{([\d,\s]+)\}", before)
     colors = list(map(int, remap[1].split(","))) if remap else []
-    before = re.sub(r"#ifndef XLT_REMAP_O.*?#endif\s*constexpr constant uint xlt_remap_o\[\] = XLT_REMAP_O;", "", before, flags=re.S)
+    # The #ifndef guard is gone when the compiler resolved the conditionals first.
+    before = re.sub(r"(?:#ifndef XLT_REMAP_O.*?#endif\s*)?constexpr constant uint xlt_remap_o\[\] = XLT_REMAP_O;", "", before, flags=re.S)
     def semantic(m):
         value = m[1].strip()
         if value == "position": return ": SV_Position"
@@ -324,6 +351,12 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
         before = re.sub(pattern, add_implicit_semantics, before)
     before = re.sub(r"(?m)^constant\s+", "static const ", before)
     head = ""
+    if vertex_inputs:
+        if re.search(r"\b(?:ipa_vertex_id|ipa_instance_id|ipa_base_vertex|ipa_base_instance|IPAVertexBase)\b", source):
+            raise Unsupported("vertex base wrapper name collision")
+        globals_.append("cbuffer IPAVertexBase : register(b0, space3) { uint ipa_base_vertex; uint ipa_base_instance; };")
+        brace = body.index("{") + 1
+        body = body[:brace] + "\n" + "\n".join(vertex_inputs) + "\n" + body[brace:]
     if kind == "kernel":
         if not threadgroup or len(threadgroup) != 3: raise Unsupported("compute threadgroup dimensions required")
         head = "[numthreads(%d,%d,%d)]\n" % tuple(threadgroup)
@@ -355,7 +388,10 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
     before = calls(before, array_textures)
     body = calls(body, array_textures)
     body = lower_designated_returns(body, result)
-    for metal, hlsl in (("fract", "frac"), ("rint", "round"), ("dfdx", "ddx"), ("dfdy", "ddy")):
+    # HLSL's fma takes only double. Metal's fma rounds once; D3D's mad may be
+    # fused or rounded twice (within 1 ulp), and drivers emit hardware FMA.
+    for metal, hlsl in (("fract", "frac"), ("rint", "round"), ("dfdx", "ddx"), ("dfdy", "ddy"), ("fma", "mad")):
+        before = re.sub(r"\b" + metal + r"\(", hlsl + "(", before)   # shared helper functions
         body = re.sub(r"\b" + metal + r"\(", hlsl + "(", body)
     body = re.sub(r"\bdiscard_fragment\(\)", "discard", body)
     profile = {"vertex": "vs", "fragment": "ps", "kernel": "cs"}[kind] + "_6_8"
@@ -386,7 +422,12 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
     }}
 }};
 """ + hlsl
-    meta = dict(entry=name, profile=profile, resources=resources, static_samplers=static_samplers)
+    for argument in arguments:
+        argument["active"] = re.search(r"\b" + re.escape(argument["name"]) + r"\b", declared_body) is not None
+    meta = dict(entry=name, profile=profile, resources=resources, static_samplers=static_samplers,
+                arguments=arguments)
+    if vertex_inputs:
+        meta["base_ids"] = True
     if buffer_strides:
         meta["buffer_strides"] = buffer_strides
     if comparison_samplers:

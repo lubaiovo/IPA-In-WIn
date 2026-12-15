@@ -1,6 +1,7 @@
 // xnu-10002.81.5 bsd/sys/attr.h and bsd/vfs/vfs_attrlist.c::getvolattrlist.
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -79,6 +80,31 @@ int main(int argc, char** argv) {
         if (matches != 1 || statfs("/var/absent-statfs-test", &data) != -1 || errno != ENOENT ||
             fstatfs(fd, &data) != -1 || errno != EBADF) return 10;
         printf("data mount path, descriptor and enumeration agree\n");
+        // getvolattrlist packs FSTYPE, IOBLOCKSIZE, MOUNTPOINT, MOUNTFLAGS and
+        // MOUNTEDDEVICE in bit order; the two names follow in the variable section.
+        struct attrlist identity = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+            .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_FSID,
+            .volattr = ATTR_VOL_FSTYPE | ATTR_VOL_IOBLOCKSIZE | ATTR_VOL_MOUNTPOINT | ATTR_VOL_MOUNTFLAGS | ATTR_VOL_MOUNTEDDEVICE};
+        struct __attribute__((packed, aligned(4))) {
+            uint32_t size;
+            attribute_set_t mask;
+            fsid_t fsid;
+            uint32_t type, io_size;
+            attrreference_t on;
+            uint32_t flags;
+            attrreference_t from;
+            char names[2 * MAXPATHLEN];
+        } ids;
+        if (statfs("/var", &data) || getattrlist("/private/var/mobile", &identity, &ids, sizeof ids, FSOPT_NOFOLLOW) ||
+            ids.mask.commonattr != (ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_FSID) || ids.mask.volattr != identity.volattr ||
+            memcmp(&ids.fsid, &data.f_fsid, sizeof(fsid_t)) || ids.type != data.f_type ||
+            ids.io_size != (uint32_t)data.f_iosize || ids.flags != MNT_LOCAL ||
+            strcmp((const char*)&ids.on + ids.on.attr_dataoffset, data.f_mntonname) ||
+            strcmp((const char*)&ids.from + ids.from.attr_dataoffset, data.f_mntfromname) ||
+            ids.on.attr_length != strlen(data.f_mntonname) + 1 ||
+            (const char*)&ids.on + ids.on.attr_dataoffset != ids.names ||
+            ids.size != offsetof(typeof(ids), names) + ((ids.on.attr_length + 3) & ~3u) + ((ids.from.attr_length + 3) & ~3u)) return 16;
+        printf("data volume type, I/O size and mount names agree with statfs\n");
     } else if (errno != ENOENT) return 8;
     int existing = open("/", O_RDONLY);
     struct rlimit limits, actual;

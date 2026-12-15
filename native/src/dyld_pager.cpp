@@ -133,6 +133,10 @@ int KernelFiles::map_with_linking(Cpu& c, std::string& stop) {
         if (!r.size || it == node->signatures.begin()) return 22;
         const auto& [base, sig] = *std::prev(it);
         if (!contains(sig.end_offset, r.offset - base, r.size)) return 22;
+        if (!sig.detached_directory.empty()) {
+            stop = "dyld pager detached signature page validation is not implemented";
+            return 0;
+        }
         if (!contains(GuestMemory::kAddressLimit, r.address, r.size) || r.offset >= node->size()) return 22;
         if ((r.prot & ~3u) || ((r.address | r.size | r.offset) & (page_size - 1))) {
             stop = "unaligned region or extended protections " + std::to_string(r.prot) + " are not implemented";

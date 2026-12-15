@@ -42,6 +42,16 @@ int main(void) {
     CHECK(info(TASK_ABSOLUTETIME_INFO, &absolute, TASK_ABSOLUTETIME_INFO_COUNT) && absolute.total_user >= absolute.threads_user && absolute.threads_user);
     task_power_info_data_t power;
     CHECK(info(TASK_POWER_INFO, &power, TASK_POWER_INFO_COUNT) && power.total_user >= absolute.total_user);
+    // TASK_POWER_INFO_V2 takes the old count too, and returns as many words as asked for.
+    task_power_info_v2_data_t power2;
+    mach_msg_type_number_t count2 = TASK_POWER_INFO_V2_COUNT_OLD, short2 = TASK_POWER_INFO_V2_COUNT_OLD - 1;
+    CHECK(task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&power2, &short2) == KERN_INVALID_ARGUMENT);
+    CHECK(task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&power2, &count2) == KERN_SUCCESS &&
+          count2 == TASK_POWER_INFO_V2_COUNT_OLD);
+    count2 = TASK_POWER_INFO_V2_COUNT;
+    CHECK(task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&power2, &count2) == KERN_SUCCESS &&
+          count2 == TASK_POWER_INFO_V2_COUNT && power2.cpu_energy.total_user >= power.total_user &&
+          !power2.gpu_energy.task_gpu_utilisation);
     task_flags_info_data_t flags;
     CHECK(info(TASK_FLAGS_INFO, &flags, TASK_FLAGS_INFO_COUNT) && flags.flags == 3);
     task_extmod_info_data_t external;

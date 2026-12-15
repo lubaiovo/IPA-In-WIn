@@ -1,6 +1,7 @@
 #include "d3d12_surface.h"
 #include <d3dcompiler.h>
 #include <cstring>
+#include <cstddef>
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
@@ -30,9 +31,17 @@ constexpr char shader[] = R"(
         float saturation;
         float reduction;  // source pixels along one side of a reduced pixel
         float4 taps[4];   // two each: offset in texels and weight
+        float4 curve;     // luminance curve, Horner coefficients
+        float curve_amount;
+        float brightness;
+        float4 crop;      // shown part of a plane's picture: origin, size
+        float4 color_matrix[3]; // RGB rows, with alpha-scaled bias in w
+        uint color_matrix_mode;
     };
     SamplerState filtering : register(s0);
-    float4 pixel(Vertex v) : SV_Target { return overlay.SampleLevel(filtering, v.uv, 0); }
+    float4 pixel(Vertex v) : SV_Target { return overlay.SampleLevel(filtering, crop.xy + v.uv*crop.zw, 0); }
+    // A drawable in a rounded clip: its picture times the clip's coverage.
+    float4 masked(Vertex v) : SV_Target { return pixel(v)*coverage.SampleLevel(filtering, v.uv, 0).a; }
     // The mean of a square of source pixels, four of them in one linear sample.
     float4 reduce(Vertex v) : SV_Target {
         float2 corner = floor(v.pos.xy)*reduction;
@@ -56,7 +65,18 @@ constexpr char shader[] = R"(
     }
     float4 backdrop(Vertex v) : SV_Target {
         float4 color = overlay.SampleLevel(filtering,clamp(v.pos.xy/reduction,0.5,size-0.5)*texel,0);
+        // QuartzCore's luminanceCurve, then the saturation and brightness matrices.
+        float y = dot(color.rgb,float3(.2125,.7154,.0721));
+        y = saturate(((curve.x*y+curve.y)*y+curve.z)*y+curve.w);
+        color.rgb = lerp(color.rgb,y,curve_amount);
         color.rgb = lerp(dot(color.rgb,float3(0.2126,0.7152,0.0722)),color.rgb,saturation);
+        color.rgb += brightness*color.a;
+        if (color_matrix_mode == 1) {
+            float3 rgb = color.rgb;
+            color.rgb = float3(dot(color_matrix[0].xyz,rgb) + color_matrix[0].w*color.a,
+                               dot(color_matrix[1].xyz,rgb) + color_matrix[1].w*color.a,
+                               dot(color_matrix[2].xyz,rgb) + color_matrix[2].w*color.a);
+        }
         return lerp(unfiltered.Load(int3(int2(v.pos.xy),0)),color,coverage.SampleLevel(filtering,v.uv,0).a);
     }
 )";
@@ -77,7 +97,7 @@ void D3D12Surface::create_overlay_pipeline() {
     table.DescriptorTable = {1,&range};
     table.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[1].Constants = {0,0,24};
+    parameters[1].Constants = {0,0,49};
     parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_STATIC_SAMPLER_DESC sampler{};
     sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -109,6 +129,9 @@ void D3D12Surface::create_overlay_pipeline() {
     desc.SampleDesc.Count = desc.NumRenderTargets = 1;
     desc.RTVFormats[0] = targets_[0]->GetDesc().Format;
     check(device_->CreateGraphicsPipelineState(&desc,IID_PPV_ARGS(&overlay_pipeline_)), "Create UIKit overlay pipeline");
+    ps = compile("masked","ps_5_0");
+    desc.PS = {ps->GetBufferPointer(),ps->GetBufferSize()};
+    check(device_->CreateGraphicsPipelineState(&desc,IID_PPV_ARGS(&masked_pipeline_)), "Create masked overlay pipeline");
     // A backdrop replaces the pixels within its mask, including their alpha.
     // Source-over would count the underlying color twice on transparent bases.
     blend.BlendEnable = FALSE;
@@ -179,9 +202,21 @@ void D3D12Surface::blend_backdrop(const WindowOverlay& layer, size_t slot, D3D12
     barrier(backdrop_source_.Get(),D3D12_RESOURCE_STATE_COPY_DEST,read);
     transition(D3D12_RESOURCE_STATE_RENDER_TARGET);
 
-    struct Constants { float texel[2], size[2], axis[2], saturation, reduction, taps[4][4]; } constants{};
-    static_assert(sizeof constants == 24*4);
+    struct Constants {
+        float texel[2], size[2], axis[2], saturation, reduction, taps[4][4], curve[4], curve_amount, brightness;
+        float padding[2], crop[4], color_matrix[12];
+        uint32_t color_matrix_mode;
+    } constants{};
+    static_assert(offsetof(Constants,crop) == 32*4);
+    static_assert(offsetof(Constants,color_matrix) == 36*4);
+    static_assert(offsetof(Constants,color_matrix_mode) == 48*4);
+    static_assert(sizeof constants == 49*4);
     constants.saturation = layer.saturation;
+    std::copy(std::begin(layer.curve), std::end(layer.curve), std::begin(constants.curve));
+    constants.curve_amount = layer.curve_amount; constants.brightness = layer.brightness;
+    std::copy(std::begin(layer.crop), std::end(layer.crop), std::begin(constants.crop));
+    std::copy(std::begin(layer.color_matrix), std::end(layer.color_matrix), std::begin(constants.color_matrix));
+    constants.color_matrix_mode = layer.color_matrix_mode;
     constants.reduction = float(factor);
     UINT table = UINT(slot)*kOverlayViews;
     const UINT stride = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -195,7 +230,7 @@ void D3D12Surface::blend_backdrop(const WindowOverlay& layer, size_t slot, D3D12
         const auto desc = (*textures.begin())->GetDesc();
         constants.texel[0] = 1.f/float(desc.Width); constants.texel[1] = 1.f/float(desc.Height);
         constants.size[0] = w; constants.size[1] = h;
-        list_->SetGraphicsRoot32BitConstants(1,24,&constants,0);
+        list_->SetGraphicsRoot32BitConstants(1,49,&constants,0);
     };
     const D3D12_VIEWPORT whole{0,0,float(small_w),float(small_h),0,1};
     list_->RSSetViewports(1,&whole);
@@ -345,6 +380,27 @@ void D3D12Surface::blend_overlay(const WindowOverlay& overlay) {
         }
         D3D12_VIEWPORT viewport{layer.x*width_,layer.y*height_,layer.span_x*width_,layer.span_y*height_,0,1};
         list_->RSSetViewports(1,&viewport);
+        uint32_t plane_constants[49]{};
+        std::memcpy(plane_constants+32,layer.crop,sizeof layer.crop);
+        list_->SetGraphicsRoot32BitConstants(1,49,plane_constants,0);
+        if (layer.masked) {
+            if (!cache.gpu_texture || layer.rgba.empty()) throw std::invalid_argument("masked UIKit overlay plane");
+            ID3D12Resource* texture = cache.gpu_texture.Get();
+            auto cpu = overlay_view_->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += slot*kOverlayViews*stride;
+            auto gpu = overlay_view_->GetGPUDescriptorHandleForHeapStart(); gpu.ptr += slot*kOverlayViews*stride;
+            device_->CreateShaderResourceView(texture,nullptr,cpu); cpu.ptr += stride;
+            device_->CreateShaderResourceView(cache.texture.Get(),nullptr,cpu);
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Transition = {texture,0,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            list_->ResourceBarrier(1,&barrier);
+            list_->SetPipelineState(masked_pipeline_.Get());
+            list_->SetGraphicsRootDescriptorTable(0,gpu);
+            list_->DrawInstanced(3,1,0,0);
+            list_->SetPipelineState(overlay_pipeline_.Get());
+            std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
+            list_->ResourceBarrier(1,&barrier);
+            continue;
+        }
         for (unsigned kind = 0; kind < 2; ++kind) {
             ID3D12Resource* texture = kind ? cache.gpu_texture.Get() : (!layer.rgba.empty() ? cache.texture.Get() : nullptr);
             if (!texture) continue;

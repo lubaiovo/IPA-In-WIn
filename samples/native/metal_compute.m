@@ -1,6 +1,11 @@
 #import <Metal/Metal.h>
 #include <stdio.h>
 
+@protocol ComputeDevice
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc
+                                                             error:(NSError **)error;
+@end
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -26,6 +31,8 @@ int main(void) {
         id<MTLComputePipelineState> pixels = [dev newComputePipelineStateWithDescriptor:pd options:0 reflection:nil error:&error];
         if (!pipeline || !pixels || pipeline.maxTotalThreadsPerThreadgroup < 8 ||
             pixels.maxTotalThreadsPerThreadgroup != 16 || ![pixels.label isEqualToString:pd.label]) return 2;
+        pixels = [(id<ComputeDevice>)dev newComputePipelineStateWithDescriptor:pd error:&error];
+        if (!pixels || pixels.maxTotalThreadsPerThreadgroup != 16 || ![pixels.label isEqualToString:pd.label]) return 11;
         unsigned width = (unsigned)pipeline.threadExecutionWidth;
         if (!width || width > pipeline.maxTotalThreadsPerThreadgroup) return 2;
         uint32_t initial[22];

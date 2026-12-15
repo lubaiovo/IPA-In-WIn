@@ -1,6 +1,8 @@
 #include "necp_client.h"
+#include "multipath.h"
 #include "guest_process.h"
 #include "network_interfaces.h"
+#include "layout.h"
 #include <algorithm>
 #include <cstring>
 #include <random>
@@ -128,6 +130,22 @@ NecpDescriptor::Id new_id(bool flow = false) {
 }
 }
 
+// xnu-10002.81.5 bsd/net/necp.h: sizeof(necp_all_stats) is 152 (the QUIC
+// member) and sizeof(necp_all_kstats) 160; necp_arena_initialize sizes the
+// arena objects with their maximum.
+constexpr uint64_t kStatsSize = 152, kStatsObject = 160, kStatsObjects = 512;
+
+NecpDescriptor::~NecpDescriptor() {
+    // necp_fd_close -> necp_stats_arenas_destroy unmaps the arena.
+    if (stats_memory_ && stats_base_) stats_memory_->unmap(stats_base_, stats_size_);
+}
+
+void NecpDescriptor::release_stats(Flow& flow) {
+    // necp_destroy_flow_stats returns the object to the arena cache.
+    if (flow.stats_slot >= 0) stats_used_[size_t(flow.stats_slot)] = false;
+    flow.stats_slot = -1;
+}
+
 NecpDescriptor::Id NecpDescriptor::add_flow(const Id& client) {
     Id id;
     do { id = new_id(true); } while (flows.contains(id));
@@ -139,6 +157,40 @@ void NecpDescriptor::mark(Flow& flow, bool unread) {
     flow.unread = unread;
     if (unread) ++unread_count;
     else --unread_count;
+}
+// necp_client_register_multipath_cb: an interface tracker, not the socket
+// flow. Only mptcp_subflow_socreate registers a TCP PCB on this registration.
+int NecpDescriptor::register_multipath(Id& id, const std::shared_ptr<Multipath>& parent) {
+    std::lock_guard lock(mutex_);
+    if (!flows.contains(id)) {
+        if (!clients.contains(id)) return 2;
+        // necp_client_find_flow takes the RB root for a client UUID. We
+        // only have an unambiguous root when there is at most one entry.
+        Id registration{};
+        for (auto& [key, f] : flows) if (f.client == id) {
+            if (registration != Id{}) return -1;
+            registration = key;
+        }
+        id = registration == Id{} ? add_flow(id) : registration;
+    }
+    auto& flow = flows.at(id);
+    if (flow.socket || !flow.multipath.expired()) return -1;
+    flow.multipath = parent; // weak: unregistered on last parent close
+    // necp_flow_add_interface_flows, mptcp_session_necp_cb(INITIAL).
+    // Same eligible interfaces as the client's INTERFACE_OPTION TLVs.
+    const auto& result = clients.at(flow.client).online_result;
+    for (size_t at = 0; at + 5 <= result.size();) {
+        uint32_t size;
+        std::memcpy(&size, &result[at+1], 4);
+        if (size > result.size() - at - 5) break;
+        if (result[at] == 9 && size >= 4) {
+            uint32_t index;
+            std::memcpy(&index, &result[at+5], 4);
+            parent->interfaces.push_back(index);
+        }
+        at += 5 + size;
+    }
+    return 0;
 }
 bool NecpDescriptor::attach_socket(const Id& id, const void* socket) {
     // necp_client.c::necp_client_register_socket_inner.
@@ -233,17 +285,23 @@ int NecpDescriptor::action(Cpu& c, uint64_t& copied, std::string& unsupported) {
         std::erase_if(flows, [&](auto& f) {
             if (f.second.client != id) return false;
             mark(f.second, false);
+            release_stats(f.second);
             return true;
         });
         return 0;
     }
     if (op == 17) {
-        // necp_client_add_flow, struct necp_client_add_flow: agent uuid,
-        // registration uuid, flags, number of statistics requests.
-        constexpr size_t header = 36;
-        if (!id_addr || id_len != id.size() || !buf || length < header || length > 4096) return 22;
-        std::vector<uint8_t> request(static_cast<size_t>(length));
-        if (!c.proc.mem.read(id_addr, id.data(), id.size()) || !c.proc.mem.read(buf, request.data(), request.size())) return 14;
+        // necp_client_add_flow, struct necp_client_add_flow (packed): agent
+        // uuid, registration uuid, flags, number of statistics requests, then
+        // struct necp_client_flow_stats {type, version, size, addr} (24 bytes).
+        // The buffer is 36 bytes up to 4 * sizeof(necp_client_add_flow_default)
+        // (60); one that fits the default is read into a zeroed default.
+        constexpr size_t header = 36, default_size = 60;
+        if (!id_addr || id_len != id.size()) return 22;
+        if (!buf || length < header || length > 4 * default_size) return 22;
+        if (!c.proc.mem.read(id_addr, id.data(), id.size())) return 14;
+        std::vector<uint8_t> request(std::max<size_t>(size_t(length), default_size));
+        if (!c.proc.mem.read(buf, request.data(), size_t(length))) return 14;
         auto it = clients.find(id);
         if (it == clients.end()) return 2;
         uint16_t flags, statistics;
@@ -251,16 +309,50 @@ int NecpDescriptor::action(Cpu& c, uint64_t& copied, std::string& unsupported) {
         std::memcpy(&statistics, &request[34], 2);
         // ALLOW_NEXUS finds none here: the registration is then for a socket.
         if (flags & (4 | 8)) { unsupported = "NECP flow of a browse or resolution agent"; return 0; }
-        if (statistics) { unsupported = "NECP flow statistics"; return 0; }
         const Id flow = add_flow(id);
-        return c.proc.mem.write(buf + 16, flow.data(), flow.size()) ? 0 : 14;
-    }
-    if (op == 18) {
+        std::copy(flow.begin(), flow.end(), request.begin() + 16);
+        if (statistics) {
+            // necp_arena_initialize, then necp_stats_initialize for the first
+            // request only; its errors are ignored and leave the request as is.
+            if (!stats_base_) {
+                const uint64_t size = GuestMemory::page_ceil(kStatsObject * kStatsObjects);
+                const auto at = c.proc.mem.map_anywhere(size, layout::kMmapBase, GuestMemory::kPage,
+                                                        GuestMemory::kAddressLimit, kProtRead | kProtWrite,
+                                                        "necp stats arena");
+                if (at) {
+                    stats_memory_ = &c.proc.mem;
+                    stats_base_ = *at, stats_size_ = size;
+                    stats_used_.assign(kStatsObjects, false);
+                }
+            }
+            uint32_t type, version, size;
+            std::memcpy(&type, &request[header], 4);
+            std::memcpy(&version, &request[header + 4], 4);
+            std::memcpy(&size, &request[header + 8], 4);
+            // necp_client_stats_bufreq: TCP, UDP or QUIC version 1, and the
+            // size of necp_all_stats. The ustats header gets type and version.
+            if (stats_base_ && type >= 1 && type <= 3 && version == 1 && size == kStatsSize) {
+                const auto free_slot = std::find(stats_used_.begin(), stats_used_.end(), false);
+                if (free_slot != stats_used_.end()) {
+                    const auto slot = size_t(free_slot - stats_used_.begin());
+                    const uint64_t address = stats_base_ + slot * kStatsObject;
+                    std::array<uint8_t, kStatsSize> object{};
+                    std::memcpy(object.data(), &type, 4);
+                    std::memcpy(object.data() + 4, &version, 4);
+                    if (!c.proc.mem.write(address, object.data(), object.size())) return 14;
+                    stats_used_[slot] = true;
+                    flows[flow].stats_slot = int(slot);
+                    std::memcpy(&request[header + 16], &address, 8);
+                }
+            }
+        }
+        return c.proc.mem.write(buf, request.data(), size_t(length)) ? 0 : 14;
+    }    if (op == 18) {
         // necp_client_remove_flow: an unknown flow is not an error, and the
         // optional interface statistics have no counterpart here.
         if (!id_addr || id_len != id.size()) return 22;
         if (!c.proc.mem.read(id_addr, id.data(), id.size())) return 14;
-        if (auto it = flows.find(id); it != flows.end()) { mark(it->second, false); flows.erase(it); }
+        if (auto it = flows.find(id); it != flows.end()) { mark(it->second, false); release_stats(it->second); flows.erase(it); }
         return 0;
     }
     if (op == 11) {

@@ -48,6 +48,118 @@ def specialize(source, values, template):
     return result
 
 
+# 21D61 GPUCompiler.framework/Libraries/lib/clang/32023.116/include/metal/
+# TargetConditionals.h, its __is_target_os(ios) branch for a device (neither
+# the simulator nor macabi environment).
+TARGET_CONDITIONALS = """#ifndef __TARGETCONDITIONALS__
+#define __TARGETCONDITIONALS__
+#define TARGET_OS_MAC 1
+#define TARGET_OS_WIN32 0
+#define TARGET_OS_UNIX 0
+#define TARGET_OS_OSX 0
+#define TARGET_OS_IPHONE 1
+#define TARGET_OS_IOS 1
+#define TARGET_OS_VISION 0
+#define TARGET_OS_TV 0
+#define TARGET_OS_WATCH 0
+#define TARGET_OS_SIMULATOR 0
+#define TARGET_OS_MACCATALYST 0
+#endif
+"""
+
+
+METAL_CONFIG_LINE = re.compile(r"\s*(?://.*|#\s*(?:if|ifdef|ifndef|endif|define)\b.*|)")
+
+
+def metal_config_text(config):
+    """The device's include/metal/metal_config, sent by the guest. It holds
+    only #define lines under #if on __METAL_IOS__ / __METAL_VERSION__;
+    anything else means a header this code has not been checked against."""
+    for line in config.splitlines():
+        if not METAL_CONFIG_LINE.fullmatch(line):
+            raise Unsupported("metal_config line " + line.strip()[:80])
+    return config
+
+
+def system_headers(source, metal_config=None):
+    """Resolve the headers the device's Metal compiler provides. Guest text
+    must not instruct DXC's preprocessor to read host files."""
+    lines = []
+    configured = False
+    for line in source.replace("\\\r\n", "").replace("\\\n", "").splitlines():
+        directive = re.fullmatch(r"\s*#\s*(include|import)\s*(.*?)\s*", line)
+        if not directive:
+            lines.append(line)
+        elif re.fullmatch(r"<(metal_stdlib|metal_texture)>", directive[2]):
+            # The translator supplies the standard library. metal_stdlib
+            # starts with metal_config's feature-test macros (__HAVE_*__),
+            # guarded by its own include guard.
+            if metal_config is not None and not configured:
+                lines.append(metal_config_text(metal_config))
+                configured = True
+            lines.append("#include " + directive[2])
+        elif directive[2] == "<TargetConditionals.h>":
+            lines.append(TARGET_CONDITIONALS)
+        else:
+            raise Unsupported("MSL include directive " + directive[2])
+    result = "\n".join(lines)
+    feature = re.search(r"\b__HAVE_\w+__", result)
+    if feature and not configured:
+        raise Unsupported("MSL feature test macro " + feature[0] + " without metal_stdlib's metal_config")
+    return result
+
+
+CONDITIONAL = re.compile(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b")
+
+
+def resolve_conditionals(source, defines, request_dir):
+    """Keep the lines of the active #if/#ifdef branches, as the C preprocessor
+    of the Metal compiler selects them with the source's own #define/#undef
+    and the compile options' macros. Macros are not expanded: every other
+    line, directives included, comes out unchanged. DXC's preprocessor decides
+    each condition; each line goes through it as a marker token."""
+    lines = source.split("\n")
+    # Directives are recognised outside comments only.
+    masked = re.sub(r"/\*.*?\*/|//[^\n]*", lambda m: re.sub(r"[^\n]", " ", m[0]), source, flags=re.S).split("\n")
+    if not any(CONDITIONAL.match(line) for line in masked):
+        return source
+    marked = []
+    for n, line in enumerate(masked):
+        if CONDITIONAL.match(line):
+            marked.append(line)
+        elif re.match(r"\s*#\s*(define|undef)\b", line):
+            marked.append(line)               # state for later conditions
+            marked.append(f"__IPA_LINE_{n}__")
+        elif re.match(r"\s*#\s*error\b", line):
+            marked.append(line)               # an active #error fails the compile
+        else:                                 # code, #pragma, #include <metal_stdlib>
+            marked.append(f"__IPA_LINE_{n}__")
+    prefix = "".join(f"#define {k} {int(v) if isinstance(v,bool) else v}\n" for k, v in defines.items())
+    file = request_dir / "conditionals.hlsl"
+    file.write_text(prefix + "\n".join(marked), encoding="utf8")
+    output = file.with_suffix(".i")
+    proc = subprocess.run([str(find_dxc()), "-P", "-Fi", str(output), str(file)], capture_output=True, timeout=40,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if proc.returncode:
+        raise CompilationError(proc.stderr.decode("utf8","replace")[:4096])
+    keep = [int(n) for n in re.findall(r"__IPA_LINE_(\d+)__", output.read_text(encoding="utf8"))]
+    if keep != sorted(set(keep)):
+        raise CompilationError("Metal preprocessor line order")
+    return "\n".join(lines[n] for n in keep)
+
+
+def predefined_macros(options):
+    """The Metal compiler's predefined target macros (metal_config tests
+    __METAL_IOS__ and __METAL_VERSION__, major*100 + minor*10)."""
+    version = options.get("languageVersion")
+    if version is None:
+        return {}
+    major, minor = version >> 16, version & 0xffff
+    if not (1 <= major <= 3 and minor <= 9):
+        raise Unsupported(f"MTLLanguageVersion 0x{version:x}")
+    return {"__METAL_IOS__": 1, "__METAL_VERSION__": major * 100 + minor * 10}
+
+
 def stage_sources(source):
     # Preserve common types, functions and macros. Translate each entry with
     # only its own parameter/resource declarations in HLSL global scope.
@@ -163,15 +275,13 @@ def link_stage_interface(hlsl, meta, outputs):
 def compile_library(request_dir, shader_model=0x68, wave_size=0):
     source = (request_dir/"source.metal").read_text(encoding="utf8")
     options = json.loads((request_dir/"options.json").read_text(encoding="utf8"))
-    # Guest text must not instruct DXC's preprocessor to read host files.
-    for line in source.replace("\\\r\n", "").replace("\\\n", "").splitlines():
-        if re.match(r"\s*#\s*(include|import)", line) and not re.fullmatch(
-                r"\s*#include\s*<(metal_stdlib|metal_texture)>\s*", line):
-            raise Unsupported("MSL include directive")
+    source = system_headers(source, options.get("metalConfig"))
     defines = options.get("macros", {})
     for key, value in defines.items():
         if not re.fullmatch(r"[A-Za-z_]\w*", key) or not re.fullmatch(r"[\w .,{}+\-]*", str(value)):
             raise Unsupported("MTLCompileOptions preprocessor macro " + key)
+    defines = {**predefined_macros(options), **defines}
+    source = resolve_conditionals(source, defines, request_dir)
     template = "function_constant" in source and "specialize" not in options
     compiler = find_dxc()
     compiler_id = hashlib.sha256(compiler.read_bytes()).hexdigest().encode()

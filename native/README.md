@@ -14,11 +14,11 @@
 
 ## 当前进度
 
-本次源码快照对应 2026-12-05 第三十五阶段。历史开发记录中基础回归 26/26、完整回归 344/344。此次源码打包的构建与检查结果另见 [RELEASE_CHECK.md](../docs/RELEASE_CHECK.md)。
+本次源码快照对应 2026-12-09 第三十六阶段，构建与回归结果见 [RELEASE_CHECK.md](../docs/RELEASE_CHECK.md)，各版本变化见 [CHANGELOG.md](../CHANGELOG.md)。
 
-近期完成了非固定 mmap 高地址提示的一次低地址重试、部分套接字选项和单次发送标志、服务实例终止、IOSurface 元数据与共享像素、半精度浮点比较等能力。
+近期完成了 JavaScriptCore 使用的 FJCVTZS 指令，以及超出文件末尾的共享文件映射（访问末尾外的页得到 SIGBUS，文件增长后按需挂载，缩短时撤下），此前还有 mmap 高地址提示重试、套接字选项、服务实例终止、IOSurface 共享像素等能力。
 
-当前明确待办：JavaScriptCore 的 FJCVTZS 指令；超文件末尾共享映射的分页与 SIGBUS 语义；部分同步系统服务查询；WebKit 完整可见渲染和更广泛应用兼容。某项独立测试通过表示对应测试路径已验证，应用级行为仍需逐项复测。
+当前明确待办：WebContent 中 JavaScriptCore 的 JIT 路径；部分同步系统服务查询（如 MobileGestalt）；WebKit 完整可见渲染；OpenGL ES；更广泛的应用兼容。某项独立测试通过表示对应测试路径已验证，应用级行为仍需逐项复测。
 
 ## 如何推进内核层
 

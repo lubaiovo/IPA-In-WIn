@@ -3,6 +3,7 @@
 #include "file_page.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <climits>
 #include <stdexcept>
@@ -76,7 +77,11 @@ struct KernelFiles::VolumeStore {
     bool unsynced = false; // committed, but the log is not on the disk yet
     ~VolumeStore() { if (db) sqlite3_close(db); }
 };
-KernelFiles::KernelFiles() {
+KernelFiles::Namespace::Namespace() = default;
+KernelFiles::Namespace::~Namespace() = default;
+KernelFiles::KernelFiles(KernelFiles* shared)
+    : namespace_(shared ? shared->namespace_ : std::make_shared<Namespace>()) {
+    std::lock_guard lock(mutex_);
     // Studio supplies no input and captures the two output channels separately.
     for (int stream = 0; stream < 3; ++stream) {
         auto file = std::make_shared<OpenFile>();
@@ -91,7 +96,9 @@ KernelFiles::KernelFiles() {
 KernelFiles::~KernelFiles() = default;
 
 bool KernelFiles::open_data_volume(Process& process, const std::filesystem::path& root, std::string& home, std::string& error) {
+    std::lock_guard lock(mutex_);
     try {
+        if (volume_) throw std::runtime_error("this file system already has its data volume");
         const auto& bundle = process.bundle_identifier;
         if (bundle.empty()) throw std::runtime_error("application data volume requires CFBundleIdentifier");
         auto identity = sha256({reinterpret_cast<const uint8_t*>(bundle.data()), bundle.size()});
@@ -145,7 +152,9 @@ bool KernelFiles::open_data_volume(Process& process, const std::filesystem::path
                 "CREATE TABLE IF NOT EXISTS birth_times(path TEXT NOT NULL PRIMARY KEY REFERENCES nodes(path) ON DELETE CASCADE,"
                 "seconds INTEGER NOT NULL,nanoseconds INTEGER NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS file_times(path TEXT NOT NULL PRIMARY KEY REFERENCES nodes(path) ON DELETE CASCADE,"
-                "access_sec INTEGER NOT NULL,access_nsec INTEGER NOT NULL,modify_sec INTEGER NOT NULL,modify_nsec INTEGER NOT NULL)");
+                "access_sec INTEGER NOT NULL,access_nsec INTEGER NOT NULL,modify_sec INTEGER NOT NULL,modify_nsec INTEGER NOT NULL);"
+                // Further names of a vnode (link(2)); the vnode is the row of its primary name.
+                "CREATE TABLE IF NOT EXISTS hard_links(path TEXT PRIMARY KEY,primary_path TEXT NOT NULL)");
         bool has_payload = false;
         { Statement columns(db, "PRAGMA table_info(nodes)");
           while (columns.next()) if (columns.text(1) == "payload") has_payload = true; }
@@ -240,6 +249,19 @@ bool KernelFiles::open_data_volume(Process& process, const std::filesystem::path
             n.modification_time = std::array<int64_t, 2>{
                 sqlite3_column_int64(times.row, 3), sqlite3_column_int64(times.row, 4)};
         }
+        Statement links(db, "SELECT path,primary_path FROM hard_links");
+        while (links.next()) {
+            auto path = links.text(0);
+            auto primary = nodes_.find(links.text(1));
+            if ((path != "/private/var" && !path.starts_with("/private/var/")) || nodes_.contains(path) ||
+                primary == nodes_.end() || primary->second->directory || primary->second->links == UINT16_MAX)
+                throw std::runtime_error("invalid data-volume hard link");
+            auto node = primary->second;
+            ++node->links;
+            inode_numbers_[path] = node->inode;
+            namespace_paths_.insert(path);
+            nodes_[path] = std::move(node);
+        }
         volume_ = std::move(store);
         // The initial migration commits only the reference, preserving each
         // original BLOB as a recovery copy until that vnode is modified.
@@ -259,7 +281,7 @@ bool KernelFiles::open_data_volume(Process& process, const std::filesystem::path
             }
         }
         for (const auto& path : missing) {
-            add_file(path, {});
+            add_node(path, {});
             auto& n = *nodes_.at(path);
             n.directory = n.data_volume = true;
             n.mode = 0755; n.device = 2;
@@ -271,7 +293,7 @@ bool KernelFiles::open_data_volume(Process& process, const std::filesystem::path
                 "/private/var/mobile/Containers/Data", "/private/var/mobile/Containers/Data/Application",
                 canonical, canonical + "/Documents", canonical + "/Library", canonical + "/Library/Preferences",
                 canonical + "/Library/Caches", canonical + "/tmp"}) {
-                add_file(p, {});
+                add_node(p, {});
                 auto& n = *nodes_.at(p);
                 n.directory = n.data_volume = true;
                 n.mode = 0755; n.device = 2;
@@ -312,6 +334,21 @@ void KernelFiles::remove_unused(bool has_backup) {
 void KernelFiles::dirty_path(const std::string& path) {
     if (volume_) volume_->dirty.insert(path);
 }
+void KernelFiles::dirty_names(const Node& n) {
+    dirty_path(n.path);
+    if (n.links > 1)
+        for (const auto& [path, node] : nodes_) if (node.get() == &n) dirty_path(path);
+}
+void KernelFiles::drop_name(const std::shared_ptr<Node>& n, const std::string& removed) {
+    if (n->links <= 1) return;
+    --n->links;
+    if (n->path == removed)
+        for (const auto& [path, node] : nodes_)
+            if (node == n) { n->path = path; break; }
+    n->changed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    dirty_names(*n);
+}
 void KernelFiles::prepare_file(Node& n) {
     if (!volume_ || !n.data_volume || n.directory || n.symlink || n.storage) return;
     Statement token(volume_->db, "SELECT lower(hex(randomblob(16)))");
@@ -351,17 +388,26 @@ bool KernelFiles::flush_volume(Node* only, bool durable) { // Caller owns the fd
     }
         if (sqlite3_get_autocommit(db)) sql(db, durable ? "PRAGMA synchronous=FULL; BEGIN IMMEDIATE" : "PRAGMA synchronous=NORMAL; BEGIN IMMEDIATE");
         Statement remove(db, "DELETE FROM nodes WHERE path=?");
+        Statement remove_link(db, "DELETE FROM hard_links WHERE path=?");
+        Statement save_link(db, "INSERT INTO hard_links(path,primary_path) VALUES(?,?)");
         Statement save(db, "INSERT INTO nodes(path,inode,directory,mode,uid,gid,created,changed,mtime,bytes,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
         Statement attr(db, "INSERT INTO attrs VALUES(?,?,?)");
         Statement birth(db, "INSERT INTO birth_times(path,seconds,nanoseconds) VALUES(?,?,?)");
         Statement times(db, "INSERT INTO file_times(path,access_sec,access_nsec,modify_sec,modify_nsec) VALUES(?,?,?,?,?)");
         // Remove every old name before inserting renamed nodes. The inode
         // uniqueness constraint then also covers renames onto existing files.
-        for (const auto& path : store.dirty) { remove.bind(1, path); remove.execute(); }
+        for (const auto& path : store.dirty) {
+            remove.bind(1, path); remove.execute();
+            remove_link.bind(1, path); remove_link.execute();
+        }
         for (const auto& path : store.dirty) {
             auto it = nodes_.find(path);
             if (it == nodes_.end() || !it->second->data_volume) continue;
             auto& n = *it->second;
+            if (n.path != path) {
+                save_link.bind(1, path); save_link.bind(2, n.path); save_link.execute();
+                continue;
+            }
             const bool had_storage = bool(n.storage);
             prepare_file(n);
             if (!had_storage && n.storage) flush_file(n);

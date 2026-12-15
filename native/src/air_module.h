@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -75,6 +77,16 @@ struct Module {
     std::vector<Function> functions;
     std::vector<Metadata> metadata;
     std::vector<std::pair<std::string, std::vector<uint32_t>>> named;
+
+    // Function constant specialization (air_constants.cpp). The contents of
+    // constant-address-space globals computed from the values replace their
+    // initializers; argument and output metadata nodes whose predicate is
+    // false are disabled; each function constant global records whether it
+    // has a value (air.is_function_constant_defined).
+    bool specialized = false;
+    std::map<uint32_t, std::vector<uint8_t>> global_bytes;   // global index -> contents
+    std::set<uint32_t> disabled;                              // metadata node ids
+    std::map<uint32_t, bool> constant_defined;                // global index -> defined
 
     const std::vector<uint32_t>* find_named(std::string_view name) const;
     // Operand access for metadata nodes. Throws when the shape is different.

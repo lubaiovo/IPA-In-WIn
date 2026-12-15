@@ -14,6 +14,7 @@ struct MultimediaRegistration {
     ~MultimediaRegistration() { if (handle) AvRevertMmThreadCharacteristics(handle); }
 };
 thread_local MultimediaRegistration multimedia;
+constexpr const wchar_t* multimedia_task = L"Pro Audio";
 }
 #endif
 // Windows MMCSS schedules a registered host thread in its high-priority
@@ -25,7 +26,7 @@ int GuestThread::set_time_constraint(GuestThread& caller, std::optional<TimeCons
 #ifdef _WIN32
     if (policy && !multimedia.handle) {
         DWORD task_index = 0;
-        multimedia.handle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
+        multimedia.handle = AvSetMmThreadCharacteristicsW(multimedia_task, &task_index);
         if (!multimedia.handle) return 5; // KERN_FAILURE
     } else if (!policy && multimedia.handle) {
         if (!AvRevertMmThreadCharacteristics(multimedia.handle)) return 5;
@@ -104,12 +105,23 @@ bool Kernel::thread_switch(Cpu& c) {
 #ifdef _WIN32
     // The scheduler and expiration callback must run while the guest kernel
     // lock is free. Keep an actual handle so the callback restores the caller.
+    // A time-constraint thread is in the MMCSS band, whose priority
+    // SetThreadPriority cannot restore. thread_depress_abstime lowers a
+    // realtime thread too: leave MMCSS for the depression, rejoin after it.
+    const bool mmcss = multimedia.handle != nullptr;
+    const char* step = nullptr;
+    if (mmcss) {
+        if (AvRevertMmThreadCharacteristics(multimedia.handle)) multimedia.handle = nullptr;
+        else step = "AvRevertMmThreadCharacteristics";
+    }
     RestorePriority state{OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION,
                                      FALSE, GetCurrentThreadId()), 0};
     if (state.thread) state.previous = GetThreadPriority(state.thread);
     PTP_TIMER timer = milliseconds ? CreateThreadpoolTimer(restore_priority, &state, nullptr) : nullptr;
-    bool ok = state.thread && state.previous != THREAD_PRIORITY_ERROR_RETURN &&
-              (!milliseconds || timer) && SetThreadPriority(state.thread, THREAD_PRIORITY_IDLE);
+    if (!step) step = !state.thread ? "OpenThread" : state.previous == THREAD_PRIORITY_ERROR_RETURN ? "GetThreadPriority" :
+                      milliseconds && !timer ? "CreateThreadpoolTimer" : nullptr;
+    bool ok = !step && SetThreadPriority(state.thread, THREAD_PRIORITY_IDLE);
+    if (!step && !ok) step = "SetThreadPriority(IDLE)";
     if (ok) {
         if (timer) {
             LARGE_INTEGER relative;
@@ -119,15 +131,24 @@ bool Kernel::thread_switch(Cpu& c) {
         }
         SwitchToThread();
         ok = SetThreadPriority(state.thread, state.previous);
+        if (!ok) step = "SetThreadPriority(restore)";
     }
+    DWORD error = ok ? 0 : GetLastError();
     if (timer) {
         SetThreadpoolTimer(timer, nullptr, 0, 0);
         WaitForThreadpoolTimerCallbacks(timer, TRUE);
         CloseThreadpoolTimer(timer);
     }
     if (state.thread) CloseHandle(state.thread);
+    if (ok && mmcss) {
+        DWORD task_index = 0;
+        multimedia.handle = AvSetMmThreadCharacteristicsW(multimedia_task, &task_index);
+        if (!multimedia.handle) { ok = false; step = "AvSetMmThreadCharacteristics"; error = GetLastError(); }
+    }
     if (ok) c.set_x(0, 0);
-    else c.fault("thread_switch could not set or restore host scheduling priority", c.pc()-4, 0);
+    else c.fault(std::string("thread_switch could not set or restore host scheduling priority: ") + step +
+                 " failed, previous " + std::to_string(state.previous) + ", error " + std::to_string(error) +
+                 (c.thread.time_constraint ? ", MMCSS thread" : ""), c.pc()-4, 0);
 #else
     c.fault("thread_switch priority depression on this host", c.pc()-4, 0);
 #endif

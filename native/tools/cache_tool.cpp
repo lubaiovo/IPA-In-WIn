@@ -3,6 +3,7 @@
 //
 //   dyld-cache-tool info <dyld_shared_cache_arm64e>
 //   dyld-cache-tool scan <dyld_shared_cache_arm64e> [--all | --image SUFFIX ...] [--report FILE]
+//   dyld-cache-tool scan-macho PATH... [--report FILE]   (app bundles or Mach-O files)
 //
 // scan runs every 32-bit word of each image's __TEXT,__text through the same
 // decoder + translator the JIT uses (hint hooks off, unpredictable behaviour
@@ -136,9 +137,12 @@ int cmd_info(DyldCache& c) {
     return 0;
 }
 
-int cmd_scan(DyldCache& c, bool all, const std::vector<std::string>& wanted, const std::string& report) {
+bool code_section(const std::string& segname, const std::string& sectname) {
+    return segname == "__TEXT" && (sectname == "__text" || sectname == "__auth_stubs" || sectname == "__stubs");
+}
+
+struct Scan {
     std::unordered_map<uint32_t, Classified> memo;
-    memo.reserve(1 << 22);
     struct Group {
         uint64_t count = 0;
         std::map<std::string, uint64_t> images;
@@ -151,6 +155,38 @@ int cmd_scan(DyldCache& c, bool all, const std::vector<std::string>& wanted, con
     };
     std::vector<ImageStat> per_image;
     uint64_t total = 0, bad = 0;
+
+    void words(ImageStat& st, const uint8_t* p, uint64_t size) {
+        for (uint64_t off = 0; off + 4 <= size; off += 4) {
+            uint32_t w;
+            std::memcpy(&w, p + off, 4);
+            auto it = memo.find(w);
+            if (it == memo.end()) it = memo.emplace(w, classify(w)).first;
+            ++st.total;
+            const Classified& r = it->second;
+            if (r.kind == Kind::Ok) continue;
+            ++st.bad;
+            std::string key = r.kind == Kind::Undecoded   ? "undecoded: " + undecoded_group(w)
+                              : r.kind == Kind::Interpret ? std::string("interpret: ") + r.name
+                                                          : std::string("unallocated: ") + r.name;
+            Group& g = groups[key];
+            ++g.count;
+            ++g.images[st.path];
+            if (g.examples.size() < 6 && std::find(g.examples.begin(), g.examples.end(), w) == g.examples.end())
+                g.examples.push_back(w);
+        }
+    }
+    void finish(ImageStat&& st) {
+        total += st.total;
+        bad += st.bad;
+        per_image.push_back(std::move(st));
+    }
+    int print(const std::string& magic, const std::string& report) const;
+};
+
+int cmd_scan(DyldCache& c, bool all, const std::vector<std::string>& wanted, const std::string& report) {
+    Scan scan;
+    scan.memo.reserve(1 << 22);
     for (const auto& img : c.images()) {
         bool pick = all ? true : wanted.empty() ? default_image(img.path) : false;
         for (auto& w : wanted)
@@ -161,38 +197,70 @@ int cmd_scan(DyldCache& c, bool all, const std::vector<std::string>& wanted, con
             std::fprintf(stderr, "cannot read header of %s\n", img.path.c_str());
             continue;
         }
-        ImageStat st{img.path};
-        for (auto& s : *segs) {
+        Scan::ImageStat st{img.path};
+        for (auto& s : *segs)
             for (auto& sec : s.sections) {
-                if (sec.segname != "__TEXT" || (sec.sectname != "__text" && sec.sectname != "__auth_stubs" &&
-                                                sec.sectname != "__stubs"))
-                    continue;
-                const uint8_t* p = c.at(sec.addr, sec.size);
-                if (!p) continue;
-                for (uint64_t off = 0; off + 4 <= sec.size; off += 4) {
-                    uint32_t w;
-                    std::memcpy(&w, p + off, 4);
-                    auto it = memo.find(w);
-                    if (it == memo.end()) it = memo.emplace(w, classify(w)).first;
-                    ++st.total;
-                    const Classified& r = it->second;
-                    if (r.kind == Kind::Ok) continue;
-                    ++st.bad;
-                    std::string key = r.kind == Kind::Undecoded   ? "undecoded: " + undecoded_group(w)
-                                      : r.kind == Kind::Interpret ? std::string("interpret: ") + r.name
-                                                                  : std::string("unallocated: ") + r.name;
-                    Group& g = groups[key];
-                    ++g.count;
-                    ++g.images[img.path];
-                    if (g.examples.size() < 6 && std::find(g.examples.begin(), g.examples.end(), w) == g.examples.end())
-                        g.examples.push_back(w);
-                }
+                if (!code_section(sec.segname, sec.sectname)) continue;
+                if (const uint8_t* p = c.at(sec.addr, sec.size)) scan.words(st, p, sec.size);
             }
-        }
-        total += st.total;
-        bad += st.bad;
-        per_image.push_back(std::move(st));
+        scan.finish(std::move(st));
     }
+    return scan.print(c.magic, report);
+}
+
+// scan-macho PATH... [--report FILE]: the same classification for the code
+// sections of every arm64/arm64e Mach-O under each path (an app bundle, its
+// Frameworks and PlugIns). Encrypted images are listed and skipped.
+int cmd_scan_macho(const std::vector<std::string>& paths, const std::string& report) {
+    Scan scan;
+    scan.memo.reserve(1 << 20);
+    std::vector<std::filesystem::path> files;
+    for (const auto& p : paths) {
+        const auto root = std::filesystem::u8path(p);
+        if (std::filesystem::is_directory(root)) {
+            for (const auto& e : std::filesystem::recursive_directory_iterator(root))
+                if (e.is_regular_file() && e.file_size() >= 4096) files.push_back(e.path());
+        } else {
+            files.push_back(root);
+        }
+    }
+    for (const auto& f : files) try {
+        uint32_t magic = 0;
+        {
+            std::ifstream in(f, std::ios::binary);
+            if (!in.read(reinterpret_cast<char*>(&magic), 4)) continue;
+        }
+        if (magic != 0xfeedfacf && magic != 0xbebafeca) continue;  // MH_MAGIC_64, FAT_CIGAM
+        std::ifstream in(f, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        auto parsed = macho::parse(bytes, true);
+        const auto u8 = f.u8string();
+        const std::string name(u8.begin(), u8.end());
+        if (!parsed.image) {
+            std::fprintf(stderr, "skip %s: %s\n", name.c_str(), parsed.error.c_str());
+            continue;
+        }
+        const auto& img = *parsed.image;
+        if (img.encrypted) {
+            std::fprintf(stderr, "skip %s: encrypted\n", name.c_str());
+            continue;
+        }
+        Scan::ImageStat st{name};
+        for (const auto& s : img.segments)
+            for (const auto& sec : s.sections) {
+                if (!code_section(sec.segname, sec.sectname) || !sec.offset) continue;
+                const uint64_t at = img.slice_off + sec.offset;
+                if (at > bytes.size() || sec.size > bytes.size() - at) continue;
+                scan.words(st, bytes.data() + at, sec.size);
+            }
+        scan.finish(std::move(st));
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "skip %s: %s\n", f.string().c_str(), e.what());
+    }
+    return scan.print("mach-o", report);
+}
+
+int Scan::print(const std::string& magic, const std::string& report) const {
     std::vector<std::pair<std::string, const Group*>> sorted;
     for (auto& [k, g] : groups) sorted.push_back({k, &g});
     std::sort(sorted.begin(), sorted.end(), [](auto& a, auto& b) { return a.second->count > b.second->count; });
@@ -207,7 +275,7 @@ int cmd_scan(DyldCache& c, bool all, const std::vector<std::string>& wanted, con
     }
     if (!report.empty()) {
         std::ofstream f(std::filesystem::u8path(report), std::ios::binary);
-        f << "{\n  \"cache_magic\": " << q(c.magic) << ",\n  \"images_scanned\": " << per_image.size()
+        f << "{\n  \"cache_magic\": " << q(magic) << ",\n  \"images_scanned\": " << per_image.size()
           << ",\n  \"instructions\": " << total << ",\n  \"unsupported\": " << bad << ",\n  \"groups\": [\n";
         for (size_t i = 0; i < sorted.size(); ++i) {
             const Group& g = *sorted[i].second;
@@ -230,6 +298,15 @@ int cmd_scan(DyldCache& c, bool all, const std::vector<std::string>& wanted, con
 }
 
 int run(const std::vector<std::string>& a) {
+    if (a.size() >= 3 && a[1] == "scan-macho") {
+        std::vector<std::string> paths;
+        std::string report;
+        for (size_t i = 2; i < a.size(); ++i) {
+            if (a[i] == "--report" && i + 1 < a.size()) report = a[++i];
+            else paths.push_back(a[i]);
+        }
+        return cmd_scan_macho(paths, report);
+    }
     if (a.size() < 3) {
         std::fprintf(stderr, "usage: dyld-cache-tool info|scan <dyld_shared_cache_arm64e> [--all] [--image SUFFIX]... [--report FILE]\n");
         return 2;

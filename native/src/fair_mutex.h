@@ -11,6 +11,11 @@ public:
         const uint32_t ticket = next_.fetch_add(1);
         for (uint32_t now = serving_.load(); now != ticket; now = serving_.load()) serving_.wait(now);
     }
+    // Takes the lock only when nobody holds it or waits for it.
+    bool try_lock() {
+        uint32_t free = serving_.load();
+        return next_.compare_exchange_strong(free, free + 1);
+    }
     void unlock() {
         serving_.fetch_add(1);
         serving_.notify_all();

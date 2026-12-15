@@ -2,10 +2,15 @@
 #include "cpu.h"
 #include "guest_process.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <optional>
 #include <span>
+#include <string>
+#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #include <emmintrin.h>
@@ -25,7 +30,11 @@ template<typename T> T read_value(std::span<const uint8_t> bytes, size_t offset)
     std::memcpy(&value, bytes.data() + offset, sizeof value);
     return value;
 }
-struct Property { uint32_t type = 0; uint64_t number = 0; std::string text; };
+struct Property {
+    uint32_t type = 0; uint64_t number = 0; std::string text;
+    std::vector<std::pair<std::string, Property>> entries; // dictionary (1)
+    std::vector<Property> items;                            // array (2)
+};
 using Properties = std::map<std::string, Property>;
 
 // 21D61 IOSurfaceClientSetValue serializes an OSArray [value, key].
@@ -95,51 +104,84 @@ struct AttachmentReader {
     }
 };
 
-// xnu-10002.81.5 libkern/c++/OSSerializeBinary.cpp. The root dictionary is
-// object zero; reference records reuse an earlier object without adding one.
-bool read_properties(std::span<const uint8_t> bytes, Properties& properties, std::string& missing) {
-    if (bytes.size() < 8 || read_value<uint32_t>(bytes, 0) != 0xd3) return false;
-    const auto root = read_value<uint32_t>(bytes, 4);
-    if ((root >> 24) != 0x81) return false;
-    const size_t pairs = root & 0xffffff;
-    if (pairs > (bytes.size()-8)/8) return false;
-    size_t at = 8;
-    std::vector<Property> objects(1);
-    std::string key;
-    for (size_t i = 0; i < pairs * 2; ++i) {
-        if (bytes.size()-at < 4) return false;
+// xnu-10002.81.5 libkern/c++/OSSerializeBinary.cpp (OSUnserializeBinary):
+// every new object, collections included, takes the next table index before
+// its children; a reference (12) reuses an earlier one. The end bit marks the
+// last child of the enclosing collection. Dictionaries alternate key/value.
+struct PropertyReader {
+    std::span<const uint8_t> bytes;
+    std::string& missing;
+    size_t at = 4;
+    std::vector<std::shared_ptr<const Property>> objects;
+    std::string key = "(root)";
+
+    bool object(bool last, unsigned depth, Property& value) {
+        if (depth > 16 || bytes.size()-at < 4) return false;
         const auto tag = read_value<uint32_t>(bytes, at);
         at += 4;
-        if (bool(tag >> 31) != (i+1 == pairs*2)) return false;
+        if (bool(tag >> 31) != last) return false;
         const auto type = (tag >> 24) & 0x7f, length = tag & 0xffffff;
-        Property value;
         value.type = type;
         if (type == 12) {
-            if (!length || length >= objects.size()) return false;
-            value = objects[length];
-        } else {
-            if (type == 4) {
-                if (bytes.size()-at < 8 || length > 64) return false;
-                value.number = read_value<uint64_t>(bytes, at);
-                at += 8;
-            } else if (type == 8 || type == 9) {
-                const auto padded = (length+3) & ~3u;
-                if (padded > bytes.size()-at || (type == 8 && (!length || bytes[at+length-1]))) return false;
-                value.text.assign(reinterpret_cast<const char*>(bytes.data()+at), length-unsigned(type == 8));
-                at += padded;
-            } else if (type == 11) value.number = length != 0;
-            else {
-                missing = "IOSurface property " + key + " with serialized type " + std::to_string(type);
-                return false;
-            }
-            objects.push_back(value);
+            if (length >= objects.size() || !objects[length]) return false;
+            value = *objects[length];
+            return true;
         }
-        if (!(i & 1)) {
-            if (value.type != 8 && value.type != 9) return false;
-            key = value.text;
-        } else properties[key] = std::move(value);
+        const size_t index = objects.size();
+        objects.push_back(nullptr); // a collection is referable only once complete
+        if (type == 1 || type == 2) {
+            const size_t count = type == 1 ? size_t(length) * 2 : length;
+            if (count > (bytes.size()-at)/4) return false;
+            std::string name = key;
+            for (size_t i = 0; i < count; ++i) {
+                Property child;
+                if (!object(i+1 == count, depth+1, child)) return false;
+                if (type == 2) value.items.push_back(std::move(child));
+                else if (!(i & 1)) {
+                    if (child.type != 8 && child.type != 9) return false;
+                    key = child.text;
+                } else value.entries.emplace_back(key, std::move(child));
+            }
+            key = name;
+        } else if (type == 4) {
+            // xnu-10002.81.5 libkern/c++/OSSerializeBinary.cpp (kOSSerializeNumber)
+            // and OSNumber.cpp: widths 31/63 both carry a double on the wire.
+            // Surface dimensions use the unsigned numeric value, not its bits.
+            if (bytes.size()-at < 8) return false;
+            if (length == 31 || length == 63) {
+                double n = read_value<double>(bytes, at);
+                if (!(n >= 0 && n < 0x1p64)) return false;
+                if (length == 31) n = static_cast<float>(n);
+                if (n >= 0x1p64) return false; // rounding to float can cross the limit
+                value.number = static_cast<uint64_t>(n);
+            } else {
+                if (length != 8 && length != 16 && length != 32 && length != 64) return false;
+                value.number = read_value<uint64_t>(bytes, at) & (UINT64_MAX >> (64 - length));
+            }
+            at += 8;
+        } else if (type == 8 || type == 9) {
+            const auto padded = (length+3) & ~3u;
+            if (padded > bytes.size()-at || (type == 8 && (!length || bytes[at+length-1]))) return false;
+            value.text.assign(reinterpret_cast<const char*>(bytes.data()+at), length-unsigned(type == 8));
+            at += padded;
+        } else if (type == 11) value.number = length != 0;
+        else {
+            missing = "IOSurface property " + key + " with serialized type " + std::to_string(type);
+            return false;
+        }
+        objects[index] = std::make_shared<const Property>(value);
+        return true;
     }
-    return at == bytes.size();
+};
+
+bool read_properties(std::span<const uint8_t> bytes, Properties& properties, std::string& missing) {
+    if (bytes.size() < 8 || read_value<uint32_t>(bytes, 0) != 0xd3) return false;
+    if ((read_value<uint32_t>(bytes, 4) >> 24) != 0x81) return false;
+    PropertyReader reader{bytes, missing};
+    Property root;
+    if (!reader.object(true, 0, root) || reader.at != bytes.size()) return false;
+    for (auto& [key, value] : root.entries) properties[key] = std::move(value);
+    return true;
 }
 }
 
@@ -172,9 +214,15 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
     bool preallocate_pages = false;
     uint32_t device_map_cache_attribute = 0, cache_mode = 0;
     std::string name;
+    const Property* plane_info = nullptr;
     for (const auto& [key, val] : props) {
         if (std::find(std::begin(numeric), std::end(numeric), key) != std::end(numeric)) {
             if (val.type != 4 || val.number > UINT32_MAX) return bad_argument;
+        } else if (key == "IOSurfacePlaneInfo") {
+            // IOSurfaceRef.h kIOSurfacePlaneInfo: an array of plane dictionaries.
+            // IOSurfaceClient keeps at most five 0x80-byte plane records.
+            if (val.type != 2 || val.items.empty() || val.items.size() > 5) return bad_argument;
+            plane_info = &val;
         } else if (key == "IOSurfaceName") {
             // IOSurfaceRef.h: optional debugging label supplied by the creator.
             if (val.type != 8 && val.type != 9) return bad_argument;
@@ -220,8 +268,72 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
                 return 0;
             }
             cache_mode = uint32_t(mode);
+        } else if (key == "IOSurfaceNonPurgeable") {
+            // 21D61 IOSurface 0xfffffff029cef4fc..548 casts the value to
+            // OSBoolean and stores its inverse at +0x380, zero when the key
+            // is absent or of another type; 0xfffffff029cf50b0 allocates the
+            // backing with kIOMemoryPurgeable when that byte is set. The
+            // surfaces of this host are never purgeable.
+            if (val.type == 11 && !val.number) {
+                missing = "IOSurface purgeable allocation (IOSurfaceNonPurgeable false)";
+                return 0;
+            }
+        } else if (key == "IOSurfacePurgeWhenNotInUse") {
+            // 21D61 IOSurface 0xfffffff029cf44c8..4518 sets +0x25 when the
+            // OSBoolean is true; 0xfffffff029cf9458 then clears the
+            // contents-valid marks +0x22 and +0x28 each time the use count
+            // returns to zero. They are set at 0xfffffff029cf6e20 and read
+            // by the kernel getter 0xfffffff029cf84ec, for other drivers,
+            // and by the purgeable-state method (0xfffffff029cf7948), which
+            // does nothing to a surface that is not purgeable (+0x380 clear,
+            // 0xfffffff029cf78b0). No surface of this host is purgeable and
+            // no driver here asks for the mark, so nothing observes it.
+        } else if (key == "IOSurfaceSubsampling") {
+            // 21D61 IOSurface 0xfffffff029cef69c..6f0 stores the OSNumber at
+            // +0x3c8 (3 by default, 0xfffffff029ceefa4). Nothing in the
+            // driver or its user client reads it back: it is there for the
+            // codec and scaler drivers, which this host does not have.
+        } else if (key.starts_with("IOSurfacePlaneExtendedPixelsOn")) {
+            // Extended (padding) pixels, read by the driver per plane below
+            // and from this dictionary for a surface without plane info.
+        } else if (key.starts_with("IOSurfacePlaneComponent")) {
+            // The five component arrays of a surface without plane info,
+            // parsed below. With IOSurfacePlaneInfo the driver reads them
+            // from the plane dictionaries only (0xfffffff029cf0e84).
         } else { missing = "IOSurface creation property " + key; return 0; }
     }
+    // 21D61 IOSurface 0xfffffff029cf5f44: kIOSurfacePlaneComponent*, five
+    // arrays with one small number per component. A value that is not an
+    // array is ignored and so is an element that is not a number; an empty
+    // array, more than four elements, a length other than an earlier
+    // array's or a number above 255 fails the creation. 0xfffffff029d01928
+    // copies the result into a plane record: count at +0x1c, then four bytes
+    // each of bit depth, bit offset, name, type and range from +0x20.
+    auto parse_components = [](auto&& lookup, std::array<uint8_t, 0x80>& record) {
+        static const char* const lists[] = {"IOSurfacePlaneComponentBitDepths", "IOSurfacePlaneComponentBitOffsets",
+            "IOSurfacePlaneComponentNames", "IOSurfacePlaneComponentTypes", "IOSurfacePlaneComponentRanges"};
+        size_t components = 0;
+        for (size_t list = 0; list < std::size(lists); ++list) {
+            const Property* value = lookup(lists[list]);
+            if (!value || value->type != 2) continue;
+            const auto& items = value->items;
+            if (items.empty() || items.size() > 4 || (components && items.size() != components)) return false;
+            components = items.size();
+            for (size_t k = 0; k < items.size(); ++k) {
+                if (items[k].type != 4) continue;
+                if (items[k].number > UINT8_MAX) return false;
+                record[0x20 + 4*list + k] = uint8_t(items[k].number);
+            }
+        }
+        record[0x1c] = uint8_t(components);
+        return true;
+    };
+    auto extended_pixels_fit = [](auto&& lookup) {
+        for (const char* key : {"IOSurfacePlaneExtendedPixelsOnLeft", "IOSurfacePlaneExtendedPixelsOnRight",
+                                "IOSurfacePlaneExtendedPixelsOnTop", "IOSurfacePlaneExtendedPixelsOnBottom"})
+            if (const Property* value = lookup(key); value && value->type == 4 && value->number > UINT32_MAX) return false;
+        return true;
+    };
     auto number = [&](const char* key, uint64_t fallback = 0) {
         const auto it = props.find(key);
         return it == props.end() ? fallback : it->second.number;
@@ -232,10 +344,115 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
     if (w > 16384 || h > 16384 || ew == 0 || ew > UINT8_MAX || eh == 0 || eh > UINT8_MAX ||
         bpe == 0 || bpe > UINT16_MAX) return bad_argument;
     const auto min_row = ((w+ew-1)/ew)*bpe;
-    const auto pitch = number("IOSurfaceBytesPerRow", (min_row+255)&~uint64_t(255));
-    const auto offset = number("IOSurfaceOffset"), min_size = offset + pitch*((h+eh-1)/eh);
+    // A planar surface describes its storage per plane; the surface-wide row
+    // pitch is whatever the creator gave (CoreVideo passes 0 for biplanar formats).
+    const auto pitch = number("IOSurfaceBytesPerRow", plane_info ? 0 : (min_row+255)&~uint64_t(255));
+    const auto offset = number("IOSurfaceOffset");
+    uint64_t min_size = offset + pitch*((h+eh-1)/eh);
+    // Plane records as IOSurfaceClient reads them (21D61 IOSurface.framework
+    // IOSurfaceClientGet*OfPlane, client+0xd0 = description+0x68, 0x80 apart):
+    // +0 width, +4 height, +0xc offset, +0x10 bytes per row, +0x14 size,
+    // +0x18 bytes per element (16 bits), +0x1a/+0x1b element width/height,
+    // +0x1c component count, then four bytes each of bit depth (+0x20),
+    // bit offset (+0x24), name (+0x28), type (+0x2c) and range (+0x30).
+    // +0x54 (compression) stays 0: IOSurfaceClientGetBaseAddressOfPlane
+    // and GetBytesPerRowOfPlane return 0 for value 1.
+    std::array<std::array<uint8_t, 0x80>, 5> planes{};
+    const size_t plane_count = plane_info ? plane_info->items.size() : 0;
+    for (size_t i = 0; i < plane_count; ++i) {
+        const auto& plane = plane_info->items[i];
+        if (plane.type != 1) return bad_argument;
+        std::map<std::string, const Property*> fields;
+        for (const auto& [key, val] : plane.entries) fields[key] = &val;
+        auto field = [&](const char* key, uint64_t fallback, uint64_t limit, bool& present) -> std::optional<uint64_t> {
+            const auto it = fields.find(key);
+            present = it != fields.end();
+            if (!present) return fallback;
+            if (it->second->type != 4 || it->second->number > limit) return std::nullopt;
+            return it->second->number;
+        };
+        bool present = false, has_pitch = false, has_offset = false, has_size = false;
+        const auto pw = field("IOSurfacePlaneWidth", 0, 16384, present), ph = field("IOSurfacePlaneHeight", 0, 16384, present);
+        const auto pbpe = field("IOSurfacePlaneBytesPerElement", 1, UINT16_MAX, present);
+        const auto pew = field("IOSurfacePlaneElementWidth", 1, UINT8_MAX, present);
+        const auto peh = field("IOSurfacePlaneElementHeight", 1, UINT8_MAX, present);
+        const auto ppitch = field("IOSurfacePlaneBytesPerRow", 0, INT32_MAX, has_pitch);
+        const auto poffset = field("IOSurfacePlaneOffset", 0, UINT32_MAX, has_offset);
+        const auto psize = field("IOSurfacePlaneSize", 0, UINT32_MAX, has_size);
+        if (!pw || !ph || !pbpe || !pew || !peh || !ppitch || !poffset || !psize || !*pbpe || !*pew || !*peh) return bad_argument;
+        for (const auto& [key, val] : plane.entries) {
+            static const std::string_view known[] = {"IOSurfacePlaneWidth", "IOSurfacePlaneHeight",
+                "IOSurfacePlaneBytesPerElement", "IOSurfacePlaneElementWidth", "IOSurfacePlaneElementHeight",
+                "IOSurfacePlaneBytesPerRow", "IOSurfacePlaneOffset", "IOSurfacePlaneSize", "IOSurfacePlaneBase",
+                "IOSurfacePlaneComponentBitDepths", "IOSurfacePlaneComponentBitOffsets", "IOSurfacePlaneComponentNames",
+                "IOSurfacePlaneComponentTypes", "IOSurfacePlaneComponentRanges", "IOSurfacePlaneExtendedPixelsOnLeft",
+                "IOSurfacePlaneExtendedPixelsOnRight", "IOSurfacePlaneExtendedPixelsOnTop", "IOSurfacePlaneExtendedPixelsOnBottom"};
+            if (std::find(std::begin(known), std::end(known), key) == std::end(known)) {
+                missing = "IOSurface plane property " + key; return 0;
+            }
+        }
+        // 21D61 IOSurface 0xfffffff029cefba0..0xfffffff029cefffc: the four
+        // extended-pixel counts of the plane, OSNumbers that must fit 32 bits
+        // (a larger one fails the creation, "exeeds maximum value"); any other
+        // type counts as 0. The driver keeps them in a per-plane record at
+        // +0x3f8 for the codec and scaler drivers, which this host does not
+        // have; the description the user client returns does not carry them.
+        if (!extended_pixels_fit([&](const char* key) -> const Property* {
+                const auto it = fields.find(key);
+                return it == fields.end() ? nullptr : it->second;
+            })) return bad_argument;
+        // The driver's defaults for these are not modelled; CoreVideo supplies them.
+        if (!has_pitch || !has_offset) {
+            missing = std::string("IOSurface plane without ") + (has_pitch ? "IOSurfacePlaneOffset" : "IOSurfacePlaneBytesPerRow");
+            return 0;
+        }
+        const uint64_t rows = (*ph + *peh - 1) / *peh, plane_min_row = ((*pw + *pew - 1) / *pew) * *pbpe;
+        const uint64_t plane_size = has_size ? *psize : *ppitch * rows;
+        // 21D61 IOSurface 0xfffffff029cf0be0..0df8: the plane record keeps a
+        // base at +8 beside the offset at +0xc. IOSurfacePlaneBase is an
+        // OSNumber that must fit 32 bits (other types are ignored); without
+        // it the base is the offset. Each earlier plane must end (base +
+        // size) at or before this base, the offset may not precede the base,
+        // and base + size must fit 32 bits.
+        uint64_t base = *poffset;
+        if (const auto it = fields.find("IOSurfacePlaneBase"); it != fields.end() && it->second->type == 4) {
+            if (it->second->number > UINT32_MAX) return bad_argument;
+            base = it->second->number;
+        }
+        for (size_t earlier = 0; earlier < i; ++earlier) {
+            uint32_t earlier_base, earlier_size;
+            std::memcpy(&earlier_base, planes[earlier].data() + 8, 4);
+            std::memcpy(&earlier_size, planes[earlier].data() + 0x14, 4);
+            if (uint64_t(earlier_base) + earlier_size > base) return bad_argument;
+        }
+        if (*ppitch < plane_min_row || plane_size < *ppitch * rows || *poffset < base || base + plane_size > UINT32_MAX ||
+            *poffset + *ppitch * rows > UINT32_MAX) return bad_argument;
+        min_size = std::max({min_size, base + plane_size, *poffset + *ppitch * rows});
+        auto& record = planes[i];
+        auto set = [&](size_t pos, auto value) { std::memcpy(record.data()+pos, &value, sizeof value); };
+        set(0, uint32_t(*pw)); set(4, uint32_t(*ph)); set(8, uint32_t(base)); set(0xc, uint32_t(*poffset)); set(0x10, uint32_t(*ppitch));
+        set(0x14, uint32_t(plane_size)); set(0x18, uint16_t(*pbpe)); set(0x1a, uint8_t(*pew)); set(0x1b, uint8_t(*peh));
+        if (!parse_components([&](const char* key) -> const Property* {
+                const auto it = fields.find(key);
+                return it == fields.end() ? nullptr : it->second;
+            }, record)) return bad_argument;
+    }
+    // Without plane info the driver reads the extended pixels of its single
+    // record from the creation dictionary (0xfffffff029cef8a4..).
+    if (!plane_info && !extended_pixels_fit([&](const char* key) -> const Property* {
+            const auto it = props.find(key);
+            return it == props.end() ? nullptr : &it->second;
+        })) return bad_argument;
+    // Without plane info the driver keeps one component record parsed from
+    // the creation dictionary itself (0xfffffff029cef89c) and reports it in
+    // the first plane record of the description (0xfffffff029d01878), whose
+    // other fields stay zero and whose plane count stays 0.
+    if (!plane_info && !parse_components([&](const char* key) -> const Property* {
+            const auto it = props.find(key);
+            return it == props.end() ? nullptr : &it->second;
+        }, planes[0])) return bad_argument;
     const auto size = number("IOSurfaceAllocSize", min_size);
-    if (pitch < min_row || pitch > INT32_MAX || !size || size > UINT32_MAX || size < min_size) return bad_argument;
+    if ((!plane_info && pitch < min_row) || pitch > INT32_MAX || !size || size > UINT32_MAX || size < min_size) return bad_argument;
     if (!domain.next_surface_id) return no_memory;
 #ifdef _WIN32
     const auto data_size = GuestMemory::page_ceil(size);
@@ -267,6 +484,15 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
     object->device_map_cache_attribute = device_map_cache_attribute;
     if (cpu.proc.opts.trace_kernel && device_map_cache_attribute)
         std::fprintf(stderr, "[iosurface] id=%u device map cache attribute=%u\n", id, object->device_map_cache_attribute);
+    if (cpu.proc.opts.trace_kernel) {
+        const auto format = uint32_t(number("IOSurfacePixelFormat"));
+        std::string keys;
+        for (const auto& [key, value] : props) keys += (keys.empty() ? "" : ",") + key;
+        std::fprintf(stderr, "[iosurface] id=%u format=%c%c%c%c %llux%llu bpe=%llu row=%llu planes=%zu size=%llu keys=%s\n", id,
+                     char(format >> 24), char(format >> 16), char(format >> 8), char(format),
+                     (unsigned long long)w, (unsigned long long)h, (unsigned long long)bpe, (unsigned long long)pitch,
+                     plane_count, (unsigned long long)data_size, keys.c_str());
+    }
     // Driver 0xfffffff029d0137c..14f0 zeroes the output, then reports
     // the mapping, ID and single-image geometry. 21D61 IOSurfaceClient
     // 0x1a9bf9cf0 copies these fields into its own object at +0x68.
@@ -280,6 +506,10 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
     // 21D61 driver 0xfffffff029d01480..1490 exports the masked CPU cache
     // mode at +0x44; IOSurfaceGetCacheMode reads it through client+0xac.
     put(0x44, cache_mode);
+    // 21D61 IOSurfaceClient 0x1a9bf9d08 reads the plane count at +0x38 and
+    // copies 0x68 + count*0x80 bytes, so plane records follow at +0x68.
+    put(0x38, uint32_t(plane_count));
+    for (size_t i = 0; i < std::max<size_t>(plane_count, 1); ++i) std::memcpy(out.data()+0x68+i*0x80, planes[i].data(), 0x80);
     object->description = out;
     std::erase_if(domain.surface_objects, [](const auto& value) { return value.expired(); });
     domain.surface_objects.emplace_back(object);
@@ -549,7 +779,7 @@ bool surface_ledger(const IpcDomain& domain, uint32_t pid, SurfaceLedger& result
     return true;
 }
 
-uint32_t surface_trap(Cpu& cpu, Port& port, std::string& missing) {
+uint32_t surface_trap(Cpu& cpu, Port& port, std::unique_lock<std::mutex>& lock, std::string& missing) {
     if (port.io_owner_pid != cpu.proc.pid) { missing = "IOSurface trap across tasks"; return 0; }
     const auto index = cpu.x(1);
     if (index > 5) {
@@ -569,8 +799,32 @@ uint32_t surface_trap(Cpu& cpu, Port& port, std::string& missing) {
         if (pending->second.empty()) port.retired_surfaces.erase(pending);
         return 0;
     }
-    const auto it = port.surfaces.find(id);
+    auto it = port.surfaces.find(id);
     if (it == port.surfaces.end()) return bad_argument;
+    if (index == 2 && !(cpu.x(3) & ~3ull)) {
+        // 21D61 IOSurface 0xfffffff029cf6eb0..6ecc: AvoidSync + outstanding
+        // writer -> kIOReturnCannotLock. Otherwise synchronize outside the
+        // lock (6f2c -> 70b0, 7218..7278) before exposing the pixels.
+        auto pixels = it->second.storage->pixel_object;
+        std::shared_ptr<SurfaceReadback> writer;
+        {
+            std::lock_guard guard(pixels->mutex);
+            writer = pixels->surface_readback;
+        }
+        if (writer) {
+            if (cpu.x(3) & 2) return 0xe00002cc;
+            if (cpu.proc.opts.trace_kernel)
+                std::fprintf(stderr, "[iosurface] pid=%u lock id=%u waiting for Metal readback\n", cpu.proc.pid, id);
+            lock.unlock();
+            try { writer->finish(*pixels); }
+            catch (const std::exception& e) { missing = std::string("IOSurfaceLock GPU readback: ") + e.what(); }
+            lock.lock();
+            if (!missing.empty()) return 0;
+            it = port.surfaces.find(id);
+            if (port.io_connection_closed || it == port.surfaces.end() || it->second.storage->pixel_object != pixels)
+                return bad_argument;
+        }
+    }
     auto& surface = it->second;
     if (index == 0 || index == 1) {
         // 21D61 0xfffffff029d0ec70/ed98: two saturating per-client

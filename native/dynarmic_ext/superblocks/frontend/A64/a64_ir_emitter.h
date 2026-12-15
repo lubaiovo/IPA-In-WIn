@@ -83,6 +83,11 @@ public:
     IR::U32 ExclusiveWriteMemory128(const IR::U64& vaddr, const IR::U128& value, IR::AccType acc_type);
     IR::UAny AtomicRMW(size_t bitsize, const IR::U64& vaddr, const IR::UAny& operand, u8 operation);  // ipa-runner patch
     IR::UAny AtomicCAS(size_t bitsize, const IR::U64& vaddr, const IR::UAny& expected, const IR::UAny& desired);
+    IR::U64 IpaFPDoubleToJSInt32(const IR::U64& value);  // ipa-runner patch: FJCVTZS
+    // ipa-runner patch: FEAT_FP16 arithmetic (emit_x64_floating_point.cpp IpaHalf*).
+    IR::U16 IpaFPHalf(const IR::U16& a, const IR::U16& b, u8 op);
+    IR::U128 IpaFPVectorHalf(const IR::U128& a, const IR::U128& b, u8 op);
+    IR::U16 IpaFPFixedToHalf(const IR::U64& value, u8 fbits, bool is_unsigned);
 
     IR::U32 GetW(Reg source_reg);
     IR::U64 GetX(Reg source_reg);

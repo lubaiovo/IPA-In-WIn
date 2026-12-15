@@ -220,6 +220,8 @@
     _stripes = [[Stripes alloc] initWithFrame:CGRectMake(0,0,300,280)]; [vc.view addSubview:_stripes];
 #ifdef LIVE_OVERLAY
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    printf("overlay adapter=%s registry=%llu\n",device.name.UTF8String,(unsigned long long)device.registryID);
+    fflush(stdout);
     MTKView *overlay = [[MTKView alloc] initWithFrame:vc.view.bounds device:device];
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     overlay.opaque = NO; overlay.userInteractionEnabled = NO;

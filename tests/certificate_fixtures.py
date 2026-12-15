@@ -37,9 +37,11 @@ $leaf = New-Node 'server.test' $middle $false 'server.test'
 
 def private_chain() -> list[str]:
     """Base64 DER of the leaf for server.test, its issuer and the root."""
+    # The JSON stdout is ASCII, but Windows PowerShell may emit localized
+    # diagnostics on stderr in the console code page. Decode only the JSON.
     result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand",
                              base64.b64encode(SCRIPT.encode("utf-16-le")).decode()], capture_output=True,
-                            text=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                            check=True, creationflags=subprocess.CREATE_NO_WINDOW)
     return json.loads(result.stdout)
 
 

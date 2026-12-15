@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -45,19 +46,40 @@ std::shared_ptr<Dynarmic::A64::SharedCode> Translations::get(const Dynarmic::A64
     std::lock_guard lock(mutex_);
     if (code_) return code_;
     code_ = Dynarmic::A64::CreateSharedCode(config);
-    if (file_.empty() || !(identity_ = executable_identity())) return code_;
+    // IPA_PROBE (cpu.cpp) changes fetched instructions: nothing is loaded or stored.
+    if (file_.empty() || std::getenv("IPA_PROBE") || !(identity_ = executable_identity())) return code_;
     std::error_code ec;
     std::filesystem::create_directories(file_.parent_path(), ec);
     const auto start = std::chrono::steady_clock::now();
     auto owner = file_;
     owner += L".lock";
-    const HANDLE handle = CreateFileW(owner.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    const auto open_owner = [&] {
+        return CreateFileW(owner.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    };
+    HANDLE handle = open_owner();
+    DWORD failure = handle == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    // A lock file left behind read-only (copied or restored by another tool)
+    // refuses CREATE_ALWAYS with access denied although nobody holds it. A
+    // holder makes it a sharing violation instead.
+    if (failure == ERROR_ACCESS_DENIED) {
+        const DWORD attributes = GetFileAttributesW(owner.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) &&
+            SetFileAttributesW(owner.c_str(), attributes & ~DWORD(FILE_ATTRIBUTE_READONLY))) {
+            handle = open_owner();
+            failure = handle == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+        }
+    }
     if (handle != INVALID_HANDLE_VALUE) owner_ = handle;
     if (owner_ && std::filesystem::file_size(file_, ec) > kLargestFile && !ec) std::filesystem::remove(file_, ec);
     const bool loaded = Dynarmic::A64::LoadSharedCode(*code_, file_, identity_);
     const auto s = Dynarmic::A64::GetSharedCodeStatistics(*code_);
+    char why[96] = "";
+    if (failure == ERROR_SHARING_VIOLATION)
+        std::snprintf(why, sizeof why, " (in use by another process, not saved)");
+    else if (failure)
+        std::snprintf(why, sizeof why, " (lock file not writable, Windows error %lu, not saved)", failure);
     std::fprintf(stderr, "[translations] %s: %zu blocks, %.0f MiB%s, %.0f ms\n", loaded ? "loaded" : "none stored", s.loaded,
-                 double(s.code_bytes) / 1048576.0, owner_ ? "" : " (in use by another process, not saved)",
+                 double(s.code_bytes) / 1048576.0, why,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
     if (owner_) saver_ = std::thread([this] { save_periodically(); });
     return code_;

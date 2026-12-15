@@ -1,6 +1,7 @@
 // One guest process: address space, loaded images, HLE tables, threads.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -67,6 +68,9 @@ struct Options {
     uint32_t capture_frame_start = 1;
     uint32_t capture_frame_count = 1;
     uint32_t capture_frame_step = 1;
+    // With an interval, capture the first frame at or after each interval
+    // instead of every step-th frame; count still limits the captures.
+    uint32_t capture_frame_interval_ms = 0;
     std::filesystem::path device_state;
     std::string device_udid; // persistent virtual hardware identity, shared by resident jobs
     bool persist_data_volume = false;
@@ -83,11 +87,16 @@ struct Options {
     bool syscall_enosys = false;
     // Log every kernel entry (svc #0x80) with arguments and result.
     bool trace_kernel = false;
+    // At a timeout or fault, print every thread's trap and backtrace (diagnostics).
+    bool dump_threads = false;
     bool network = false; // Explicit opt-in; ordinary regression tests remain offline.
     bool trace_network = false; // Endpoint/status diagnostics only; never log payloads.
     // Print the guest call stack whenever one of these kernel entries is made
     // (BSD numbers positive, Mach traps negative). Diagnostics only.
     std::vector<int64_t> backtrace_syscalls;
+    // Diagnostics: extra environment for the client application and every
+    // XPC service it launches (for example OS_ACTIVITY_DT_MODE=1).
+    std::vector<std::string> diagnostic_environment;
     // Development device profile (SignaturePolicy::Development): OS Developer Mode
     // on, and the App treated as development re-signed like sideloading tools do
     // (CS_GET_TASK_ALLOW in its csflags). No IPA bytes change. Together these
@@ -98,12 +107,20 @@ struct Options {
     std::optional<uint64_t> diag_amfi_policy;
     SignaturePolicy signature_policy = SignaturePolicy::Development;
     bool user_session = true; // launch the App in the foreground mobile user domain
+    // The task's user and group (kern_prot.c ucred): mobile for Apps, a
+    // LaunchDaemon's UserName account (root by default) for system jobs.
+    uint32_t uid = 501, gid = 501;
+    // Supplementary groups (initgroups(3) by launchd for a job's account,
+    // kern_prot.c cr_groups); gid is always a member.
+    std::vector<uint32_t> groups;
 };
 
 struct Process {
     static constexpr size_t kMaxCpus = 2560; // config/MASTER CONFIG_THREAD_MAX
 
-    explicit Process(Options options, std::shared_ptr<IpcDomain> domain = std::make_shared<IpcDomain>());
+    // `host`: the task this one is started for; it shares that task's file system.
+    explicit Process(Options options, std::shared_ptr<IpcDomain> domain = std::make_shared<IpcDomain>(),
+                     Process* host = nullptr);
     ~Process();
 
     Options opts;
@@ -111,8 +128,16 @@ struct Process {
     // each launch allocates one uniqueid and consumes a fork and an exec version.
     const uint64_t unique_id;
     const uint32_t pid, pid_version;
-    // bsd/kern/kern_prot.c set_security_token for the mobile login session.
+    // bsd/kern/kern_prot.c set_security_token: auid, euid, egid, ruid, rgid,
+    // pid, asid, pidversion, from Options::uid/gid.
     const std::array<uint32_t, 8> audit_token;
+    uint32_t euid() const { return audit_token[1]; }
+    uint32_t egid() const { return audit_token[2]; }
+    // kern_credential.c kauth_cred_ismember_gid: the effective group or a
+    // supplementary one.
+    bool group_member(uint32_t gid) const {
+        return gid == egid() || std::find(opts.groups.begin(), opts.groups.end(), gid) != opts.groups.end();
+    }
     GuestMemory mem;
     // kern_exec.c exec_copyout_strings: range of live strings above argv,
     // starting just after "executable_path=" for KERN_PROCARGS2.
@@ -129,6 +154,19 @@ struct Process {
     std::unique_ptr<DyldCache> cache;  // route B: real system libraries (optional)
     std::shared_ptr<const RootVolume> rootfs;  // sealed archive and its immutable directory index
     bool shim_attached = false;          // IPAShim reported in over the bridge (bridge.cpp)
+    // The runner inserted IPAShim at exec (DYLD_INSERT_LIBRARIES): it replaces
+    // the system-service client boundary. Otherwise a loaded shim came in as
+    // Metal's driver bundle only (an XPC service) and installs only the driver.
+    // 1: an app's process; 2: a LaunchDaemon that the shim gives only the
+    // render-server boundary (main.cpp render_slot_client).
+    uint8_t shim_inserted = 0;
+    // Observed at VM/usage queries and interval resets, under the IPC domain
+    // mutex. As with peak_resident, no scan on every guest memory operation.
+    uint64_t peak_footprint = 0, interval_footprint = 0;
+    void observe_footprint(uint64_t current, bool reset = false) {
+        peak_footprint = std::max(peak_footprint, current);
+        interval_footprint = reset ? current : std::max(interval_footprint, current);
+    }
 #if defined(_WIN32)
     ProcessClock cpu_clock;
     uint64_t peak_resident = 0; // under the IPC domain mutex
@@ -144,10 +182,14 @@ struct Process {
     struct FrameSample { bool metal; int64_t completed_us, present_us; };
     std::chrono::steady_clock::time_point frame_epoch = std::chrono::steady_clock::now();
     std::vector<FrameSample> captured_frames;
+    uint64_t last_captured_frame = 0; // under present_mutex
     std::unique_ptr<std::FILE, decltype(&std::fclose)> timing_stream{nullptr, &std::fclose};
     uint64_t window_layer = 0;
 #endif
     std::atomic<uint64_t> presented_frames{0}, first_present_us{0};
+    // --capture-frame-interval-ms: steady-clock ms of the next due capture, captures taken.
+    mutable std::atomic<int64_t> next_capture_ms{0};
+    mutable std::atomic<uint32_t> interval_captures{0};
     std::unique_ptr<FrameSummary> frame_summary;
     Kernel kernel;                     // route B: Darwin kernel layer
     KernelFiles files;
@@ -170,6 +212,7 @@ struct Process {
     }
     std::optional<VerifiedCode> executable_signature;
     std::atomic<bool> invalid_code_pages{false}; // kern_cs.c cs_invalid_page clears CS_VALID for the process
+    std::string static_trust_path, cryptex_trust_path; // same pinned payloads for F_ADDSIGS as exec
     std::optional<bool> static_trust;
     std::optional<bool> cryptex_trust;
     std::atomic<bool> allow_low_space_writes{false};
@@ -177,7 +220,16 @@ struct Process {
     // kern_fork.c -> kern_proc.c pinsertchild -> memorystatus_add: unmanaged
     // jobs begin with P_MEMSTAT_FREEZE_DISABLED. Guarded by the IPC domain mutex.
     bool freeze_disabled = true;
+    // P_MEMSTAT_USE_ELEVATED_INACTIVE_BAND (memorystatus_control 14/15). No
+    // jetsam bands run here, so it only records the request. Same mutex.
+    bool elevated_inactive_band = false;
     int64_t start_time_us;
+    uint64_t start_abstime = 0; // pstats ps_start: mach_absolute_time at task creation
+    // The App the runner presents as the focal foreground scene: spawned as an
+    // application (PROC_FLAG_APPLICATION) with role TASK_FOREGROUND_APPLICATION.
+    bool foreground_application = false;
+    // osfmk/kern/task.c task_set_ca_client_wi: one CA_CLIENT work interval per App task.
+    std::atomic<bool> ca_client_work_interval{false};
     struct ExecMapping { uint64_t start, size, header; std::string path; };
     std::vector<ExecMapping> exec_mappings;
 

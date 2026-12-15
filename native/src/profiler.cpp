@@ -143,6 +143,14 @@ void start(const std::filesystem::path& output) {
     if (state) return;
     state = new State;
     state->output = output;
+    // Keep IPAPROF2 readable by existing tools. This one-time diagnostic line
+    // supplies the epoch omitted from that format, in the same steady-clock
+    // microsecond domain as metal-lock and frame timing records. Adding two
+    // separately truncated microsecond values can differ by one microsecond.
+    const auto epoch_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        state->epoch.time_since_epoch()).count();
+    std::fprintf(stderr, "[profile-clock] version=1 host_pid=%lu epoch_us=%lld clock=steady_clock truncation_us=1\n",
+        static_cast<unsigned long>(GetCurrentProcessId()), static_cast<long long>(epoch_us));
     const auto base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + uint64_t(dos->e_lfanew));

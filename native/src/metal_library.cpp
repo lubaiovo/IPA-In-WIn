@@ -272,11 +272,18 @@ uint64_t compile_metal_library(MetalGraphics& gpu, GuestMemory& mem, uint64_t ad
                     functions[i] = json::object{{"name",name},{"type",type},{"id",0}};
                     continue;
                 }
+                // msl_to_hlsl: a vertex function that reads vertex_id,
+                // instance_id or their bases takes them from b0, space3.
+                MetalVertexInterface linkage;
+                if (auto* p = meta.if_contains("base_ids"); p && p->as_bool()) linkage.base_ids = true;
                 auto id = gpu.new_function(name, profile, json::serialize(meta),
-                    std::string(meta.at("dxil_sha256").as_string()), std::move(library.programs[i]), shader_bindings(meta));
+                    std::string(meta.at("dxil_sha256").as_string()), std::move(library.programs[i]), shader_bindings(meta),
+                    std::move(linkage));
                 owned.push_back(id);
                 json::object function{{"name",name},{"type",type},{"id",id}};
                 if (auto* layout = meta.if_contains("interface")) function["interface"] = *layout;
+                // Declared resources, for MTLRenderPipelineReflection/MTLComputePipelineReflection.
+                if (auto* arguments = meta.if_contains("arguments")) function["arguments"] = *arguments;
                 functions[i] = std::move(function);
             }
         }

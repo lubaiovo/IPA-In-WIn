@@ -1,54 +1,80 @@
-# IPA In WIn
+# IPA-In-WIn
 
-[GitHub 仓库](https://github.com/lubaiovo/IPA-In-WIn) · 应用库名称：IPA Studio
+在 Windows 上直接跑 iPhone 的 IPA。把 IPA 拖进应用库，双击，它就在自己的窗口里启动，不需要 Mac，也不用一直连着手机。
 
-在 Windows 上运行 iPhone ARM64 应用的实验性运行环境。项目由 C++ 应用库、ARM64 JIT、Darwin 宿主内核层、iOS 客体桥接组件和 Metal → Direct3D 12 图形后端组成。
+还远没做完。下面写的都是我在自己电脑上实际跑出来的结果，没试过的就不写。
 
-**许可：非商业使用 + 衍生作品源码公开。** 允许个人学习、研究、修改及非商业分享；商业用途需要作者另行书面授权。包含本项目代码的衍生作品在分发或作为网络服务提供时，应公开完整对应源码并沿用本许可证。完整条款见 [LICENSE](LICENSE)。
+## 怎么做的
 
-这是带非商业条件的源码开放项目；其许可分类为 source-available。项目作者为 [lubaiovo](https://github.com/lubaiovo)。
+最早我也试过照着文档把 UIKit、Foundation 一个个重写，后来放弃了：量太大，细节也永远对不上。现在换了个方向，让 iOS 自己的系统库直接跑：
 
-## 从这里开始
+- 应用和原版系统库（dyld、libobjc、Foundation、UIKit……）都是 ARM64 机器码，用 dynarmic 实时翻译成 x86-64 来执行，翻译结果会缓存到磁盘，第二次启动就快了。
+- 系统库往下发的系统调用和 Mach 消息，由我按 XNU 源码写的内核层来接。
+- 图形是把 Metal 转成 Direct3D 12，着色器转成 DXIL；声音走 WASAPI；鼠标当触摸用。
 
-1. 阅读 [发布声明](NOTICE.md)，了解源码、系统资源与第三方组件的范围。
-2. 按 [编译教程](docs/BUILD_WINDOWS.md) 安装 Windows 工具、编译运行器和应用库。
-3. 按 [iOS 系统资源教程](docs/IOS_RESOURCES.md) 从 Apple 固件准备匹配的系统文件。
-4. 按 [使用教程](docs/USAGE.md) 导入自己的 IPA 并运行。
-5. 按 [GitHub 发布步骤](docs/PUBLISH_GITHUB.md) 提交源码。
+所以界面布局、文字排版这些，都是苹果原版代码自己算出来的。我要补的主要是内核、图形，再加上一部分系统服务。
 
-在 Windows 上编译 iOS 动态库、应用和测试样例，可使用作者的 [TheosMake](https://github.com/lubaiovo/TheosMake)。本项目的 `IPAShim`、`SceneHost` 与 ARM64 样例也通过这套工具链构建。
+有几条规矩我一直守着：不给某个应用开小灶；不改 IPA，也不改系统库；遇到没实现的接口就直接停下，报出它的名字，不拿假数据糊弄过去。最后这条让不少应用暂时打不开，但打不开的时候，日志会告诉你到底卡在哪。
 
-## 发布内容
+## 现在到哪一步了
+
+用的系统是 iOS 17.3.1（21D61），虚拟设备是 iPhone 15 Pro Max。我的测试机是 Windows 10、Intel CPU、RTX 4060 笔记本显卡。
+
+| 应用 | 能走到哪 |
+| --- | --- |
+| 弓箭手大作战 3.0.0（Unity） | 能正常玩，对战时大约 129 fps |
+| PUBG Mobile（Unreal） | 联网能到登录页，游客登录后大约 120 fps |
+| 快影 8.24.0 | 能进首页，在线模板能加载 |
+| 光遇 0.16.8 | 到用户协议页。这个包太旧，同意协议后服务器会要求更新 |
+| QQ 9.3.90、快手极速版 14.10.40 | 到用户协议弹窗 |
+| 微信 8.0.80、豆包 15.7.0、灵光 2.2.20、网易云音乐 9.6.32 | 到登录页 |
+| 123云盘 3.3.6 | 到隐私弹窗 |
+| 千问 7.8.5 | 断网能到协议弹窗；联网会停在一个 TCP 套接字的状态查询上，还没解决 |
+| DeepSeek 2.10.1 | 过了隐私页就崩，卡在相机预览用的一种私有 GPU 采样方式上 |
+
+“到登录页”“到协议弹窗”就是字面意思。我没有替这些应用点同意，也没有登录账号，后面的功能都还没验证过。
+
+另外有一些系统功能是用单独的小程序验证过的：WKWebView 网页、OpenGL ES、SpriteKit 和 SceneKit、AVPlayer 视频、系统地图、音频播放、应用设置和钥匙串跨启动保存、联网（DNS、TCP、TLS）。
+
+说实话，离“装上就能用”还差得很远。游戏这类主要吃 GPU 的，帧率还过得去；普通 App 的界面合成目前有一部分还在 CPU 上做，界面一动就会明显卡，这是接下来要重点解决的。
+
+## 用之前要知道
+
+- IPA 得是解密过的。App Store 直接下的包带 FairPlay 加密，跑不了。
+- 只支持 arm64 和 arm64e 的应用。
+- 苹果的系统文件不能放进仓库，需要你自己下载官方固件 `iPhone16,2_17.3.1_21D61_Restore.ipsw`，再用仓库里的脚本提取出来。
+
+## 跑起来
+
+1. [编译](docs/BUILD_WINDOWS.md)：需要 Visual Studio 2022、Python 3.12 以上和 [TheosMake](https://github.com/lubaiovo/TheosMake)。
+2. [准备 iOS 系统文件](docs/IOS_RESOURCES.md)：下载固件，用脚本提取 dyld 共享缓存和系统卷。
+3. [使用](docs/USAGE.md)：打开 `app/IPAStudio/IPAStudio.exe`，拖入 IPA，双击运行。
+
+每个应用第一次启动都会慢一些，因为要现场翻译代码和着色器。
+
+## 代码在哪
 
 | 目录 | 内容 |
 | --- | --- |
-| `native/src/` | C++ 运行核心、宿主系统接口、图形和音频后端 |
-| `native/guest/` | 本项目编写的 iOS 客体桥接组件与场景宿主 |
-| `native/dynarmic_ext/` | ARM64 JIT 扩展和上游适配文件 |
-| `src/studio/` | Qt C++ 应用库界面 |
-| `src/runtime/` 等 Python 文件 | 早期实现及对照工具 |
-| `samples/` | 项目自建样例的源码和小型人工测试素材 |
-| `scripts/` | 构建、资源准备、检查脚本 |
-| `tests/` | 回归、像素、线程、文件和接口测试源码 |
+| `native/src/` | 运行核心：Mach-O 装载、内核层、D3D12 图形、音频、网络 |
+| `native/guest/` | 跑在 iOS 那一侧的桥接库（IPAShim）和场景宿主（SceneHost） |
+| `native/dynarmic_ext/` | 给 dynarmic 加的东西：PAC、LSE 原子指令、FP16、FJCVTZS、线程间共享翻译 |
+| `src/studio/` | 应用库界面 IPA Studio（Qt C++） |
+| `samples/` | 一堆很小的 iOS 测试程序，每个只测一种系统行为 |
+| `tests/` | 回归测试 |
+| `scripts/` | 构建、依赖准备、固件提取 |
+| `src/runtime/` | 最早的 Python 原型，留着当参考 |
 
-发布包包含源代码。应用安装包、已安装应用、存档、账号数据、运行日志、Apple 固件、dyld 共享缓存、系统卷、系统字体和编译产物由使用者在本地准备。目录结构与关键入口见 [FILE_INDEX.md](FILE_INDEX.md)。
+想看细节，可以从 [FILE_INDEX.md](FILE_INDEX.md) 和 [native/README.md](native/README.md) 开始。每次更新改了什么，写在 [CHANGELOG.md](CHANGELOG.md) 里。
 
-## 实测环境
+## 反馈
 
-| 项目 | 测试环境 |
-| --- | --- |
-| 操作系统 | Windows 10 64 位 |
-| 处理器 | Intel x86-64 CPU |
-| 显卡 | NVIDIA（英伟达）显卡，使用 Direct3D 12 后端 |
+应用打不开的话欢迎提 issue。附上应用名、版本，再加上日志里 `stopped:` 那一行（一般是某个 “... is not implemented”），我基本就能知道它卡在哪。
 
-构建工具与具体检查结果见 [发布验证](docs/RELEASE_CHECK.md)。
+想自己动手改的话，我的习惯是：先写一个最小的样例把问题复现出来，再对照 [XNU 源码](https://github.com/apple-oss-distributions/xnu/tree/xnu-10002.81.5) 实现，最后把回归跑一遍。更具体的写在 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## 当前进度
+## 许可
 
-源码基于 2026-12-05 的原生开发主线，目标系统为 **iOS 17.3.1 / 21D61 / iPhone16,2**。开发记录中的最近一次完整回归为 344/344、基础回归为 26/26；发布整理后的实际检查见 [发布验证](docs/RELEASE_CHECK.md)。
+非商业用途可以随便用；改了之后要发布的话，请同样公开源码。想商用的话先跟我说一声。全文见 [LICENSE](LICENSE)。
 
-已实现的能力包括 Mach-O 装载、ARM64 执行、真实 dyld 启动、线程和文件系统接口、应用数据容器、部分 UIKit 展示、Metal 图形及音频桥接。不同应用需要的系统接口不同；完整兼容范围仍在扩展。当前待办包括 JavaScriptCore 的 FJCVTZS、超文件末尾共享映射分页和部分系统服务响应路径。详见 [架构与状态](native/README.md)。
-
-## 参与开发
-
-从自建最小样例开始复现问题，按对应版本 XNU 与系统接口实现，完成回归后提交修改。提交中保留第三方版权标记，说明测试环境、结果和剩余问题。完整说明见 [贡献指南](CONTRIBUTING.md) 和 [第三方组件](THIRD_PARTY.md)。
+这个项目用了不少别人的开源成果，列在 [THIRD_PARTY.md](THIRD_PARTY.md) 里。它和 Apple 没有任何关系，说明见 [NOTICE.md](NOTICE.md)。

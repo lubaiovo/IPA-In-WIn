@@ -38,7 +38,9 @@
 #include "shared_cache.h"
 #include "display_settings.h"
 #include "device_identity.h"
+#include "device_tree.h"
 #include "guest_process.h"
+#include "bridge.h"
 #include "exec.h"
 #include "profiler.h"
 
@@ -47,6 +49,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <timeapi.h>
+#include <dbghelp.h>
+#include "render_window.h"
+#include "ulock_trace.h"
 #endif
 
 using namespace ipa;
@@ -102,6 +107,7 @@ struct Args {
     bool dyld_entry_only = false;
     std::string dyld_bootstrap;
     std::string client_app; // launch alongside this job in its bootstrap domain
+    std::string device_tree; // the decompressed 21D61 D84AP device tree (device_tree.h)
     ExecInput exec_input;
     Options opts;
 };
@@ -118,6 +124,8 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
             out.dyld_cache = a[++i];
         } else if (s == "--cache-init" && i + 1 < a.size()) {
             out.cache_init.push_back(a[++i]);
+        } else if (s == "--dump-threads") {
+            out.opts.dump_threads = true;
         } else if (s == "--trace-kernel") {
             out.opts.trace_kernel = true;
         } else if (s == "--network") {
@@ -149,6 +157,9 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
         } else if (s == "--static-trust-cache" && i + 1 < a.size()) {
             out.exec_input.static_trust_cache = a[++i];
             if (out.exec_input.static_trust_cache.empty()) return false;
+        } else if (s == "--device-tree" && i + 1 < a.size()) {
+            out.device_tree = a[++i];
+            if (out.device_tree.empty()) return false;
         } else if (s == "--cryptex-trust-cache" && i + 1 < a.size()) {
             out.exec_input.cryptex_trust_cache = a[++i];
             if (out.exec_input.cryptex_trust_cache.empty()) return false;
@@ -182,7 +193,7 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
             out.opts.frame_timings = std::filesystem::u8path(a[++i]);
             if (out.opts.frame_timings.empty()) return false;
         } else if ((s == "--capture-frame-count" || s == "--capture-frame-start" || s == "--capture-frame-step" ||
-                    s == "--exec-timeout-ms") && i + 1 < a.size()) {
+                    s == "--capture-frame-interval-ms" || s == "--exec-timeout-ms") && i + 1 < a.size()) {
             const auto& n = a[++i];
             if (n.empty() || n.find_first_not_of("0123456789") != n.npos || n.size() > 9) return false;
             auto value = uint32_t(std::stoul(n));
@@ -190,6 +201,7 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
             if (s == "--exec-timeout-ms") out.exec_timeout_ms = value;
             else if (s == "--capture-frame-count") out.opts.capture_frame_count = value;
             else if (s == "--capture-frame-step") out.opts.capture_frame_step = value;
+            else if (s == "--capture-frame-interval-ms") out.opts.capture_frame_interval_ms = value;
             else out.opts.capture_frame_start = value;
         } else if (s == "--shim" && i + 1 < a.size()) {
             out.shim = a[++i];
@@ -202,6 +214,11 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
             const auto equals = variable.find('=');
             if (equals == 0 || equals == variable.npos) return false;
             out.exec_input.environment.push_back(variable);
+        } else if (s == "--diag-env" && i + 1 < a.size()) {
+            const auto& variable = a[++i];
+            const auto equals = variable.find('=');
+            if (equals == 0 || equals == variable.npos) return false;
+            out.opts.diagnostic_environment.push_back(variable);
         } else if (s == "--insert-dylib" && i + 1 < a.size()) {
             out.exec_input.insert_libraries.push_back(a[++i]);
         } else if (s == "--dyld-entry-only") {
@@ -495,6 +512,8 @@ static bool map_system(Process& proc, const std::string& cache, std::string& err
     else proc.rootfs = opened.volume;
     // Supplemental on-disk system files from this device/build. dyld still
     // opens them through the read-only vnode layer and performs its own dlopen.
+    // A task that shares another's file system finds them there already.
+    const bool installed = proc.files.install_system_files([&] {
     const auto root = std::filesystem::u8path(cache).parent_path() / "root";
     std::error_code ec;
     if (std::filesystem::exists(root, ec)) {
@@ -536,6 +555,9 @@ static bool map_system(Process& proc, const std::string& cache, std::string& err
         if (input.bad()) { error = "cannot read Cryptex symlink manifest"; return false; }
     }
     if (ec) { error = "cannot inspect Cryptex symlink manifest: " + ec.message(); return false; }
+    // Modes of the supplemental files: the Cryptex copies, and files of
+    // /private/etc that the system archive could not read (master.passwd is
+    // 0600 root, read by libinfo's file module when the caller is root).
     const auto permissions = root.parent_path() / "cryptex-modes.tsv";
     if (std::filesystem::exists(permissions, ec)) {
         std::ifstream input(permissions);
@@ -545,7 +567,7 @@ static bool map_system(Process& proc, const std::string& cache, std::string& err
             uint32_t mode, owner, group;
             std::string path;
             if (!(fields >> std::oct >> mode >> std::dec >> owner >> group) || fields.get() != '\t' ||
-                !std::getline(fields,path) || !path.starts_with("/private/preboot/Cryptexes/OS/") ||
+                !std::getline(fields,path) || !(path.starts_with("/private/preboot/Cryptexes/OS/") || path.starts_with("/private/etc/")) ||
                 !proc.files.set_system_file_mode(path, mode, owner, group)) {
                 error = "invalid or conflicting Cryptex file mode: " + path;
                 return false;
@@ -554,6 +576,12 @@ static bool map_system(Process& proc, const std::string& cache, std::string& err
         if (input.bad()) { error = "cannot read Cryptex file modes"; return false; }
     }
     if (ec) { error = "cannot inspect Cryptex file modes: " + ec.message(); return false; }
+    return true;
+    });
+    if (!installed) {
+        if (error.empty()) error = "the system files of the shared file system are unavailable";
+        return false;
+    }
     std::fprintf(stderr, "[cache] %s, %zu images, %llu mappings, %.0f MiB, slide info v%u: %llu plain + %llu auth pointers, %.0f ms\n",
                  proc.cache->magic.c_str(), proc.cache->images().size(), (unsigned long long)cs.mappings,
                  double(cs.bytes) / 1048576.0, cs.slide_info_version, (unsigned long long)cs.plain_pointers,
@@ -587,7 +615,11 @@ static ExecResult start_exec(Process& proc, GuestThread& thread, const ExecImage
             std::unique_lock lock(mutex);
             std::condition_variable_any changed;
             changed.wait_for(lock, stop, std::chrono::milliseconds(timeout_ms), [] { return false; });
-            if (!stop.stop_requested()) timed_out = proc.request_exit(124);
+            if (stop.stop_requested()) return;
+            // Diagnostics: the workqueue as the limit finds it, before workers unwind.
+            if (proc.opts.trace_kernel)
+                std::fprintf(stderr, "[exec] workqueue at time limit: %s\n", proc.kernel.workqueue_summary().c_str());
+            timed_out = proc.request_exit(124);
         });
     }
     auto result = thread.start(image.entry, image.stack);
@@ -608,8 +640,48 @@ static ExecResult start_exec(Process& proc, GuestThread& thread, const ExecImage
         main_backtrace = thread.stopped_backtrace();
         if (timed_out) std::fprintf(stderr, "[exec] host time limit %u ms reached\n", timeout_ms);
         std::fprintf(stderr, "[exec] main thread at process stop:\n%s", main_backtrace.c_str());
+        // A thread blocked in a trap: its arguments identify what it waits for.
+        if (proc.opts.trace_kernel || proc.opts.dump_threads) {
+            std::fprintf(stderr, "[exec] main thread trap %s\n", thread.stopped_trap_arguments().c_str());
+            std::fprintf(stderr, "[exec] workqueue %s\n", proc.kernel.workqueue_summary().c_str());
+            // Diagnostics only: other threads are read as the stop finds them.
+            for (const auto& other : proc.threads()) {
+                if (other.get() == &thread) continue;
+                std::fprintf(stderr, "[exec] thread %llx trap %s\n%s", (unsigned long long)other->pthread_self(),
+                             other->stopped_trap_arguments().c_str(), other->stopped_backtrace().c_str());
+            }
+        }
     }
     return {fault ? 134 : exited ? proc.exit_code.load() : 5, std::move(fault), std::move(main_backtrace)};
+}
+
+// IPAShim is also the Metal driver of the virtual GPU. 21D61 Metal loads the
+// bundle named by the IOAcceleratorES service's MetalPluginName from
+// /System/Library/Extensions (mig.cpp accelerator()) and takes the class from
+// that bundle's executable image (-[NSBundle classNamed:] only finds classes
+// of the image loaded from the bundle's executable path). So the image lives
+// at the bundle executable and is inserted from there; a process that already
+// has it inserted gets that image back, any other process (an XPC service)
+// loads it on demand. Its install name stays /usr/lib/ipaworkbench/IPAShim.dylib,
+// a symlink in the runner's own namespace.
+constexpr const char* kShimGuestPath = "/System/Library/Extensions/IPAMetal.bundle/IPAMetal";
+
+static void install_shim(Process& task, std::vector<uint8_t> shim) {
+    static constexpr std::string_view info =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "<key>CFBundleExecutable</key><string>IPAMetal</string>\n"
+        "<key>CFBundleIdentifier</key><string>dev.ipaworkbench.metal</string>\n"
+        "<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n"
+        "<key>CFBundleName</key><string>IPAMetal</string>\n"
+        "<key>CFBundlePackageType</key><string>BNDL</string>\n"
+        "</dict></plist>\n";
+    if (task.files.has_file(kShimGuestPath)) return; // a shared file system has it
+    task.files.add_file(kShimGuestPath, std::move(shim));
+    task.files.add_file("/System/Library/Extensions/IPAMetal.bundle/Info.plist",
+                        std::vector<uint8_t>(info.begin(), info.end()));
+    task.files.add_system_symlink("/usr/lib/ipaworkbench/IPAShim.dylib", kShimGuestPath);
 }
 
 // A sealed Application XPC service lives in a separate task in its client's
@@ -618,9 +690,18 @@ static ExecResult start_exec(Process& proc, GuestThread& thread, const ExecImage
 class ApplicationServices {
 public:
     ApplicationServices(std::shared_ptr<IpcDomain> domain, std::string cache, std::string bootstrap,
-                        std::string trust, std::string cryptex_trust)
+                        std::string trust, std::string cryptex_trust, std::vector<uint8_t> shim)
         : domain_(std::move(domain)), cache_(std::move(cache)), bootstrap_(std::move(bootstrap)),
-          trust_(std::move(trust)), cryptex_trust_(std::move(cryptex_trust)) {}
+          trust_(std::move(trust)), cryptex_trust_(std::move(cryptex_trust)), shim_(std::move(shim)) {}
+
+    // A device has one /private/var, which every LaunchDaemon shares (cfprefsd
+    // keeps every app's preferences under /var/mobile/Library/Preferences).
+    // Here the scene host and its App each have a file system, and only the
+    // App's holds the persistent data volume of --device-state. Daemons are
+    // placed on that one whoever asked for them first; otherwise what a daemon
+    // wrote would depend on which process looked it up first. Set before any
+    // task runs; the process outlives this object.
+    void set_device_files(Process& process) { device_files_ = &process; }
 
     std::string launch(Process& owner, const LaunchdServiceBundle& definition, const std::shared_ptr<Port>& listener) {
         auto options = owner.opts;
@@ -628,20 +709,24 @@ public:
         options.show_window = options.hide_window = options.frame_summary = false;
         options.frame_timings.clear();
         options.capture_frame.clear();
-        options.host_cache.clear();
-        auto service = std::make_unique<Process>(options,domain_);
+        // The host cache stays: translated code is kept per service, named
+        // after its identifier (start_exec), like an app's.
+        ExecInput input;
+        if (definition.system || !definition.role_account.empty()) {
+            if (definition.role_account.empty()) return "System XPC service without an explicit role account";
+            if (auto failure = configure_role(owner, definition.role_account, input, options); !failure.empty()) return failure;
+        }
+        auto service = std::make_unique<Process>(options,domain_,&owner);
         std::promise<RootResult> root;
         root.set_value({owner.rootfs, {}});
         std::string error;
         if (!map_system(*service,cache_,error,root.get_future().share())) return error;
         service->bundle_identifier = definition.identifier;
-        ExecInput input;
+        if (!shim_.empty()) install_shim(*service, shim_);
         input.guest_path = definition.executable;
         input.static_trust_cache = trust_;
         input.cryptex_trust_cache = cryptex_trust_;
-        if (definition.system || !definition.role_account.empty()) {
-            if (auto failure = configure_role(*service, definition, input); !failure.empty()) return failure;
-        }
+        input.environment.insert(input.environment.end(), options.diagnostic_environment.begin(), options.diagnostic_environment.end());
         auto thread = service->create_thread(options.main_stack,error);
         ExecImage image;
         if (!thread || !prepare_exec(*service,*thread,{},bootstrap_,input,{},image,error)) return error;
@@ -650,7 +735,7 @@ public:
         if (stopping_ || owner.exiting) return "requester is exiting";
         auto& job = jobs_.emplace_back();
         job.task = std::move(service);
-        job.worker = std::thread([task=job.task.get(), thread, image=std::move(image), &owner] {
+        job.worker = std::thread([this, task=job.task.get(), thread, image=std::move(image), &owner, done=&job.done] {
             auto result = start_exec(*task,*thread,image);
             task->request_exit(result.code);
             task->kernel.terminate_space();
@@ -659,7 +744,92 @@ public:
                 fault.what = "XPC service " + task->bundle_identifier + ": " + fault.what;
                 owner.record_fault(fault);
                 owner.request_exit(134);
+            } else if (result.fault) {
+                std::fprintf(stderr, "[launchd] XPC service %s stopped after its requester: %s\n", task->bundle_identifier.c_str(), result.fault->what.c_str());
             }
+            job_finished(*done);
+        });
+        return {};
+    }
+
+    // A daemon that shows pictures through render-server slots. 21D61
+    // MediaToolbox fpSupport_getContext (0x1989fc034) takes +[CAContext
+    // remoteContext] when this process is not the render server, and
+    // FPSupport_EnsureCAImageQueue (0x1989fbe94) puts each video's
+    // CAImageQueue in a slot of it; the app's FigVideoLayer shows that slot.
+    // There is no render server here (backboardd is not started), so the
+    // shim gives this daemon the same local context an app gets and shares
+    // the slots' queues with the app's compositor (guest slot_bridge.h).
+    static bool render_slot_client(std::string_view label) { return label == "com.apple.mediaplaybackd"; }
+
+    // A LaunchDaemons job (kernel.cpp startable_daemon): the program with its
+    // arguments under its UserName, its MachServices declared in the system
+    // domain for check-in before its first instruction runs.
+    std::string launch_daemon(Process& owner, const LaunchdDaemon& daemon) {
+        auto options = owner.opts;
+        options.persist_data_volume = false;
+        options.show_window = options.hide_window = options.frame_summary = false;
+        options.frame_timings.clear();
+        options.capture_frame.clear();
+        // The host cache stays: each daemon keeps its translated code in a
+        // file named after its label (start_exec); a second instance of the
+        // same job loads it but does not write (Translations::get lock).
+        ExecInput input;
+        if (auto failure = configure_role(owner, daemon.user, input, options); !failure.empty()) return failure;
+        if (!daemon.group.empty()) {
+            // launchd.plist(5) GroupName: the job's group from the group
+            // database. Only the IDs this VFS models (configure_role) are
+            // accepted: the group must be the account's own.
+            uint32_t gid = 0;
+            if (auto failure = group_id(owner, daemon.group, gid); !failure.empty()) return failure;
+            if (gid != options.gid) return "unsupported guest group " + daemon.group + " for " + daemon.user;
+        }
+        auto task = std::make_unique<Process>(options, domain_, device_files_ ? device_files_ : &owner);
+        std::promise<RootResult> root;
+        root.set_value({owner.rootfs, {}});
+        std::string error;
+        if (!map_system(*task, cache_, error, root.get_future().share())) return error;
+        task->bundle_identifier = daemon.label;
+        if (daemon.umask) task->files.set_creation_mask(*daemon.umask);
+        if ((daemon.soft_nofile || daemon.hard_nofile) &&
+            !task->files.set_launch_nofile_limits(daemon.soft_nofile, daemon.hard_nofile))
+            return "launchd job " + daemon.label + " RLIMIT_NOFILE soft limit above hard limit";
+        if (!shim_.empty()) install_shim(*task, shim_);
+        if (!shim_.empty() && render_slot_client(daemon.label)) {
+            task->shim_inserted = 2;
+            input.environment.push_back(std::string("DYLD_INSERT_LIBRARIES=") + kShimGuestPath);
+        }
+        input.guest_path = daemon.program;
+        input.static_trust_cache = trust_;
+        input.cryptex_trust_cache = cryptex_trust_;
+        input.system_services = daemon.mach_services;
+        for (const auto& [variable, value] : daemon.environment) {
+            std::erase_if(input.environment, [&](const std::string& entry) {
+                return entry.size() > variable.size() && entry.starts_with(variable) && entry[variable.size()] == '=';
+            });
+            input.environment.push_back(variable + "=" + value);
+        }
+        input.environment.insert(input.environment.end(), options.diagnostic_environment.begin(), options.diagnostic_environment.end());
+        auto thread = task->create_thread(options.main_stack, error);
+        ExecImage image;
+        if (!thread || !prepare_exec(*task, *thread, {}, bootstrap_, input, daemon.arguments, image, error)) return error;
+        std::lock_guard lock(mutex_);
+        if (stopping_ || owner.exiting) return "requester is exiting";
+        auto& job = jobs_.emplace_back();
+        job.task = std::move(task);
+        job.worker = std::thread([this, task = job.task.get(), thread, image = std::move(image), &owner, label = daemon.label, done = &job.done] {
+            auto result = start_exec(*task, *thread, image);
+            task->request_exit(result.code);
+            task->kernel.terminate_space();
+            if (result.fault && !owner.exiting) {
+                auto fault = *result.fault;
+                fault.what = "LaunchDaemon " + label + ": " + fault.what;
+                owner.record_fault(fault);
+                owner.request_exit(134);
+            } else if (result.fault) {
+                std::fprintf(stderr, "[launchd] LaunchDaemon %s stopped after its requester: %s\n", label.c_str(), result.fault->what.c_str());
+            }
+            job_finished(*done);
         });
         return {};
     }
@@ -669,16 +839,100 @@ public:
             std::lock_guard lock(mutex_);
             stopping_ = true;
         }
-        for (auto& job : jobs_) job.task->request_exit(0);
+        // Diagnostics only: where each service thread waits when its requester
+        // stops, read before the threads unwind (as the stop finds them).
+        for (auto& job : jobs_) {
+            auto& task = *job.task;
+            if (!task.opts.trace_kernel || task.exiting) continue;
+            for (const auto& thread : task.threads())
+                std::fprintf(stderr, "[service %s] thread %llx trap %s\n%s", task.bundle_identifier.c_str(),
+                             (unsigned long long)thread->pthread_self(), thread->stopped_trap_arguments().c_str(),
+                             thread->stopped_backtrace().c_str());
+        }
+        // 21D61 /sbin/launchd's embedded config (0x10006c5bf) sets
+        // SIGTERMTimeout=3 seconds, not the older OSS launchd default.
+        // 0x10004972c reads it into 0x100079880; 0x100006500 copies it to
+        // job+0x328. 0x100021cec/0x100021bdc arm the job's timer in seconds.
+        // Explicit ExitTimeOut overrides remain unsupported by the plist
+        // parser. Give libxpc time to finish outstanding work (in particular
+        // pending preferences), even when SIGTERM is handled by a signal source.
+        constexpr auto kJobExitTimeout = std::chrono::seconds(3);
+        const auto signalled = Clock::now();
+        for (auto& job : jobs_) {
+            auto& task = *job.task;
+            if (job.done || task.exiting) continue;
+            // 21D61 launchd 0x100021c50..ca4: for an exec'd job, use the
+            // actual signal returned by proc_terminate. We don't spawn a
+            // trampoline; Mach service check-in is not the NOTE_EXEC test.
+            const auto [signal, disposition] = task.kernel.terminate_job();
+            job.signal = signal;
+            if (task.opts.trace_kernel)
+                std::fprintf(stderr, "[launchd] %s %s pid=%u disposition=%d\n", job.signal_name(), task.bundle_identifier.c_str(),
+                             task.pid, int(disposition));
+            switch (disposition) {
+            case Kernel::HostSignal::ignored: break;
+            case Kernel::HostSignal::terminates: task.request_exit(128 + int(signal)); break;
+            case Kernel::HostSignal::handler:
+                std::fprintf(stderr, "[launchd] %s: SIGTERM to a signal handler from outside the task is not implemented; killed\n",
+                             task.bundle_identifier.c_str());
+                task.request_exit(128 + 9);
+                break;
+            case Kernel::HostSignal::unscheduled:
+                std::fprintf(stderr, "[launchd] %s: %s event could not be scheduled; killed\n",
+                             task.bundle_identifier.c_str(), job.signal_name());
+                task.request_exit(128 + 9);
+                break;
+            }
+        }
+        // As each job exits, launchd removes it and destroys its service ports,
+        // so other jobs still sending to it (often from their own exit
+        // handlers) get their requests back instead of waiting for a relaunch.
+        const auto deadline = signalled + kJobExitTimeout;
+        // The requesters (the scene host and its App) have exited already;
+        // their services go the same way.
+        size_t finished = 0;
+        for (;;) {
+            // Workers publish completion only after terminating their IPC
+            // space. Scan for orphaned services initially and on each exit,
+            // never hold the job lock across a call into the kernel.
+            if (!jobs_.empty()) jobs_.front().task->kernel.remove_job_services(0);
+            std::unique_lock lock(mutex_);
+            if (finished == jobs_.size()) break;
+            if (!exited_.wait_until(lock, deadline, [&] { return completed_ != finished; })) break;
+            finished = completed_;
+            for (auto& job : jobs_) {
+                if (!job.done || !job.signal || job.reported || !job.task->opts.trace_kernel) continue;
+                job.reported = true;
+                std::fprintf(stderr, "[launchd] %s exited %lld ms after %s\n", job.task->bundle_identifier.c_str(),
+                             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - signalled).count(),
+                             job.signal_name());
+            }
+        }
+        for (auto& job : jobs_) {
+            if (!job.done && job.signal == 15) {
+                // 21D61 launchd 0x100028bf0..0x100028c24. We model the
+                // forced exit, not the optional CrashReporter submission.
+                std::fprintf(stderr, "[launchd] %s did not exit within %lld s after SIGTERM; SIGKILL\n",
+                             job.task->bundle_identifier.c_str(), (long long)kJobExitTimeout.count());
+                if (job.task->opts.trace_kernel)
+                    for (const auto& thread : job.task->threads())
+                        std::fprintf(stderr, "[launchd] %s thread %llx trap %s\n%s", job.task->bundle_identifier.c_str(),
+                                     (unsigned long long)thread->pthread_self(), thread->stopped_trap_arguments().c_str(),
+                                     thread->stopped_backtrace().c_str());
+                job.task->request_exit(128 + 9);
+            }
+        }
         for (auto& job : jobs_) if (job.worker.joinable()) job.worker.join();
     }
 
 private:
-    static std::string configure_role(const Process& task, const LaunchdServiceBundle& definition, ExecInput& input) {
-        // 21D61 launchd 0x1000070f0 parses _RoleAccount; the passwd entry
-        // supplies the environment and IDs at 0x100012744..281c. Read the
-        // guest's account database, never the Windows account or App container.
-        if (definition.role_account.empty()) return "System XPC service without an explicit role account";
+    static std::string configure_role(const Process& task, const std::string& role_account, ExecInput& input,
+                                      Options& options) {
+        // 21D61 launchd 0x1000070f0 parses _RoleAccount (a LaunchDaemon's
+        // UserName takes the same path); the passwd entry supplies the
+        // environment and IDs at 0x100012744..281c. Read the guest's account
+        // database (task: any process of this device), never the Windows
+        // account or App container.
         auto entry = task.rootfs ? task.rootfs->find("/private/etc/passwd") : std::nullopt;
         if (!entry || entry->type != RootVolume::Type::File) return "guest passwd database unavailable";
         std::string_view database(reinterpret_cast<const char*>(task.rootfs->data(*entry)), size_t(entry->size));
@@ -694,7 +948,7 @@ private:
                 if (split == line.npos) break;
                 line.remove_prefix(split + 1);
             }
-            if (fields[0] != definition.role_account) continue;
+            if (fields[0] != role_account) continue;
             uint32_t uid = 0, gid = 0;
             auto parse_id = [](std::string_view text, uint32_t& id) {
                 if (text.empty()) return false;
@@ -702,22 +956,89 @@ private:
                 return result.ec == std::errc{} && result.ptr == text.data() + text.size();
             };
             if (!parse_id(fields[2], uid) || !parse_id(fields[3], gid) || fields[5].empty() || fields[6].empty())
-                return "invalid guest passwd record for " + definition.role_account;
-            // The current guest credential and its VFS checks support mobile
-            // credentials. Never start a job under a different effective identity.
-            if (uid != task.audit_token[1] || gid != task.audit_token[2] ||
-                uid != task.audit_token[3] || gid != task.audit_token[4])
-                return "unsupported guest credentials for role " + definition.role_account;
-            input.environment = {"LOGNAME=" + definition.role_account, "USER=" + definition.role_account,
+                return "invalid guest passwd record for " + role_account;
+            // launchd calls initgroups(3) for the account (21D61 launchd
+            // 0x100012744..281c): the primary group and every group of
+            // /etc/group that lists the account. The VFS authorizes by the
+            // effective IDs and these memberships (kernel_files.cpp
+            // access_bits, vnode_authorize_posix).
+            options.groups.clear();
+            auto groups = task.rootfs->find("/private/etc/group");
+            if (!groups || groups->type != RootVolume::Type::File) return "guest group database unavailable";
+            std::string_view table(reinterpret_cast<const char*>(task.rootfs->data(*groups)), size_t(groups->size));
+            while (!table.empty()) {
+                const auto end = table.find('\n');
+                auto group = table.substr(0, end);
+                table.remove_prefix(end == table.npos ? table.size() : end + 1);
+                if (group.empty() || group.front() == '#') continue;
+                // name:password:gid:member,member
+                const auto name_end = group.find(':');
+                const auto password_end = name_end == group.npos ? group.npos : group.find(':', name_end + 1);
+                const auto id_end = password_end == group.npos ? group.npos : group.find(':', password_end + 1);
+                if (id_end == group.npos) continue;
+                uint32_t group_gid = 0;
+                if (!parse_id(group.substr(password_end + 1, id_end - password_end - 1), group_gid)) continue;
+                auto members = group.substr(id_end + 1);
+                while (!members.empty()) {
+                    const auto comma = members.find(',');
+                    if (members.substr(0, comma) == role_account && group_gid != gid &&
+                        std::find(options.groups.begin(), options.groups.end(), group_gid) == options.groups.end())
+                        options.groups.push_back(group_gid);
+                    members.remove_prefix(comma == members.npos ? members.size() : comma + 1);
+                }
+            }
+            options.uid = uid;
+            options.gid = gid;
+            input.environment = {"LOGNAME=" + role_account, "USER=" + role_account,
                                  "HOME=" + std::string(fields[5]), "SHELL=" + std::string(fields[6])};
             if (uid >= 501 && uid != uint32_t(-2)) input.environment.push_back("TMPDIR=" + std::string(fields[5]) + "/tmp");
             return {};
         }
-        return "guest role account not found: " + definition.role_account;
+        return "guest role account not found: " + role_account;
     }
-    struct Job { std::unique_ptr<Process> task; std::thread worker; };
+    // A group's ID from the guest's group database (name:password:gid:members).
+    static std::string group_id(const Process& task, const std::string& group, uint32_t& gid) {
+        auto entry = task.rootfs ? task.rootfs->find("/private/etc/group") : std::nullopt;
+        if (!entry || entry->type != RootVolume::Type::File) return "guest group database unavailable";
+        std::string_view database(reinterpret_cast<const char*>(task.rootfs->data(*entry)), size_t(entry->size));
+        while (!database.empty()) {
+            const auto newline = database.find('\n');
+            auto line = database.substr(0, newline);
+            database.remove_prefix(newline == database.npos ? database.size() : newline + 1);
+            if (line.empty() || line.front() == '#') continue;
+            const auto first = line.find(':'), second = first == line.npos ? line.npos : line.find(':', first + 1);
+            if (second == line.npos || line.substr(0, first) != group) continue;
+            auto id = line.substr(second + 1);
+            id = id.substr(0, id.find(':'));
+            auto result = std::from_chars(id.data(), id.data() + id.size(), gid);
+            if (id.empty() || result.ec != std::errc{} || result.ptr != id.data() + id.size())
+                return "invalid guest group record for " + group;
+            return {};
+        }
+        return "guest group not found: " + group;
+    }
+    struct Job {
+        std::unique_ptr<Process> task;
+        std::thread worker;
+        std::atomic<bool> done{false};
+        unsigned signal = 0;
+        bool reported = false;
+        const char* signal_name() const { return signal == 9 ? "SIGKILL" : "SIGTERM"; }
+    };
+    void job_finished(std::atomic<bool>& done) {
+        {
+            std::lock_guard lock(mutex_);
+            done = true;
+            ++completed_;
+        }
+        exited_.notify_one();
+    }
+    std::condition_variable exited_;
+    size_t completed_ = 0;
     std::shared_ptr<IpcDomain> domain_;
+    Process* device_files_ = nullptr; // see set_device_files
     std::string cache_, bootstrap_, trust_, cryptex_trust_;
+    std::vector<uint8_t> shim_; // the Metal driver image for services (install_shim)
     std::mutex mutex_;
     std::list<Job> jobs_;
     bool stopping_ = false;
@@ -793,7 +1114,7 @@ static int run(const std::vector<std::string>& argv) {
         std::fprintf(stderr, "usage: ipa-runner <app.ipa|App.app> [--report FILE] [--load-only] [--no-init] "
                              "[--call SYMBOL [args...]] [--repeat K] [--trace-hle] [--fast-faults] [--network] [--trace-network] [--mute-audio] [--renew-device-udid] [-- guest args]\n"
                              "       ipa-runner <Mach-O> --exec-path /guest/path --dyld-cache CACHE --dyld-start "
-                             "[--strict-signatures] [--exec-timeout-ms N] [--exec-env NAME=VALUE] [--launchd-service NAME] [--static-trust-cache IMG4] [--cryptex-trust-cache IM4P] [--client-app APP] [--window | --hidden-window] [--window-icon FILE.ico] [--window-color RRGGBB] [--fast-faults] [--host-cache DIR] [--profile FILE] [--device-state DIR] [--capture-frame FILE.bmp] [--capture-frame-count N] [--capture-frame-start N] [--capture-frame-step N] [--frame-summary] [--frame-timings FILE.csv] [--frame-changes] [-- guest args]\n");
+                             "[--strict-signatures] [--exec-timeout-ms N] [--exec-env NAME=VALUE] [--launchd-service NAME] [--static-trust-cache IMG4] [--cryptex-trust-cache IM4P] [--device-tree FILE] [--client-app APP] [--window | --hidden-window] [--window-icon FILE.ico] [--window-color RRGGBB] [--fast-faults] [--host-cache DIR] [--profile FILE] [--device-state DIR] [--capture-frame FILE.bmp] [--capture-frame-count N] [--capture-frame-start N] [--capture-frame-step N] [--capture-frame-interval-ms N] [--frame-summary] [--frame-timings FILE.csv] [--frame-changes] [-- guest args]\n");
         return 2;
     }
 
@@ -815,6 +1136,21 @@ static int run(const std::vector<std::string>& argv) {
             args.exec_input.cryptex_trust_cache.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
         }
     }
+    // The same for 21D61's FUD/StaticTrustCache.img4, which makes the system
+    // daemons (audiomxd) platform binaries; its trst payload is pinned too.
+    if (args.dyld_start && args.exec_input.static_trust_cache.empty()) {
+        const auto sidecar = std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path() / "StaticTrustCache.img4";
+        std::error_code ec;
+        const auto status = std::filesystem::status(sidecar, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            std::fprintf(stderr, "cannot inspect static trust cache: %s\n", ec.message().c_str());
+            return 3;
+        }
+        if (std::filesystem::exists(status)) {
+            const auto utf8 = sidecar.u8string();
+            args.exec_input.static_trust_cache.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+        }
+    }
 
     std::ostringstream rep;
     rep << "{\n  \"tool\": \"ipa-runner\",\n  \"input\": " << q(args.path) << ",\n";
@@ -827,6 +1163,31 @@ static int run(const std::vector<std::string>& argv) {
 
     const auto t_load = Clock::now();
     auto domain = std::make_shared<IpcDomain>();
+    // The device tree iBoot hands the kernel: given, or DeviceTree.d84ap
+    // beside the runner (the decompressed payload of 21D61's
+    // usr/standalone/firmware/devicetree.img4). Without it the IODeviceTree
+    // plane does not exist, as before.
+    bool device_tree_beside_runner = false;
+    if (args.dyld_start && args.device_tree.empty()) {
+        const auto sidecar = std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path() / "DeviceTree.d84ap";
+        std::error_code ec;
+        if (std::filesystem::exists(sidecar, ec)) {
+            const auto utf8 = sidecar.u8string();
+            args.device_tree.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+            device_tree_beside_runner = true;
+        } else if (ec && ec != std::errc::no_such_file_or_directory) {
+            std::fprintf(stderr, "cannot inspect the device tree: %s\n", ec.message().c_str());
+            return 3;
+        }
+    }
+    if (!args.device_tree.empty()) {
+        std::string error;
+        domain->device_tree = DeviceTree::load(std::filesystem::u8path(args.device_tree), error);
+        if (!domain->device_tree) {
+            std::fprintf(stderr, "%s: %s\n", args.device_tree.c_str(), error.c_str());
+            return 3;
+        }
+    }
     if (args.dyld_start || !args.shim.empty()) {
         PlistStringArrays arrays;
         if (args.dyld_start && (!args.client_app.empty() || args.exec_input.guest_path.empty())) {
@@ -843,6 +1204,55 @@ static int run(const std::vector<std::string>& argv) {
             args.exec_input.environment.push_back("IPA_SCENE_INTERFACE_ORIENTATION=" + std::to_string(orientation));
         args.opts.oriented_scene = !args.client_app.empty() && std::find(args.exec_input.mach_services.begin(),
             args.exec_input.mach_services.end(), "com.apple.frontboard.systemappservices") != args.exec_input.mach_services.end();
+    }
+    // The tree describes one board (its root takes the first compatible
+    // string as its name, D84AP here); the display profile says which device
+    // the guest is (display_settings.cpp: iPad14,3 / J617AP for the iPad
+    // profile). Mixed, UIKit sees the phone's hardware with the iPad's screen
+    // and looks for artwork that device does not have (BoundingPathBitmap-
+    // 1668x2388-834x1194-2.00x). The screen must be that board's too: the
+    // tree's /product artwork-device-subtype is the panel's native height in
+    // pixels (2796 for D84AP) and artwork-scale-factor its scale. A smaller
+    // screen under the same identity is what UIKit takes for Display Zoom
+    // (landscape then has a compact width). A tree found beside the runner is
+    // left out for another device; one given on the command line stops.
+    if (domain->device_tree && args.dyld_start) {
+        const auto& board = domain->device_tree->root().global_name;
+        const std::string model = args.opts.display.hardware_model;
+        const bool same = board.size() == model.size() &&
+            std::equal(board.begin(), board.end(), model.begin(), [](char a, char b) { return std::tolower(uint8_t(a)) == std::tolower(uint8_t(b)); });
+        const auto u32_property = [&](const char* key) -> std::optional<uint32_t> {
+            const auto* product = domain->device_tree->from_path("/product");
+            const auto* property = product ? product->property(key) : nullptr;
+            if (!property || property->value.size() != 4) return std::nullopt;
+            uint32_t value;
+            std::memcpy(&value, property->value.data(), 4);
+            return value;
+        };
+        const auto& display = args.opts.display;
+        const uint32_t pixel_height = std::max(display.width_points, display.height_points) * display.scale;
+        const auto native_height = u32_property("artwork-device-subtype");
+        const auto native_scale = u32_property("artwork-scale-factor");
+        std::string mismatch;
+        char text[192];
+        if (!same) {
+            std::snprintf(text, sizeof text, "is for %s, the display profile's device is %s", board.c_str(), model.c_str());
+            mismatch = text;
+        } else if (!native_height || !native_scale) {
+            mismatch = "has no /product artwork-device-subtype and artwork-scale-factor";
+        } else if (*native_height != pixel_height || *native_scale != display.scale) {
+            std::snprintf(text, sizeof text, "is for a %u-pixel screen at %ux, the display profile's is %u pixels at %ux",
+                          *native_height, *native_scale, pixel_height, display.scale);
+            mismatch = text;
+        }
+        if (!mismatch.empty()) {
+            if (!device_tree_beside_runner) {
+                std::fprintf(stderr, "%s: the device tree %s\n", args.device_tree.c_str(), mismatch.c_str());
+                return 3;
+            }
+            std::fprintf(stderr, "[device-tree] %s beside the runner %s: not loaded\n", args.device_tree.c_str(), mismatch.c_str());
+            domain->device_tree.reset();
+        }
     }
     if (args.dyld_start && args.opts.device_state.empty())
         args.opts.device_state = library_directory(std::filesystem::u8path(argv[0])) / "device-state";
@@ -882,12 +1292,15 @@ static int run(const std::vector<std::string>& argv) {
     std::unique_ptr<Process> client_task;
     std::future<bool> client_mapped;
     std::string client_error;
+    // Without a SceneHost client the launched App itself is the foreground application.
+    proc.foreground_application = args.client_app.empty() && args.dyld_start;
     if (!args.dyld_cache.empty()) {
         std::shared_future<RootResult> root = std::async(std::launch::async, open_root_volume, args.dyld_cache).share();
         if (!args.client_app.empty()) {
             auto client_options = args.opts;
             client_options.persist_data_volume = true;
             client_task = std::make_unique<Process>(client_options, domain);
+            client_task->foreground_application = true;
             client_mapped = std::async(std::launch::async, [&, root] { return map_system(*client_task, args.dyld_cache, client_error, root); });
         }
         if (!map_system(proc, args.dyld_cache, error, root)) {
@@ -895,9 +1308,7 @@ static int run(const std::vector<std::string>& argv) {
             return 3;
         }
         if (!args.shim.empty()) {
-            // IPAShim lives in the runner's own namespace (no Apple path is
-            // impersonated) and is inserted by the real dyld.
-            constexpr const char* kShimGuestPath = "/usr/lib/ipaworkbench/IPAShim.dylib";
+            // The real dyld inserts IPAShim; it is also the Metal driver.
             std::ifstream in(std::filesystem::u8path(args.shim), std::ios::binary);
             std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
             if (!in.good() && !in.eof() || bytes.empty()) {
@@ -907,7 +1318,9 @@ static int run(const std::vector<std::string>& argv) {
             // A --client-app (the App hosted by a scene host job) gets the same
             // shim: both tasks read the virtual display through it.
             shim_bytes = bytes;
-            proc.files.add_file(kShimGuestPath, std::move(bytes));
+            install_shim(proc, std::move(bytes));
+            domain->metal_driver = true;
+            proc.shim_inserted = 1;
             args.exec_input.environment.push_back(std::string("DYLD_INSERT_LIBRARIES=") + kShimGuestPath);
         }
         if (!args.cache_call.empty() || !args.cache_init.empty()) {
@@ -926,10 +1339,13 @@ static int run(const std::vector<std::string>& argv) {
         const std::string bootstrap = args.dyld_entry_only ? std::string() : !args.dyld_bootstrap.empty()
             ? args.dyld_bootstrap : std::string(reinterpret_cast<const char*>(default_bootstrap.data()), default_bootstrap.size());
         ApplicationServices services(domain,args.dyld_cache,bootstrap,args.exec_input.static_trust_cache,
-                                     args.exec_input.cryptex_trust_cache);
+                                     args.exec_input.cryptex_trust_cache,shim_bytes);
         if (!args.dyld_entry_only) {
             domain->start_service = [&](Process& owner, const LaunchdServiceBundle& service, const std::shared_ptr<Port>& port) {
                 return services.launch(owner,service,port);
+            };
+            domain->start_daemon = [&](Process& owner, const LaunchdDaemon& daemon) {
+                return services.launch_daemon(owner, daemon);
             };
         }
         auto thread = proc.create_thread(args.opts.main_stack, error);
@@ -950,14 +1366,27 @@ static int run(const std::vector<std::string>& argv) {
             const bool mapped = client_mapped.get() && client_thread;
             if (!client_error.empty()) error = client_error;
             if (mapped && !shim_bytes.empty()) {
-                client.files.add_file("/usr/lib/ipaworkbench/IPAShim.dylib", shim_bytes);
-                client_input.environment.push_back("DYLD_INSERT_LIBRARIES=/usr/lib/ipaworkbench/IPAShim.dylib");
+                install_shim(client, shim_bytes);
+                client.shim_inserted = 1;
+                client_input.environment.push_back(std::string("DYLD_INSERT_LIBRARIES=") + kShimGuestPath);
             }
+            client_input.environment.insert(client_input.environment.end(), args.opts.diagnostic_environment.begin(),
+                                            args.opts.diagnostic_environment.end());
             if (!mapped ||
                 !prepare_exec(client, *client_thread, args.client_app, bootstrap, client_input, {}, client_image, error)) {
                 std::fprintf(stderr, "client exec: %s\n", error.c_str());
                 write_report("  \"mode\": \"dyld-pair\",\n  \"result\": {\"status\": \"client_exec_failed\", \"error\": " + q(error) + "}\n");
                 return 3;
+            }
+
+            if (client.opts.persist_data_volume) services.set_device_files(client);
+            // Installed Apps live on the shared container volume, where
+            // runningboardd reads an App's Info.plist to identify its process.
+            // The scene host serves com.apple.runningboard, so it sees the
+            // hosted App's Info.plist at the App's own bundle path.
+            if (client.bundle && !client.files.bundle_root.empty()) {
+                if (auto info = client.bundle->read("Info.plist"))
+                    proc.files.add_file(client.files.bundle_root + "/Info.plist", std::move(*info));
             }
 
             ExecResult server_result{};
@@ -976,7 +1405,14 @@ static int run(const std::vector<std::string>& argv) {
             const bool stopped_server = proc.request_exit(0);
             server.join();
             services.stop();
+            dump_ulock_trace();
             if (client.frame_summary) client.frame_summary->finish(stderr);
+            capture_last_frame(client);
+#ifdef _WIN32
+            if (client.render_window) client.render_window->dump_pointer_trace();
+            if (proc.render_window) proc.render_window->dump_pointer_trace();
+            dump_pointer_stage_trace();
+#endif
             profiler::finish();
             if (!client.files.save_data_volume())
                 client_result = {134, Fault{"failed to commit client application data"}};
@@ -991,12 +1427,19 @@ static int run(const std::vector<std::string>& argv) {
         auto result = start_exec(proc, *thread, image, args.exec_timeout_ms);
         proc.request_exit(result.code);
         services.stop();
+        dump_ulock_trace();
         if (proc.frame_summary) proc.frame_summary->finish(stderr);
+        capture_last_frame(proc);
+#ifdef _WIN32
+        if (proc.render_window) proc.render_window->dump_pointer_trace();
+        dump_pointer_stage_trace();
+#endif
         profiler::finish();
         if (!proc.files.save_data_volume()) result = {134, Fault{"failed to commit application data"}};
         write_report("  \"mode\": " + q(args.dyld_entry_only ? "dyld-entry-only" : "dyld-start") +
                      ",\n  \"dyld_entry\": " + q(hexs(image.entry)) +
                      ",\n  \"cache_dyld_entry\": " + q(hexs(proc.cache->dyld_entry)) +
+                     ",\n  \"audio_devices\": " + audio_devices_report(*domain) +
                      ",\n  \"result\": " + exec_result(proc, result) + "\n");
         std::fflush(stdout); std::fflush(stderr); std::_Exit(result.code);
     }
@@ -1197,8 +1640,55 @@ static void configure_scheduling() {
     }
 }
 
+// The host's own frames, for host failures that end the process without an
+// exception: the CRT reports an invalid parameter by fast-failing, which no
+// terminate handler sees. Symbols come from the runner's PDB when present.
+static void print_host_backtrace() {
+    void* frames[48];
+    const USHORT count = CaptureStackBackTrace(1, 48, frames, nullptr);
+    const HANDLE self = GetCurrentProcess();
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+    SymInitialize(self, nullptr, TRUE);
+    alignas(SYMBOL_INFO) char storage[sizeof(SYMBOL_INFO) + 256];
+    for (USHORT i = 0; i < count; ++i) {
+        const auto address = DWORD64(frames[i]);
+        auto* symbol = reinterpret_cast<SYMBOL_INFO*>(storage);
+        symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+        symbol->MaxNameLen = 255;
+        DWORD64 offset = 0;
+        IMAGEHLP_LINE64 line{sizeof(IMAGEHLP_LINE64)};
+        DWORD column = 0;
+        if (SymFromAddr(self, address, &offset, symbol)) {
+            if (SymGetLineFromAddr64(self, address, &column, &line))
+                std::fprintf(stderr, "  host #%u %s+%#llx (%s:%lu)\n", i, symbol->Name, (unsigned long long)offset,
+                             line.FileName, line.LineNumber);
+            else std::fprintf(stderr, "  host #%u %s+%#llx\n", i, symbol->Name, (unsigned long long)offset);
+        } else std::fprintf(stderr, "  host #%u %p\n", i, frames[i]);
+    }
+}
+
 int wmain(int argc, wchar_t** wargv) {
     std::setvbuf(stdout, nullptr, _IOFBF, 1 << 16); // Process::guest_write flushes it
+    _set_invalid_parameter_handler([](const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+        std::fprintf(stderr, "[exec] stopped: invalid parameter passed to a host C runtime function\n");
+        print_host_backtrace();
+        std::fflush(stdout);
+        std::fflush(stderr);
+        TerminateProcess(GetCurrentProcess(), 3);
+    });
+    // Guest faults are handled before this; only a host fault reaches it.
+    SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* info) -> LONG {
+        const auto* record = info->ExceptionRecord;
+        std::fprintf(stderr, "[exec] stopped: host exception %#lx at %p", record->ExceptionCode, record->ExceptionAddress);
+        if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2)
+            std::fprintf(stderr, " (%s %#llx)", record->ExceptionInformation[0] == 1 ? "write" : record->ExceptionInformation[0] == 8 ? "execute" : "read",
+                         (unsigned long long)record->ExceptionInformation[1]);
+        std::fprintf(stderr, " on thread %lu\n", GetCurrentThreadId());
+        print_host_backtrace();
+        std::fflush(stdout);
+        std::fflush(stderr);
+        return EXCEPTION_CONTINUE_SEARCH;
+    });
     SetConsoleOutputCP(CP_UTF8);
     std::set_terminate([] {
         std::string reason = "unknown";

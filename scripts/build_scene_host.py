@@ -48,7 +48,9 @@ def build(app: Path = APP) -> Path:
             # InputUI.app, /System/Library/LaunchAngels/com.apple.InputUI.plist
             INPUT_UI: {"MachName": INPUT_UI, "Services": {"com.apple.inputservice.ui": {}, "com.apple.rti-autofill": {}}},
         },
-        "IPAMachServices": [INPUT_UI, "com.apple.UIKit.KeyboardManagement", "com.apple.UIKit.KeyboardManagement.hosted"],
+        # runningboardd's name (/System/Library/LaunchDaemons/com.apple.runningboardd.plist): RunningBoard.m
+        "IPAMachServices": [INPUT_UI, "com.apple.UIKit.KeyboardManagement", "com.apple.UIKit.KeyboardManagement.hosted",
+                            "com.apple.runningboard"],
     }
     (app / "Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML))
     return app

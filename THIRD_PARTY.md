@@ -6,6 +6,8 @@
 
 `native/dynarmic_ext/a64_interface.cpp` 和 `native/dynarmic_ext/superblocks/` 包含基于 dynarmic 的适配文件。原始部分来自 dynarmic `a41c380`，版权标记为 MerryMage / merryhime，许可证为 **0BSD**；全文见 [LICENSES/dynarmic-0BSD.txt](LICENSES/dynarmic-0BSD.txt)。本项目新增修改适用根目录 LICENSE。文件中保留的 SPDX 标记标识其上游来源。
 
+`scripts/extract_device_tree.py` 中的 LZFSE 解压部分是按 Apple lzfse 参考实现（`lzfse_decode_base.c`、`lzfse_fse.h`、`lzfse_internal.h`）改写的 Python 版本，常量表取自该实现。原实现版权为 Apple Inc. 2015-2016，许可证为 **BSD-3-Clause**；全文见 [LICENSES/lzfse-BSD-3-Clause.txt](LICENSES/lzfse-BSD-3-Clause.txt)。
+
 ## 构建时取得的依赖
 
 | 组件与固定版本 | 用途 | 上游许可与来源 |

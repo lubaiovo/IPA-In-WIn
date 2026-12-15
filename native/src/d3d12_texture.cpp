@@ -45,7 +45,8 @@ bool srgb_pair(DXGI_FORMAT family) {
 UINT slices_of(const D3D12_RESOURCE_DESC& desc) { return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize; }
 UINT slices_of(const IPAMetalTextureDescriptor& info) { return info.array_length * (info.type == 5 || info.type == 6 ? 6 : 1); }
 bool compatible_storage_formats(uint32_t a, uint32_t b) {
-    if (a == metal_r8_srgb || b == metal_r8_srgb) return a == b;
+    if (a == metal_r8_srgb || b == metal_r8_srgb || a == metal_bgr10_xr || b == metal_bgr10_xr ||
+        a == metal_xr_alpha_two_plane || b == metal_xr_alpha_two_plane) return a == b;
     if (!etc_format(a) && !etc_format(b)) return true;
     // A decoded DXGI RGBA resource can represent several incompatible
     // compressed formats. Only the original format and its sRGB twin share blocks.
@@ -87,7 +88,7 @@ D3D12_RESOURCE_DESC MetalGraphics::texture_desc(const IPAMetalTextureDescriptor&
     desc.Format = texture_format(info.format);
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{desc.Format};
     check(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)), "D3D12 format support");
-    const bool depth = info.format == 250 || info.format == 252 || info.format == 260;
+    const bool depth = info.format == 250 || info.format == 252 || info.format == 253 || info.format == 260;
     // Typeless storage: a depth view writes it and a shader view reads it. Any
     // texture has sRGB views (MTLTexture.h); MTLTextureUsagePixelFormatView allows others.
     const auto family = format_family(desc.Format);
@@ -102,7 +103,11 @@ D3D12_RESOURCE_DESC MetalGraphics::texture_desc(const IPAMetalTextureDescriptor&
         if ((info.usage & 2) && !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
             throw std::invalid_argument("D3D12 adapter lacks typed stores for Metal sRGB texture format " + std::to_string(info.format));
     }
-    if (!pvrtc && !blocks && ((info.usage & 2) || (!info.usage && !multisample && !depth && (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))))
+    // D3D12_RESOURCE_FLAGS: ALLOW_DEPTH_STENCIL and ALLOW_UNORDERED_ACCESS
+    // are mutually exclusive. Keep the requested Metal usage mask; binding
+    // the depth resource for shader writes stops in writable_view below.
+    if (!depth && !pvrtc && !blocks && ((info.usage & 2) ||
+        (!info.usage && !multisample && (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))))
         desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     return desc;
 }
@@ -120,9 +125,28 @@ void MetalGraphics::set_ranges(Texture& t) {
 uint64_t MetalGraphics::create_texture(const IPAMetalTextureDescriptor& info, uint64_t heap_id) {
     Texture t;
     t.descriptor = info;
-    t.resource = allocate_resource(texture_desc(info), heap_id, t.placement);
-    if (!t.resource) return 0;
+    const auto desc = texture_desc(info);
     t.shared = std::make_shared<Texture::Shared>();
+    // MTLTexture.h: PixelFormatView shares the same storage. DXGI's
+    // RG16 and RGBA8 typeless families cannot alone expose a R32Uint view.
+    // DirectX VulkanOn12 spec, Relaxed Format Casting: declare the other
+    // compatible formats at allocation, never reinterpret a legacy resource.
+    if (casting_device_ && !heap_id && (info.usage & 16) && info.samples == 1 &&
+        (desc.Format == DXGI_FORMAT_R16G16_TYPELESS || desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)) {
+        const D3D12_RESOURCE_DESC1 spec{desc.Dimension, desc.Alignment, desc.Width, desc.Height,
+            desc.DepthOrArraySize, desc.MipLevels, desc.Format, desc.SampleDesc, desc.Layout, desc.Flags, {}};
+        const DXGI_FORMAT casts[] = {DXGI_FORMAT_R32_UINT};
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = D3D12_HEAP_TYPE_DEFAULT;
+        props.CreationNodeMask = props.VisibleNodeMask = 1;
+        auto hr = casting_device_->CreateCommittedResource3(&props, D3D12_HEAP_FLAG_NONE, &spec,
+            D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, UINT(std::size(casts)), casts, IID_PPV_ARGS(&t.resource));
+        if (hr == E_OUTOFMEMORY) return 0;
+        if (FAILED(hr) && hr != E_INVALIDARG && hr != DXGI_ERROR_UNSUPPORTED) check(hr, "Create castable Metal texture");
+        t.shared->r32_uint_view = SUCCEEDED(hr);
+    }
+    if (!t.resource) t.resource = allocate_resource(desc, heap_id, t.placement);
+    if (!t.resource) return 0;
     t.shared->activate = heap_id != 0;
     set_ranges(t);
     const auto id = next_handle_++;
@@ -131,7 +155,7 @@ uint64_t MetalGraphics::create_texture(const IPAMetalTextureDescriptor& info, ui
 }
 
 uint64_t MetalGraphics::new_texture_view(uint64_t parent, const IPAMetalTextureView& v) {
-    const auto& base = textures_.at(parent);
+    const auto& base = live(textures_, "texture", parent);
     const auto desc = base.resource->GetDesc();
     Texture t;
     t.resource = base.resource;
@@ -143,7 +167,8 @@ uint64_t MetalGraphics::new_texture_view(uint64_t parent, const IPAMetalTextureV
     t.plane = base.plane + v.plane;
     const auto format = texture_format(v.info.format);
     if (!compatible_storage_formats(base.descriptor.format, v.info.format) ||
-        (format != desc.Format && format_family(format) != desc.Format))
+        (format != desc.Format && format_family(format) != desc.Format &&
+         !(base.shared->r32_uint_view && format == DXGI_FORMAT_R32_UINT)))
         throw std::invalid_argument("MTLTexture view of pixel format " + std::to_string(base.descriptor.format) + " as " + std::to_string(v.info.format));
     if (!v.info.levels || v.level >= base.descriptor.levels || v.info.levels > base.descriptor.levels - v.level || !v.info.array_length ||
         v.slice >= slices_of(base.descriptor) || slices_of(v.info) > slices_of(base.descriptor) - v.slice || v.info.samples != desc.SampleDesc.Count)
@@ -207,7 +232,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE MetalGraphics::depth_view(Texture& t) {
     auto handle = t.dsv->GetCPUDescriptorHandleForHeapStart();
     device_->CreateDepthStencilView(t.resource.Get(), &view, handle);
     view.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
-    if (t.descriptor.format == 260) view.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+    if (t.descriptor.format == 253 || t.descriptor.format == 260) view.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
     handle.ptr += device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     device_->CreateDepthStencilView(t.resource.Get(), &view, handle);
     return t.dsv->GetCPUDescriptorHandleForHeapStart();
@@ -225,19 +250,22 @@ ID3D12DescriptorHeap* MetalGraphics::texture_srv(Texture& t) {
     case 250: v.Format = DXGI_FORMAT_R16_UNORM; break;
     case 252: v.Format = DXGI_FORMAT_R32_FLOAT; break;
     case 260: v.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
-    case 261: v.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT; plane = 1; break;
+    // Stencil8 and X32_Stencil8 read the stencil plane as an unsigned red.
+    case 253: case 261: v.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT; plane = 1; break;
     default: v.Format = texture_format(info.format);
     }
+    const bool stencil_view = info.format == 253 || info.format == 261;
     v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    if (info.swizzle || info.format == 261 || info.format == metal_r8_srgb) {
+    if (info.swizzle || stencil_view || info.format == metal_r8_srgb || info.format == metal_bgr10_xr) {
         // MTLTexture.h: zero, one, red, green, blue, alpha. D3D12 finds stencil in green.
         UINT mapped[4];
         for (UINT i = 0; i < 4; ++i) {
             UINT channel = (info.swizzle >> (8 * i) & 0xff) ^ (i + 2);
             if (channel > 5) throw std::invalid_argument("MTLTextureSwizzle " + std::to_string(channel));
             if (info.format == metal_r8_srgb && channel > 2) channel = channel == 5 ? 1 : 0;
+            if (info.format == metal_bgr10_xr && channel == 5) channel = 1;
             mapped[i] = channel == 0 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0 : channel == 1 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1 :
-                info.format == 261 && channel == 2 ? 1 : channel - 2;
+                stencil_view && channel == 2 ? 1 : channel - 2;
         }
         v.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(mapped[0], mapped[1], mapped[2], mapped[3]);
     }
@@ -289,10 +317,11 @@ D3D12_UNORDERED_ACCESS_VIEW_DESC MetalGraphics::writable_view(const Texture& t) 
     return view;
 }
 
-void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, const IPAMetalTextureCopy& given) {
+void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, std::vector<Ptr<ID3D12Resource>>& temporaries,
+                                 const IPAMetalTextureCopy& given) {
     auto c = given;
-    auto& source = textures_.at(c.source);
-    auto& destination = textures_.at(c.destination);
+    auto& source = live(textures_, "texture", c.source);
+    auto& destination = live(textures_, "texture", c.destination);
     const auto from = source.resource->GetDesc(), to = destination.resource->GetDesc();
     const auto inside = [&](const Texture& t, const D3D12_RESOURCE_DESC& desc, UINT level, UINT slice, const uint32_t* origin) {
         const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
@@ -327,15 +356,18 @@ void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, const IPAMetal
         throw std::invalid_argument(detail.str());
     }
     const UINT from_index = source_level + source_slice * from.MipLevels, to_index = destination_level + destination_slice * to.MipLevels;
-    if (source.resource == destination.resource && from_index == to_index) throw std::invalid_argument("MTLBlitCommandEncoder copy inside one mip and slice");
+    const bool one_subresource = source.resource == destination.resource && from_index == to_index;
     activate(list, source.resource.Get(), source.shared->activate);
     activate(list, destination.resource.Get(), destination.shared->activate);
     ResourceStates states;
-    states.use(source.resource.Get(), {source_level, 1, source_slice, 1}, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    states.use(destination.resource.Get(), {destination_level, 1, destination_slice, 1}, D3D12_RESOURCE_STATE_COPY_DEST);
-    states.flush(list);
+    if (!one_subresource) {
+        states.use(source.resource.Get(), {source_level, 1, source_slice, 1}, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        states.use(destination.resource.Get(), {destination_level, 1, destination_slice, 1}, D3D12_RESOURCE_STATE_COPY_DEST);
+        states.flush(list);
+    }
     // Depth, stencil and multisample textures are copied as a whole.
     const bool whole = from.SampleDesc.Count > 1 || (from.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    if (one_subresource && whole) throw std::invalid_argument("MTLBlitCommandEncoder copy of a depth or multisample texture onto itself");
     if (whole && (c.from[0] || c.from[1] || c.to[0] || c.to[1] || c.size[0] != std::max<UINT64>(1, from.Width >> source_level) ||
                   c.size[1] != std::max(1u, from.Height >> source_level) || c.size[0] != std::max<UINT64>(1, to.Width >> destination_level) ||
                   c.size[1] != std::max(1u, to.Height >> destination_level)))
@@ -344,6 +376,40 @@ void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, const IPAMetal
                         (from.Format >= DXGI_FORMAT_BC6H_TYPELESS && from.Format <= DXGI_FORMAT_BC7_UNORM_SRGB);
     const auto edge = [&](UINT value) { return blocks ? (value + 3) & ~3u : value; };
     const D3D12_BOX box{c.from[0], c.from[1], c.from[2], edge(c.from[0] + c.size[0]), edge(c.from[1] + c.size[1]), c.from[2] + c.size[2]};
+    if (one_subresource) {
+        // Metal copies between regions of one mip and slice; D3D12
+        // CopyTextureRegion takes two subresources. The region goes through
+        // a texture of its own size, so overlapping regions copy as a whole.
+        D3D12_RESOURCE_DESC desc = from;
+        desc.Alignment = 0;
+        desc.Width = box.right - box.left;
+        desc.Height = box.bottom - box.top;
+        desc.DepthOrArraySize = UINT16(from.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? box.back - box.front : 1);
+        desc.MipLevels = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        const D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
+        Ptr<ID3D12Resource> region;
+        check(device_->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&region)), "Create blit region texture");
+        D3D12_TEXTURE_COPY_LOCATION texture{source.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION kept{region.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        texture.SubresourceIndex = from_index;
+        kept.SubresourceIndex = 0;
+        states.use(source.resource.Get(), {source_level, 1, source_slice, 1}, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        states.flush(list);
+        list->CopyTextureRegion(&kept, 0, 0, 0, &texture, &box);
+        D3D12_RESOURCE_BARRIER readable{};
+        readable.Transition = {region.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1, &readable);
+        states.use(destination.resource.Get(), {destination_level, 1, destination_slice, 1}, D3D12_RESOURCE_STATE_COPY_DEST);
+        states.flush(list);
+        const D3D12_BOX all{0, 0, 0, UINT(desc.Width), desc.Height, desc.DepthOrArraySize};
+        list->CopyTextureRegion(&texture, c.to[0], c.to[1], c.to[2], &kept, &all);
+        states.finish(list);
+        temporaries.push_back(std::move(region)); // until the list has run
+        if (c.from[0] != c.to[0] || c.from[1] != c.to[1] || c.from[2] != c.to[2]) destination.shared->compressed_mips.erase(to_index);
+        return;
+    }
     for (UINT plane = 0; plane < (from.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? 2u : 1u); ++plane) {
         D3D12_TEXTURE_COPY_LOCATION read{source.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
         D3D12_TEXTURE_COPY_LOCATION write{destination.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
@@ -363,6 +429,87 @@ void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, const IPAMetal
     if (full) destination.shared->compressed_mips.emplace(to_index, std::move(bytes));
 }
 
+// A pass with a Depth32Float texture and a separate Stencil8 one (Metal.m)
+// draws into the Stencil8 storage, which has a depth plane (texture_format).
+// The depth moves between the two through a buffer: copies between a buffer
+// and a whole depth subresource are defined for each plane by its footprint.
+void MetalGraphics::copy_depth_plane(ID3D12GraphicsCommandList* list, std::vector<Ptr<ID3D12Resource>>& temporaries,
+                                     const IPAMetalTextureCopy& c) {
+    auto& source = live(textures_, "texture", c.source);
+    auto& destination = live(textures_, "texture", c.destination);
+    const auto from = source.resource->GetDesc(), to = destination.resource->GetDesc();
+    const UINT source_level = c.source_level + source.first_level, source_slice = c.source_slice + source.first_slice;
+    const UINT destination_level = c.destination_level + destination.first_level, destination_slice = c.destination_slice + destination.first_slice;
+    const auto size = [](const D3D12_RESOURCE_DESC& d, UINT level) {
+        return std::pair{std::max<UINT64>(1, d.Width >> level), std::max(1u, d.Height >> level)};
+    };
+    const bool depth_planes = (from.Flags & to.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && from.SampleDesc.Count == 1 &&
+        to.SampleDesc.Count == 1 && from.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && to.Dimension == from.Dimension;
+    if (!depth_planes || source_level >= from.MipLevels || source_slice >= slices_of(from) || destination_level >= to.MipLevels ||
+        destination_slice >= slices_of(to) || size(from, source_level) != size(to, destination_level) || source.resource == destination.resource)
+        throw std::invalid_argument("Metal depth plane copy from pixel format " + std::to_string(source.descriptor.format) + " to " +
+                                    std::to_string(destination.descriptor.format));
+    D3D12_TEXTURE_COPY_LOCATION read{source.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION write{destination.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    read.SubresourceIndex = source_level + source_slice * from.MipLevels;           // plane 0
+    write.SubresourceIndex = destination_level + destination_slice * to.MipLevels;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT out{}, in{};
+    UINT64 bytes = 0, other = 0;
+    device_->GetCopyableFootprints(&from, read.SubresourceIndex, 1, 0, &out, nullptr, nullptr, &bytes);
+    device_->GetCopyableFootprints(&to, write.SubresourceIndex, 1, 0, &in, nullptr, nullptr, &other);
+    // The pitch of a planar depth plane may be wider than its texels (WARP
+    // gives D32_FLOAT_S8X24 plane 0 eight bytes a texel); both sides use the wider one.
+    const auto same = [](const D3D12_SUBRESOURCE_FOOTPRINT& a, const D3D12_SUBRESOURCE_FOOTPRINT& b) {
+        return a.Format == b.Format && a.Width == b.Width && a.Height == b.Height && a.Depth == b.Depth;
+    };
+    if (bytes == UINT64_MAX || other == UINT64_MAX || !same(out.Footprint, in.Footprint))
+        throw std::invalid_argument("Metal depth plane copy between depth formats of different sizes: pixel format " +
+            std::to_string(source.descriptor.format) + " (DXGI " + std::to_string(out.Footprint.Format) + ", row " +
+            std::to_string(out.Footprint.RowPitch) + ", " + std::to_string(bytes) + " bytes) to " + std::to_string(destination.descriptor.format) +
+            " (DXGI " + std::to_string(in.Footprint.Format) + ", row " + std::to_string(in.Footprint.RowPitch) + ", " + std::to_string(other) + " bytes)");
+    out.Footprint.RowPitch = in.Footprint.RowPitch = std::max(out.Footprint.RowPitch, in.Footprint.RowPitch);
+    out.Offset = in.Offset = 0;
+    // One buffer for each texture with a stencil plane: a pass loads from and
+    // stores to the same pair, in the order of the queue.
+    auto& owner = from.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? *source.shared : *destination.shared;
+    const UINT64 length = UINT64(out.Footprint.RowPitch) * out.Footprint.Height * out.Footprint.Depth;
+    if (!owner.depth_staging || owner.depth_staging->GetDesc().Width < length) {
+        D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC buffer{};
+        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        buffer.Width = length;
+        buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+        buffer.SampleDesc.Count = 1;
+        buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (owner.depth_staging) temporaries.push_back(std::move(owner.depth_staging)); // earlier copies may still use it
+        check(device_->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                               IID_PPV_ARGS(&owner.depth_staging)), "Create depth plane staging buffer");
+    }
+    auto* staging = owner.depth_staging.Get();
+    activate(list, source.resource.Get(), source.shared->activate);
+    activate(list, destination.resource.Get(), destination.shared->activate);
+    ResourceStates states;
+    states.use(source.resource.Get(), {source_level, 1, source_slice, 1}, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    states.use(destination.resource.Get(), {destination_level, 1, destination_slice, 1}, D3D12_RESOURCE_STATE_COPY_DEST);
+    states.flush(list);
+    // The buffer is in COMMON between uses (created so, and returned below).
+    D3D12_RESOURCE_BARRIER turn{};
+    turn.Transition = {staging, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    list->ResourceBarrier(1, &turn);
+    D3D12_TEXTURE_COPY_LOCATION middle{staging, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    middle.PlacedFootprint = out;
+    list->CopyTextureRegion(&middle, 0, 0, 0, &read, nullptr);
+    turn.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    turn.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &turn);
+    middle.PlacedFootprint = in;
+    list->CopyTextureRegion(&write, 0, 0, 0, &middle, nullptr);
+    turn.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    turn.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    list->ResourceBarrier(1, &turn);
+    states.finish(list);
+}
+
 // MTLBlitCommandEncoder.h generateMipmapsForTexture: each level is filtered
 // from the one before. The texture itself may lack render target usage.
 void MetalGraphics::generate_mipmaps(ID3D12GraphicsCommandList* list, DescriptorTables& pages, std::vector<Ptr<ID3D12Resource>>& temporaries, uint64_t id) {
@@ -378,7 +525,7 @@ void MetalGraphics::generate_mipmaps(ID3D12GraphicsCommandList* list, Descriptor
         SamplerState filtering : register(s0);
         float4 pixel(Vertex v) : SV_Target { return source.SampleLevel(filtering, v.uv, 0); }
     )";
-    auto& t = textures_.at(id);
+    auto& t = live(textures_, "texture", id);
     const auto desc = t.resource->GetDesc();
     const UINT levels = t.descriptor.levels, slices = slices_of(t.descriptor);
     if (levels < 2) return;

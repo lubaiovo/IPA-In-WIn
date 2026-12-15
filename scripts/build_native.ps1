@@ -101,6 +101,10 @@ $env:PATH = "$(Split-Path $vswhere);$env:PATH"  # vcvars itself calls vswhere
 cmd /c "`"$vcvars`" >nul 2>nul && set" | ForEach-Object {
     if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
 }
+# Ninja reads header dependencies from cl /showIncludes. A localized prefix
+# (e.g. Chinese) is stored mis-encoded in build.ninja, so header edits would
+# not trigger rebuilds. Force English compiler messages.
+$env:VSLANG = '1033'
 $cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
 $ninja = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
 

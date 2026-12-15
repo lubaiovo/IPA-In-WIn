@@ -1,6 +1,7 @@
 #include "metallib.h"
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 namespace ipa {
@@ -29,8 +30,43 @@ uint64_t metal_function_size(const MetalLibraryFunction& f, const MetalLibraryRe
     return size;
 }
 
+namespace {
+uint32_t big32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
+uint64_t big64(const uint8_t* p) { return uint64_t(big32(p)) << 32 | big32(p + 4); }
+// mach-o/fat.h: a universal metallib (QuartzCore's default.metallib) holds
+// one portable AIR slice, CPU_TYPE_AIR64 = 0x01000017, beside GPU binaries
+// for Apple GPU families (0x01000013). The virtual GPU translates AIR, so the
+// AIR slice is the library; Metal would pick its own GPU's binary instead.
+constexpr uint32_t kAir64 = 0x01000017;
+}
+
 std::vector<MetalLibraryFunction> read_metal_library(uint64_t length, const MetalLibraryReader& source) {
     const auto fail = [](const char* what) { throw std::runtime_error(std::string("Metal library ") + what); };
+    uint8_t magic[8];
+    if (length >= 8 && source(0, magic) && (big32(magic) == 0xcafebabe || big32(magic) == 0xcafebabf)) {
+        const bool fat64 = big32(magic) == 0xcafebabf;
+        const uint32_t count = big32(magic + 4), entry = fat64 ? 32 : 20;
+        if (!count || count > 64 || 8 + uint64_t(count) * entry > length) fail("universal header");
+        std::vector<uint8_t> table(size_t(count) * entry);
+        if (!source(8, table)) fail("read failed");
+        std::optional<std::pair<uint64_t, uint64_t>> air;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t* e = table.data() + size_t(i) * entry;
+            if (big32(e) != kAir64) continue;
+            if (air) fail("has more than one AIR slice");
+            const uint64_t offset = fat64 ? big64(e + 8) : big32(e + 8);
+            const uint64_t size = fat64 ? big64(e + 16) : big32(e + 12);
+            if (offset > length || size > length - offset) fail("universal slice range");
+            air.emplace(offset, size);
+        }
+        if (!air) fail("universal file has no AIR slice");
+        const auto [base, size] = *air;
+        auto functions = read_metal_library(size, [&](uint64_t offset, std::span<uint8_t> out) {
+            return offset <= size && out.size() <= size - offset && source(base + offset, out);
+        });
+        for (auto& f : functions) { f.offset += base; f.limit += base; }
+        return functions;
+    }
     // Tagged field lengths fit in 16 bits. Sequential directory reads share
     // a single block, independently of the size or location of the bitcode.
     std::vector<uint8_t> block(65536);

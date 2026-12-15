@@ -2,8 +2,12 @@
 #include "cpu.h"
 #include "guest_process.h"
 #include "kernel.h"
+#include "iosurface.h"
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <utility>
+#include <vector>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -27,7 +31,12 @@ void GuestThread::attach_host() {
     if (host_handle_) return;
     host_handle_ = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
     FILETIME creation, exit, kernel, user;
-    if (!host_handle_ || !GetThreadTimes(host_handle_, &creation, &exit, &kernel, &user)) return;
+    if (!host_handle_) return;
+    if (!GetThreadTimes(host_handle_, &creation, &exit, &kernel, &user)) {
+        CloseHandle(host_handle_);
+        host_handle_ = nullptr;
+        return;
+    }
     started_ = {ticks(user), ticks(kernel)};
     sampled_at_ = GetTickCount64();
 }
@@ -37,9 +46,10 @@ void GuestThread::detach_host() {
     host_handle_ = nullptr;
 }
 
-std::optional<GuestThread::Usage> GuestThread::usage() {
+std::optional<GuestThread::Usage> GuestThread::usage(bool require_running) {
     std::lock_guard lock(usage_mutex_);
     Usage result;
+    if (!host_handle_ && require_running) return std::nullopt;
     if (!host_handle_) return result; // not started
     FILETIME creation, exit, kernel, user;
     if (!GetThreadTimes(host_handle_, &creation, &exit, &kernel, &user)) return {};
@@ -57,6 +67,62 @@ std::optional<GuestThread::Usage> GuestThread::usage() {
     return result;
 }
 
+// xnu-10002.81.5 osfmk/kern/work_interval.c thread_set_work_interval for an
+// explicit join. No workload configuration is loaded (work_interval_ctl
+// SET_WORKLOAD_ID), so work_interval_set_policy / clear_policy and
+// thread_rt_evaluate change nothing. recount.c adds a thread's CPU time to
+// the tracks of its telemetry interval as it runs; here the thread's usage
+// is read at the join and at the leave instead.
+int GuestThread::set_work_interval(std::shared_ptr<WorkInterval> interval) {
+    constexpr uint32_t kTypeMask = 0xf0000000u, kCoreAudio = 0x10000000u, kTelemetry = 0x100;
+    constexpr uint32_t kRtAllowed = 1u << 1, kAlreadyJoined = 1u << 31;
+    if (interval) {
+        // A group whose creation waits for the workload id cannot be joined yet.
+        if (!interval->has_group) return 4; // KERN_INVALID_ARGUMENT
+        uint32_t type = interval->create_flags & kTypeMask;
+        // No kern_work_interval_set_workload_id can happen after this point.
+        uint32_t wlid = 0;
+        interval->wlid_flags.compare_exchange_strong(wlid, kAlreadyJoined);
+        if (wlid & kRtAllowed) type = 0;
+        if (type == kCoreAudio && !time_constraint) return 4; // not TH_MODE_REALTIME
+    }
+    const bool leaving = work_interval && (work_interval->create_flags & kTelemetry);
+    const bool joining = interval && (interval->create_flags & kTelemetry);
+    const auto now = leaving || joining ? usage() : std::optional<Usage>(Usage{});
+    if (auto old = std::move(work_interval); leaving) {
+        std::lock_guard lock(old->usage_mutex);
+        const auto mine = std::find_if(old->members.begin(), old->members.end(),
+                                       [&](const WorkInterval::Member& m) { return m.thread == this; });
+        if (mine != old->members.end()) {
+            if (now) old->user += now->user - mine->user, old->system += now->system - mine->system;
+            old->members.erase(mine);
+        }
+    }
+    if (interval) {
+        uint32_t group = 0;
+        interval->group_flags.compare_exchange_strong(group, 1 /* WORK_INTERVAL_GROUP_FLAGS_THREAD_JOINED */);
+        if (joining) {
+            std::lock_guard lock(interval->usage_mutex);
+            interval->members.push_back({this, now ? now->user : 0, now ? now->system : 0});
+        }
+    }
+    work_interval = std::move(interval);
+    return 0;
+}
+
+bool WorkInterval::usage(uint64_t& user_mach, uint64_t& system_mach) {
+    std::lock_guard lock(usage_mutex);
+    uint64_t user_total = user, system_total = system;
+    for (const auto& member : members) {
+        const auto now = member.thread->usage();
+        if (!now) return false;
+        user_total += now->user - member.user;
+        system_total += now->system - member.system;
+    }
+    user_mach = mach_time(user_total), system_mach = mach_time(system_total);
+    return true;
+}
+
 int GuestThread::run_state(int& suspended) {
     std::lock_guard lock(cpus_mutex_);
     suspended = int(user_stop_count_);
@@ -67,6 +133,30 @@ int GuestThread::run_state(int& suspended) {
 
 bool Kernel::task_statistics(const std::shared_ptr<Port>& port, MigCall& m) {
     const auto flavor = get<int32_t>(m.req, 32);
+    if (flavor == 26) { // TASK_POWER_INFO_V2
+        // task.c accepts TASK_POWER_INFO_V2_COUNT_OLD (22 natural_t) and leaves
+        // the count as passed: the MIG reply holds min(count, 89 + 1) words.
+        // task_power_info_locked: CPU times as TASK_POWER_INFO; ml_gpu_stat is
+        // 0 on arm; per-perflevel time, energy and pset switches are not kept
+        // by this scheduler (as rusage ri_*_ptime and ri_energy_nj).
+        if (m.req.size() != 40 || (get<uint32_t>(m.req, 0) & 0x80000000u)) return m.begin(MIG_BAD_ARGUMENTS), true;
+        const auto it = domain_->live_tasks.find(uint32_t(port->object));
+        const uint32_t count = get<uint32_t>(m.req, 36);
+        if (count < 22 || it == domain_->live_tasks.end()) return m.begin(KERN_INVALID_ARGUMENT), true;
+        Process& task = *it->second;
+        const auto ended = task.cpu_clock.terminated_times();
+        const auto live = task.cpu_clock.live_times();
+        if (!ended || !live) return m.begin(KERN_FAILURE), true;
+        std::array<uint64_t, 45> info{}; // 90 natural_t; task_power_info_v2 is the first 26
+        info[0] = mach_time(ended->user + live->user);
+        info[1] = mach_time(ended->system + live->system);
+        const uint32_t words = std::min<uint32_t>(count, 90);
+        m.begin(KERN_SUCCESS);
+        m.push(words);
+        const auto* bytes = reinterpret_cast<const uint8_t*>(info.data());
+        for (size_t i = 0; i < size_t(words) * 4; ++i) m.push(bytes[i]);
+        return true;
+    }
     constexpr struct { int32_t flavor; uint32_t words; } sizes[] = {
         {1, 8}, {3, 4}, {4, 8}, {5, 8}, {18, 10}, {19, 16}, {20, 12}, {21, 12}, {28, 1}};
     const auto* size = std::find_if(std::begin(sizes), std::end(sizes), [&](auto& s) { return s.flavor == flavor; });
@@ -197,6 +287,57 @@ bool Kernel::thread_information(Cpu& cpu, uint32_t flavor) {
     std::copy_n(thread.bsd_name.begin(), std::min(thread.bsd_name.size(), sizeof info.name), info.name);
     if (!cpu.proc.mem.write(cpu.x(4), &info, sizeof info)) return fail(14);
     return done(sizeof info);
+}
+
+// proc_info PROC_INFO_CALL_PIDRUSAGE (9): xnu-10002.81.5 bsd/kern/proc_info.c
+// proc_pid_rusage, bsd/kern/kern_resource.c proc_get_rusage/gather_rusage_info,
+// osfmk/kern/bsd_kern.c fill_task_rusage. Every task here runs as mobile, so
+// CHECK_SAME_USER passes. Flavors RUSAGE_INFO_V0..V6 copy out a prefix of
+// rusage_info_v6 (bsd/sys/resource.h). No buffer size is passed or checked.
+void Kernel::pid_rusage(Cpu& cpu) {
+    const auto fail = [&](int error) { cpu.set_x(0, uint64_t(error)); cpu.set_pstate(cpu.pstate() | 1u << 29); };
+    constexpr size_t sizes[] = {96, 144, 160, 232, 296, 304, 464}; // sizeof rusage_info_v0..v6
+    const auto flavor = int32_t(cpu.x(2));
+    std::lock_guard lock(mutex_);
+    const auto it = domain_->live_tasks.find(uint32_t(cpu.x(1)));
+    if (it == domain_->live_tasks.end()) return fail(3); // ESRCH: no zombie rusage is kept
+    if (flavor < 0 || flavor > 6) return fail(22);      // EINVAL
+    Process& task = *it->second;
+    const auto ended = task.cpu_clock.terminated_times();
+    const auto live = task.cpu_clock.live_times();
+    const auto usage = task.mem.task_usage();
+    SurfaceLedger surfaces;
+    if (!ended || !live || !surface_ledger(*domain_, task.pid, surfaces)) return fail(5); // EIO
+    const auto [internal, external, regions, virtual_size] = usage;
+    // The same phys_footprint and phys_mem ledgers as TASK_VM_INFO.
+    const uint64_t footprint = surfaces.task_footprint(internal);
+    task.observe_footprint(footprint);
+    std::array<uint64_t, 58> ri{}; // 16-byte UUID then 56 uint64_t fields
+    std::memcpy(ri.data(), task.executable_uuid.data(), 16);
+    auto set = [&](size_t field, uint64_t value) { ri[2 + field] = value; };
+    // fill_task_rusage: task_power_info totals in mach absolute time. The guest
+    // has no idle CPUs that a thread could wake and no pager (wakeups, pageins 0).
+    set(0, mach_time(ended->user + live->user));
+    set(1, mach_time(ended->system + live->system));
+    set(5, 0);                    // ri_wired_size: get_task_wired_mem, no wired guest pages
+    set(6, internal + external);  // ri_resident_size: phys_mem ledger
+    set(7, footprint);            // ri_phys_footprint
+    set(8, task.start_abstime);   // ri_proc_start_abstime = pstats ps_start
+    // V1: rusage of reaped children (none are waited for in this domain).
+    // V2: task_io_stats are not collected here (fill_task_io_rusage leaves 0).
+    // V3: per-QoS and bank-billed times are not kept by this scheduler.
+    // kern_resource.c gather_rusage_info, RUSAGE_INFO_V4. Logical writes
+    // (field 27) stay 0 with the I/O statistics. Reading does not reset.
+    if (flavor >= 4) {
+        set(28, task.peak_footprint);
+        set(33, task.interval_footprint);
+    }
+    // V5 ri_flags: RU_PROC_RUNS_RESLIDE needs a reslid shared region; this one is not.
+    std::vector<uint8_t> out(sizes[flavor]);
+    std::memcpy(out.data(), ri.data(), out.size());
+    if (!cpu.proc.mem.write(cpu.x(4), out.data(), out.size())) return fail(14);
+    cpu.set_x(0, 0);
+    cpu.set_pstate(cpu.pstate() & ~(1u << 29));
 }
 
 void Kernel::thread_statistics(const std::shared_ptr<Port>& port, MigCall& m) {

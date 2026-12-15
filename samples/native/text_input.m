@@ -5,6 +5,9 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef INPUT_TRACE_DIAGNOSTIC
+#include "text_input_trace.h"
+#endif
 
 @interface DrawableView : UIView
 @end
@@ -40,6 +43,9 @@
             const CGRect end = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
             printf("%s %.0f,%.0f %.0fx%.0f\n", name.UTF8String, end.origin.x, end.origin.y, end.size.width, end.size.height);
             fflush(stdout);
+#ifdef INPUT_TRACE_DIAGNOSTIC
+            textTraceNotification(note,end);
+#endif
 #ifdef INPUT_STRESS
             if ([note.name isEqualToString:UIKeyboardDidHideNotification] && _awaitingHide) {
                 _awaitingHide = NO;
@@ -80,6 +86,15 @@
 #ifdef INPUT_STRESS
         ++_round;
 #endif
+#ifdef INPUT_TRACE_DIAGNOSTIC
+        if (textTraceEnabled) {
+#ifdef INPUT_STRESS
+            textTraceCycle = _round;
+#else
+            textTraceCycle = 1;
+#endif
+        }
+#endif
         const CGFloat width = self.window.bounds.size.width;
         _bar = [[UIToolbar alloc] initWithFrame:CGRectMake(0,100,width,44)];
         _field = [[UITextField alloc] initWithFrame:CGRectMake(0,0,width - 120,30)];
@@ -87,6 +102,9 @@
         _field.borderStyle = UITextBorderStyleRoundedRect;
         _field.autocorrectionType = UITextAutocorrectionTypeNo;
         _field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+#ifdef INPUT_TRACE_DIAGNOSTIC
+        textTraceDelegate("opening",_field,NSMakeRange(0,0),nil);
+#endif
 #ifdef INPUT_STRESS
         // RenderBox renders this material while the system keyboard animates.
         _effect = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
@@ -102,15 +120,30 @@
         [self.window.rootViewController.view addSubview:_bar];
         printf("first responder %d\n", [_field becomeFirstResponder]); fflush(stdout);
         [self after:2 do:^{
-            printf("text field ready, key window %d, editing %d\n", self.window.isKeyWindow, _field.isFirstResponder); fflush(stdout); }];
+            printf("text field ready, key window %d, editing %d\n", self.window.isKeyWindow, _field.isFirstResponder); fflush(stdout);
+#ifdef INPUT_TRACE_DIAGNOSTIC
+            textTraceDelegate("ready",_field,NSMakeRange(0,0),nil);
+#endif
+        }];
     }];
 }
 - (BOOL)textField:(UITextField *)field shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)text {
+#ifdef INPUT_TRACE_DIAGNOSTIC
+    textTraceDelegate("change",field,range,text);
+#endif
     printf("change %lu+%lu \"%s\"\n", (unsigned long)range.location, (unsigned long)range.length, text.UTF8String); fflush(stdout);
     return YES;
 }
-- (BOOL)textFieldShouldReturn:(UITextField *)field { [self done]; return NO; }
+- (BOOL)textFieldShouldReturn:(UITextField *)field {
+#ifdef INPUT_TRACE_DIAGNOSTIC
+    textTraceDelegate("return",field,NSMakeRange(0,0),nil);
+#endif
+    [self done]; return NO;
+}
 - (void)done {
+#ifdef INPUT_TRACE_DIAGNOSTIC
+    textTraceDelegate("done",_field,NSMakeRange(0,0),_field.text);
+#endif
     printf("text \"%s\"\n", _field.text.UTF8String); fflush(stdout);
 #ifdef INPUT_STRESS
     if (![_field.text isEqualToString:@"hi"]) exit(71);
@@ -148,5 +181,9 @@
 }
 @end
 int main(int argc, char **argv) {
+#ifdef INPUT_TRACE_DIAGNOSTIC
+    @autoreleasepool { return UIApplicationMain(argc,argv,textTracePrincipalClass(),NSStringFromClass(TextDelegate.class)); }
+#else
     @autoreleasepool { return UIApplicationMain(argc,argv,nil,NSStringFromClass(TextDelegate.class)); }
+#endif
 }

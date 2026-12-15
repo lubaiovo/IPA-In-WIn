@@ -18,7 +18,10 @@
 #include "keychain.h"
 #include "certificate_trust.h"
 #include "../guest/shim/service_bridge.h"
+#include "../guest/shim/slot_bridge.h"
+#include "network_interfaces.h"
 #include <chrono>
+#include <thread>
 #include <bit>
 #include <stdexcept>
 #endif
@@ -62,6 +65,16 @@ void write_frame(const std::filesystem::path& path, D3D12_RESOURCE_DESC desc, st
 bool capture_next(const Process& proc) {
     const uint64_t index = proc.presented_frames.load()+1;
     if (proc.opts.capture_frame.empty() || index < proc.opts.capture_frame_start) return false;
+    if (const auto interval = proc.opts.capture_frame_interval_ms) {
+        // The first frame is always captured; later ones once per interval.
+        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto due = proc.next_capture_ms.load();
+        if (proc.interval_captures.load() >= proc.opts.capture_frame_count || now < due) return false;
+        if (!proc.next_capture_ms.compare_exchange_strong(due, now + interval)) return false;
+        ++proc.interval_captures;
+        return true;
+    }
     const uint64_t offset = index - proc.opts.capture_frame_start;
     return offset % proc.opts.capture_frame_step == 0 && offset / proc.opts.capture_frame_step < proc.opts.capture_frame_count;
 }
@@ -97,6 +110,7 @@ void record_frame(Process& proc, bool metal, std::chrono::steady_clock::time_poi
     if (index > 1)
         path.replace_filename(path.stem().wstring() + L"-" + std::to_wstring(index) + L".bmp");
     write_frame(path, desc, pixels);
+    proc.last_captured_frame = index;
     proc.captured_frames.push_back({metal, std::chrono::duration_cast<std::chrono::microseconds>(
         end - proc.frame_epoch).count(), elapsed});
 }
@@ -109,18 +123,27 @@ void metal_call(Cpu& c, uint64_t op) {
                           (op == IPAMetalPresent && !c.x(2));
     std::unique_lock order(c.proc.present_mutex, std::defer_lock);
     if (composes) order.lock();
+    const auto ordered = trace_locks ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::unique_lock lock(c.proc.metal_mutex);
+    const auto locked = trace_locks ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // The frame before this one still reads the pictures that are replaced here.
     if (composes && c.proc.metal && c.proc.window_layer) c.proc.metal->finish_frame(c.proc.window_layer, lock);
     const auto acquired = trace_locks ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!c.proc.metal) {
         c.proc.metal = std::make_unique<MetalGraphics>();
+        if (trace_locks)
+            std::fprintf(stderr,"[metal-adapter] pid=%u name=\"%s\" luid=0x%016llx\n",
+                (unsigned)c.proc.pid,c.proc.metal->adapter_name().c_str(),
+                (unsigned long long)c.proc.metal->adapter_id());
         c.proc.metal->open_pipeline_library(shader_cache_directory());
     }
     auto& gpu = *c.proc.metal;
     const bool profile = !c.proc.opts.frame_timings.empty() && op != IPAMetalPresent;
     gpu.measure_submissions = profile;
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    // IPA_METAL_TRACE: one line per bridge call (process, operation, arguments, result).
+    static const bool trace_calls = std::getenv("IPA_METAL_TRACE") != nullptr;
+    const uint64_t arguments[3] = {c.x(0), c.x(1), c.x(2)};
     uint64_t result = 0;
     switch (op) {
     case IPAMetalDeviceName: {
@@ -155,20 +178,48 @@ void metal_call(Cpu& c, uint64_t op) {
                 const auto& effect = layers[i];
                 const auto& data = effect.plane;
                 auto& target = composite.layers[i];
-                if (effect.backdrop && (data.texture || !std::isfinite(effect.sigma_x) || !std::isfinite(effect.sigma_y) ||
-                    effect.sigma_x < 0 || effect.sigma_y < 0 || !std::isfinite(effect.saturation)))
+                if (effect.backdrop > 2 || (effect.backdrop == 2 && (!data.texture || op != IPAMetalFilteredOverlayLayers)))
+                    throw std::invalid_argument("GPU overlay plane kind");
+                if (effect.backdrop == 1 && (data.texture || !std::isfinite(effect.sigma_x) || !std::isfinite(effect.sigma_y) ||
+                    effect.sigma_x < 0 || effect.sigma_y < 0 || !std::isfinite(effect.saturation) ||
+                    !std::isfinite(effect.curve[0]) || !std::isfinite(effect.curve[1]) || !std::isfinite(effect.curve[2]) ||
+                    !std::isfinite(effect.curve[3]) || !std::isfinite(effect.curve_amount) || !std::isfinite(effect.brightness)))
                     throw std::invalid_argument("invalid backdrop filter parameters");
-                target.backdrop = effect.backdrop != 0;
+                if (effect.color_matrix_mode > 1 || effect.reserved ||
+                    (effect.color_matrix_mode == 1 && (effect.backdrop != 1 || effect.saturation != 1 ||
+                     effect.curve_amount != 0 || effect.brightness != 0)))
+                    throw std::invalid_argument("invalid backdrop color matrix mode");
+                for (float value : effect.color_matrix)
+                    if (!std::isfinite(value)) throw std::invalid_argument("invalid backdrop color matrix coefficients");
+                target.backdrop = effect.backdrop == 1;
+                target.masked = effect.backdrop == 2; // a drawable shown through the bitmap's coverage
+                // Every slot update replaces the mode, including a return to
+                // legacy or plain planes after a matrix backdrop used the slot.
+                target.color_matrix_mode = effect.color_matrix_mode;
+                std::copy(std::begin(effect.color_matrix), std::end(effect.color_matrix), std::begin(target.color_matrix));
                 target.sigma_x = effect.sigma_x; target.sigma_y = effect.sigma_y; target.saturation = effect.saturation;
+                if (op == IPAMetalFilteredOverlayLayers) {
+                    std::copy(std::begin(effect.curve), std::end(effect.curve), std::begin(target.curve));
+                    target.curve_amount = effect.curve_amount; target.brightness = effect.brightness;
+                }
+                const float* crop = effect.crop;
+                if (op != IPAMetalFilteredOverlayLayers || (!crop[0] && !crop[1] && !crop[2] && !crop[3])) {
+                    target.crop[0] = target.crop[1] = 0; target.crop[2] = target.crop[3] = 1;
+                } else {
+                    for (int k = 0; k < 4; ++k)
+                        if (!std::isfinite(crop[k]) || crop[k] < 0 || crop[k] > 1.0001f) throw std::invalid_argument("GPU overlay crop");
+                    if (crop[2] <= 0 || crop[3] <= 0 || crop[0] + crop[2] > 1.0001f || crop[1] + crop[3] > 1.0001f)
+                        throw std::invalid_argument("GPU overlay crop");
+                    std::copy(crop, crop + 4, std::begin(target.crop));
+                }
                 if (!std::isfinite(data.x) || !std::isfinite(data.y) || !std::isfinite(data.width) || !std::isfinite(data.height) ||
                     data.x < 0 || data.y < 0 || data.width <= 0 || data.height <= 0 ||
                     data.x + data.width > 1.0001f || data.y + data.height > 1.0001f)
                     throw std::invalid_argument("GPU overlay layer rectangle");
                 target.x = data.x; target.y = data.y; target.span_x = data.width; target.span_y = data.height;
-                if (data.texture) {
-                    target.rgba.clear();
-                    gpu.snapshot_overlay(data.texture,target,lock);
-                } else {
+                if (data.texture && !target.masked) target.rgba.clear();
+                if (data.texture) gpu.snapshot_overlay(data.texture,target,lock);
+                if (!data.texture || target.masked) {
                     if (data.bitmap.bytes) {
                         if (!data.bitmap.width || !data.bitmap.height || data.bitmap.width > 16384 || data.bitmap.height > 16384)
                             throw std::invalid_argument("GPU overlay layer bitmap size");
@@ -177,8 +228,8 @@ void metal_call(Cpu& c, uint64_t op) {
                             throw std::invalid_argument("GPU overlay layer bitmap address");
                         target.width = data.bitmap.width; target.height = data.bitmap.height;
                         target.bitmap_revision = ++composite.bitmap_revision;
-                    } else if (target.texture || target.rgba.empty()) throw std::invalid_argument("GPU overlay bitmap cache miss");
-                    target.texture.Reset();
+                    } else if ((target.texture && !target.masked) || target.rgba.empty()) throw std::invalid_argument("GPU overlay bitmap cache miss");
+                    if (!target.masked) target.texture.Reset();
                 }
             }
             ++composite.revision;
@@ -232,6 +283,9 @@ void metal_call(Cpu& c, uint64_t op) {
     case IPAMetalFindFunction: result = find_metal_function(gpu, c.proc.mem, c.x(0), c.x(1)); break;
     case IPAMetalFunctionName: result = metal_function_name(gpu, c.proc.mem, c.x(0), c.x(1), c.x(2)); break;
     case IPAMetalTranslateFunction: result = translate_metal_function(gpu, c.proc.mem, c.x(0), lock); break;
+    case IPAMetalArgumentLayout: result = metal_argument_layout(gpu, c.proc.mem, c.x(0)); break;
+    case IPAMetalFunctionArguments: result = metal_function_arguments(gpu, c.proc.mem, c.x(0)); break;
+    case IPAMetalFunctionConstants: result = metal_function_constants(gpu, c.proc.mem, c.x(0)); break;
     case IPAMetalPrepareCompute: gpu.prepare_compute(c.x(0)); break;
     case IPAMetalComputeWidth: result = gpu.compute_width(); break;
     case IPAMetalMaxBufferLength: result = gpu.max_buffer_length(); break;
@@ -289,6 +343,14 @@ void metal_call(Cpu& c, uint64_t op) {
         if (profile)
             for (const auto& cmd : commands)
                 if (cmd.kind == IPAMetalDrawCall || cmd.kind == IPAMetalRasterDraw) ++gpu.timings.draw_calls;
+        if (trace_calls)
+            for (size_t i = 0; i < commands.size(); ++i) {
+                uint64_t words[6] = {};
+                std::memcpy(words, &commands[i], std::min(sizeof words, sizeof commands[i]));
+                std::fprintf(stderr, "[metal]   command %zu: %llx %llx %llx %llx %llx %llx\n", i,
+                             static_cast<unsigned long long>(words[0]), static_cast<unsigned long long>(words[1]), static_cast<unsigned long long>(words[2]),
+                             static_cast<unsigned long long>(words[3]), static_cast<unsigned long long>(words[4]), static_cast<unsigned long long>(words[5]));
+            }
         if (op == IPAMetalSchedule) result = gpu.schedule(c.x(0), commands, c.proc.mem);
         else gpu.submit(c.x(0), commands, c.proc.mem);
         break;
@@ -388,8 +450,19 @@ void metal_call(Cpu& c, uint64_t op) {
         const auto done = std::chrono::steady_clock::now();
         const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(acquired-waiting).count();
         const auto held = std::chrono::duration_cast<std::chrono::microseconds>(done-acquired).count();
-        if (waited >= 1000 || held >= 1000)
-            std::fprintf(stderr,"[metal-lock] op=%llu wait_us=%lld elapsed_us=%lld\n",(unsigned long long)op,(long long)waited,(long long)held);
+        if (waited >= 1000 || held >= 1000) {
+            // The same steady_clock/QPC epoch as dxgi_present_us. The legacy
+            // wait_us includes finish_frame, which may release metal_mutex
+            // while awaiting a GPU fence. elapsed_us is operation wall time,
+            // not continuous mutex ownership. Preserve both and split phases.
+            const auto stamp = [](auto time) {
+                return (long long)std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();
+            };
+            std::fprintf(stderr,"[metal-lock] op=%llu wait_us=%lld elapsed_us=%lld pid=%u tid=%llu host_tid=%lu composes=%d entry_us=%lld order_us=%lld lock_us=%lld ready_us=%lld end_us=%lld\n",
+                (unsigned long long)op,(long long)waited,(long long)held,(unsigned)c.proc.pid,
+                (unsigned long long)c.thread.thread_id,(unsigned long)GetCurrentThreadId(),int(composes),
+                stamp(waiting),stamp(ordered),stamp(locked),stamp(acquired),stamp(done));
+        }
     }
     if (profile) {
         auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
@@ -398,6 +471,11 @@ void metal_call(Cpu& c, uint64_t op) {
         else if (op == IPAMetalSchedule || op == IPAMetalSubmit || op == IPAMetalSubmitTransfers) gpu.timings.schedule_us += us;
         else gpu.timings.resources_us += us;
     }
+    if (trace_calls)
+        std::fprintf(stderr, "[metal] pid %d op %llu (%llx, %llx, %llx) -> %llx\n", int(c.proc.pid), static_cast<unsigned long long>(op),
+                     static_cast<unsigned long long>(arguments[0]), static_cast<unsigned long long>(arguments[1]),
+                     static_cast<unsigned long long>(arguments[2]), static_cast<unsigned long long>(result));
+    if (trace_calls && op == IPAMetalRelease) std::fprintf(stderr, "%s", c.backtrace(c.pc()).c_str());
     c.set_x(0, result);
 }
 
@@ -477,6 +555,47 @@ void update_window_overlay(Cpu& c) {
 #endif
 }  // namespace
 
+#if defined(_WIN32)
+// --capture-frame: a static screen presents rarely, so the captures of the
+// first frames may all precede it. At exit the last presented picture is
+// written as frame-N for its frame number N, unless it was already captured.
+void capture_last_frame(Process& proc) {
+    if (proc.opts.capture_frame.empty() || !proc.presented_frames.load()) return;
+    // A presentation that was under way when the guest stopped still finishes.
+    bool locked = proc.present_mutex.try_lock();
+    for (int i = 0; !locked && i < 200; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        locked = proc.present_mutex.try_lock();
+    }
+    if (!locked) {
+        std::fprintf(stderr, "[capture] last frame skipped: a presentation is still in progress\n");
+        return;
+    }
+    std::lock_guard order(proc.present_mutex, std::adopt_lock);
+    std::lock_guard lock(proc.metal_mutex);
+    const uint64_t index = proc.presented_frames.load();
+    if (index == proc.last_captured_frame) return;
+    try {
+        std::vector<uint8_t> pixels;
+        const auto desc = proc.window_layer ? (proc.metal ? proc.metal->read_presented(proc.window_layer, pixels) : D3D12_RESOURCE_DESC{})
+                        : proc.software_surface ? proc.software_surface->read_presented(pixels) : D3D12_RESOURCE_DESC{};
+        if (pixels.empty()) {
+            std::fprintf(stderr, "[capture] last frame %llu unavailable (layer %llu, metal %d, software %d)\n", static_cast<unsigned long long>(index),
+                         static_cast<unsigned long long>(proc.window_layer), proc.metal != nullptr, proc.software_surface != nullptr);
+            return;
+        }
+        auto path = proc.opts.capture_frame;
+        if (index > 1) path.replace_filename(path.stem().wstring() + L"-" + std::to_wstring(index) + L".bmp");
+        write_frame(path, desc, pixels);
+        proc.last_captured_frame = index;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[capture] last frame: %s\n", e.what());
+    }
+}
+#else
+void capture_last_frame(Process&) {}
+#endif
+
 void bridge_call(Cpu& c) {
     const uint64_t op = c.x(16);
 #if defined(_WIN32)
@@ -506,7 +625,7 @@ void bridge_call(Cpu& c) {
     }
     if (op >= IPAMetalDeviceName && op <= IPAMetalLastOp) {
         try { metal_call(c, op); }
-        catch (const std::exception& e) { c.fault(std::string("Metal bridge: ") + e.what(), c.pc()-4, 0); }
+        catch (const std::exception& e) { c.fault(std::string("Metal bridge: ") + e.what() + " (operation " + std::to_string(op) + ")", c.pc()-4, 0); }
         return;
     }
 #endif
@@ -538,6 +657,21 @@ void bridge_call(Cpu& c) {
         c.set_x(0, c.proc.opts.network);
         return;
     }
+    case IPANetworkInformation: {
+        if (!c.proc.shim_attached || !c.proc.opts.network) {
+            c.fault("network information requested without a network", c.pc() - 4, 0);
+            return;
+        }
+        std::vector<uint8_t> state;
+        try { state = network_information_state(); }
+        catch (const std::exception& e) { c.fault(std::string("network information: ") + e.what(), c.pc() - 4, 0); return; }
+        if (state.size() <= c.x(1) && !c.proc.mem.write(c.x(0), state.data(), state.size())) {
+            c.fault("invalid network information buffer", c.pc() - 4, 0);
+            return;
+        }
+        c.set_x(0, state.size());
+        return;
+    }
     case 2: {
         auto name = c.proc.mem.cstring(c.x(0), 256);
         c.fault("IPAShim unsupported: " + name.value_or("<unreadable interface name>"), c.pc() - 4, 0);
@@ -546,6 +680,18 @@ void bridge_call(Cpu& c) {
 #if defined(_WIN32)
     case IPAPointerEnabled:
         c.set_x(0, c.proc.opts.show_window && c.proc.shim_attached);
+        return;
+    case IPAPointerTraceEnabled:
+        c.set_x(0, c.proc.shim_attached && pointer_stage_trace_enabled()
+            ? IPAPointerTracePackets | IPAPointerTracePresents : 0);
+        return;
+    case IPAPointerTraceStage:
+        if (!c.proc.shim_attached || c.x(0) < 1 || c.x(0) > IPAPointerTraceDirectPublishExit) {
+            c.fault("invalid pointer diagnostic stage", c.pc()-4, 0);
+            return;
+        }
+        record_pointer_stage(c.proc, unsigned(c.x(0)), c.x(1), unsigned(c.x(2)), c.thread.pthread_self());
+        c.set_x(0, 0);
         return;
     case IPAPointerSubscribe:
         c.set_x(0, c.proc.opts.show_window && c.proc.shim_attached && c.proc.kernel.subscribe_pointer(uint32_t(c.x(0))));
@@ -601,6 +747,39 @@ void bridge_call(Cpu& c) {
         c.set_x(0, id.size()); return;
     }
 #endif
+    case IPASlotPublish:
+        if (!c.proc.shim_attached || c.proc.shim_inserted != 2) { c.fault("render slot published outside a render-slot daemon", c.pc()-4, 0); return; }
+        c.set_x(0, c.proc.kernel.publish_render_slot(uint32_t(c.x(0)), uint32_t(c.x(1)), c.x(2)));
+        return;
+    case IPASlotRemove:
+        if (!c.proc.shim_attached || c.proc.shim_inserted != 2) { c.fault("render slot removed outside a render-slot daemon", c.pc()-4, 0); return; }
+        c.proc.kernel.remove_render_slot(uint32_t(c.x(0)));
+        c.set_x(0, 0);
+        return;
+    case IPASlotSurface:
+        if (!c.proc.shim_attached) { c.fault("render slot surface requested before attach", c.pc()-4, 0); return; }
+        c.set_x(0, c.proc.kernel.copy_render_slot_surface(uint32_t(c.x(0)), uint32_t(c.x(1))));
+        return;
+    case IPASlotCopy: {
+        uint64_t size = 0;
+        if (!c.proc.shim_attached || !c.proc.mem.check(c.x(1), 8, kProtWrite)) { c.fault("invalid render slot request", c.pc()-4, 0); return; }
+        const uint32_t name = c.proc.kernel.copy_render_slot(uint32_t(c.x(0)), size);
+        if (name) c.proc.mem.write(c.x(1), &size, 8);
+        c.set_x(0, name);
+        return;
+    }    case 12:
+        // How this process got the shim (guest_process.h shim_inserted):
+        // 1 = inserted at exec, 0 = loaded as Metal's driver bundle only.
+        if (!c.proc.shim_attached) { c.fault("IPAShim role request before attach", c.pc()-4, 0); return; }
+        c.set_x(0, c.proc.shim_inserted);
+        return;
+    case 13: {
+        // Diagnostics: IPA_LAYER_TRACE=1 asks the shim to print the visible
+        // windows and their layer trees whenever it composites a frame.
+        static const bool trace = [] { const char* v = std::getenv("IPA_LAYER_TRACE"); return v && *v == '1'; }();
+        c.set_x(0, trace);
+        return;
+    }
     default:
         c.fault("unknown IPAShim bridge operation " + std::to_string(op), c.pc() - 4, 0);
         return;

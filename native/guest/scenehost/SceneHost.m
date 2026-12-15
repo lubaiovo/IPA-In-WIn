@@ -79,6 +79,9 @@
                      completion:(void (^)(id, id))completion;
 @end
 
+// RunningBoard.m; the bundle identifier names the App with the foreground scene.
+void ipa_start_runningboard(dispatch_queue_t queue, NSString* foreground_bundle);
+
 static Class require_class(const char* name) {
     Class cls = objc_getClass(name);
     if (!cls) {
@@ -282,6 +285,10 @@ static void report_exception(NSException* exception) {
 
 int main(int argc, char** argv) {
     @autoreleasepool {
+        // First: the frameworks loaded below are RunningBoard clients that
+        // make synchronous requests to this process's own service.
+        ipa_start_runningboard(dispatch_queue_create("dev.ipaworkbench.runningboard", DISPATCH_QUEUE_SERIAL),
+                               argc > 1 ? [NSString stringWithUTF8String:argv[1]] : nil);
         static const char* images[] = {
             "/System/Library/PrivateFrameworks/BoardServices.framework/BoardServices",
             "/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",

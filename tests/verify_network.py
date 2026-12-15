@@ -17,6 +17,7 @@ from certificate_fixtures import private_chain
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, default=ROOT / ".build/native/Release/ipa-runner.exe")
+    parser.add_argument("--shim", type=Path, default=ROOT / ".build/native-guest/IPAShim.dylib")
     parser.add_argument("--network", action="store_true")
     parser.add_argument("--dns-name", help="also resolve this public hostname (requires --network)")
     parser.add_argument("--https-url", help="also load this public page with NSURLSession (requires --network)")
@@ -119,7 +120,7 @@ def main():
     execute(4, 0, 0, "random", [], guest_args=[])
     # Security and CFNetwork with the services of the guest shim.
     app = build_system_sample("NativeNetworkHttps", "network_https.m", "-framework", "Foundation", "-framework", "Security", "-fobjc-arc")
-    shim = ["--shim", str(ROOT / ".build/native-guest/IPAShim.dylib"), "--hidden-window"]
+    shim = ["--shim", str(args.shim.resolve()), "--hidden-window"]
     trust = "".join(f"{name} trusted={int(name == 'anchored')} result={4 if name == 'anchored' else 5} chain={chain} error={error}\n"
                     for name, chain, error in (("unknown-root", 3, -67843), ("no-issuer", 1, -25318), ("anchored", 3, 0),
                                                ("host", 3, -67602), ("expired", 3, -67818), ("changed", 3, -67690)))

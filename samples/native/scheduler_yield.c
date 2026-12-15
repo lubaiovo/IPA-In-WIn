@@ -15,14 +15,21 @@ static void *worker(void *unused) {
     while (!atomic_load(&finish)) { if (yield_trap(-60) > 1) return (void *)1; }
     return 0;
 }
+// swtch reports whether another thread was runnable on this processor, which
+// includes other processes' threads: without a thread of its own competing,
+// the process sees FALSE once the processor is idle for an instant.
+static int idle(void) {
+    for (unsigned i=0;i<1000;++i) if (!yield_trap(-59) && !yield_trap(-60)) return 1;
+    return 0;
+}
 int main(void) {
-    if (yield_trap(-59) || yield_trap(-60)) return 1;
+    if (!idle()) return 1;
     pthread_t t;
     if (pthread_create(&t,0,worker,0)) return 2;
     while (!atomic_load(&running)) if (yield_trap(-59) > 1) return 3;
     for (unsigned i=0;i<32;++i) if (yield_trap(-59)>1 || yield_trap(-60)>1) return 4;
     atomic_store(&finish,1);
     void *result = 0;
-    if (pthread_join(t,&result) || result || yield_trap(-59)) return 5;
+    if (pthread_join(t,&result) || result || !idle()) return 5;
     puts("swtch and swtch_pri idle, competing, and joined worker verified");
 }

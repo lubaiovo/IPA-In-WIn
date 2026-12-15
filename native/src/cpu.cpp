@@ -3,8 +3,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
+#include <vector>
 
 #include "bridge.h"
 #include "layout.h"
@@ -40,6 +45,43 @@ std::string hex(uint64_t v) {
     s << "0x" << std::hex << v;
     return s.str();
 }
+
+// Developer diagnostics: IPA_PROBE=addr[,addr...] (hex guest addresses of
+// function entries whose first instruction is a hint such as pacibsp). The
+// hint is fetched as an SVC that prints the arguments, and the function's
+// return prints x0; "addr!" prints only the entry (functions that do not
+// return, such as __cxa_throw, whose unwinding needs the real return
+// address). An address below 4 GiB is an offset into an image that dyld mapped
+// at an address the runner does not know: it matches every such function entry
+// with the same offset in its 16 KiB page, so check the caller that is printed.
+// IPA_PROBE_BACKTRACE adds the guest call stack. Probed blocks are
+// never stored in the translation cache (translations.cpp).
+constexpr uint32_t kProbeSvc = 0x1339;  // apart from the HLE (0x1337) and IPAShim bridge (0x1338) calls
+static_assert(kProbeSvc != Hle::kSvcImm && kProbeSvc != kBridgeSvc);
+struct ProbeSite {
+    uint64_t at;
+    bool entry_only;
+    bool matches(uint64_t pc) const { return at >> 32 ? pc == at : pc >= 0x280000000ull && ((pc ^ at) & 0x3FFF) == 0; }
+};
+const std::vector<ProbeSite>& probe_sites() {
+    static const std::vector<ProbeSite> value = [] {
+        std::vector<ProbeSite> out;
+        const char* v = std::getenv("IPA_PROBE");
+        for (const char* p = v; p && *p;) {
+            char* end = nullptr;
+            const uint64_t a = std::strtoull(p, &end, 16);
+            if (end == p) break;
+            const bool entry_only = *end == '!';
+            if (entry_only) ++end;
+            out.push_back({a, entry_only});
+            p = *end ? end + 1 : end;
+        }
+        return out;
+    }();
+    return value;
+}
+struct ProbeFrame { uint64_t pc, lr; };
+thread_local std::vector<ProbeFrame> probe_frames;
 
 #ifdef _WIN32
 // The task's main thread decides the frame rate of an app. Windows 10 places
@@ -157,6 +199,16 @@ void Cpu::fault(const std::string& what, uint64_t pc, uint64_t addr) {
         f.backtrace = backtrace(pc) + "registers:";
         for (int i = 0; i < 29; ++i) f.backtrace += (i % 6 ? " x" : "\n  x") + std::to_string(i) + "=" + hex(x(i));
         f.backtrace += " sp=" + hex(jit_->GetSP()) + "\n";
+        // The instruction words around the PC: generated code has no image to look them up in.
+        std::string code;
+        for (uint64_t at = (pc & ~uint64_t(3)) - 32; at <= (pc & ~uint64_t(3)) + 16; at += 4) {
+            const auto word = proc.mem.permits(at, 4, kProtRead) ? proc.mem.load<uint32_t>(at) : std::nullopt;
+            if (!word) continue;
+            char b[24];
+            std::snprintf(b, sizeof b, at == (pc & ~uint64_t(3)) ? " [%08x]" : " %08x", *word);
+            code += b;
+        }
+        if (!code.empty()) f.backtrace += "code at " + hex((pc & ~uint64_t(3)) - 32) + ":" + code + "\n";
         thread.fault = f;
     }
     stop(Stop::Fault);
@@ -309,7 +361,11 @@ std::optional<std::uint32_t> Cpu::MemoryReadCode(VAddr vaddr) {
 }
 
 bool Cpu::MemoryReadCodeWords(VAddr vaddr, std::uint32_t* out, size_t count) {
-    return proc.mem.fetch_instructions(vaddr, out, count);
+    if (!proc.mem.fetch_instructions(vaddr, out, count)) return false;
+    for (const auto& site : probe_sites())
+        for (size_t i = 0; i < count; ++i)
+            if (site.matches(vaddr + 4 * i) && (out[i] & 0xFFFFF01Fu) == 0xD503201Fu) out[i] = 0xD4000001u | (kProbeSvc << 5);
+    return true;
 }
 
 std::uint8_t Cpu::MemoryRead8(VAddr a) { return read<uint8_t>(a); }
@@ -512,24 +568,87 @@ void Cpu::CallSVC(std::uint32_t swi) {
         proc.hle.dispatch(*this, id);
         return;
     }
+    if (swi == kProbeSvc && !probe_sites().empty()) {
+        const uint64_t at = jit_->GetPC() - 4;
+        bool entry_only = false;
+        for (const auto& site : probe_sites())
+            if (site.matches(at)) entry_only = site.entry_only;
+        std::fprintf(stderr, "[probe] %s pid=%u x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx lr=%s\n", proc.describe(at).c_str(),
+                     proc.pid, (unsigned long long)x(0), (unsigned long long)x(1), (unsigned long long)x(2), (unsigned long long)x(3),
+                     (unsigned long long)x(4), (unsigned long long)x(5), proc.describe(x(30)).c_str());
+        if (std::getenv("IPA_PROBE_BACKTRACE")) std::fprintf(stderr, "%s", backtrace(at).c_str());
+        // IPA_PROBE_MEMORY=N: the 192 bytes that x0..x3 point at, when
+        // readable, and the same for the pointers found there, N levels deep.
+        if (const char* depth = std::getenv("IPA_PROBE_MEMORY")) {
+            std::vector<std::pair<uint64_t, int>> todo;
+            std::set<uint64_t> seen;
+            for (int r = 3; r >= 0; --r) todo.push_back({x(r), std::max(1, std::atoi(depth))});
+            for (int dumps = 0; !todo.empty() && dumps < 160;) {
+                const auto [address, levels] = todo.back();
+                todo.pop_back();
+                uint8_t bytes[192];
+                if (address < 0x100000000ull || address & 7 || !seen.insert(address).second ||
+                    !proc.mem.read(address, bytes, sizeof bytes)) continue;
+                ++dumps;
+                std::string line = "[probe]   " + hex(address) + ":", ascii;
+                char text[4];
+                for (size_t i = 0; i < sizeof bytes; ++i) {
+                    std::snprintf(text, sizeof text, "%02x", bytes[i]);
+                    line += (i % 8 ? "" : " ");
+                    line += text;
+                    ascii += bytes[i] >= 32 && bytes[i] < 127 ? char(bytes[i]) : '.';
+                }
+                std::fprintf(stderr, "%s  %s\n", line.c_str(), ascii.c_str());
+                if (levels > 1)
+                    for (int i = int(sizeof bytes / 8) - 1; i >= 0; --i) {
+                        uint64_t next;
+                        std::memcpy(&next, bytes + 8 * i, 8);
+                        todo.push_back({next & 0x0000007ffffffff8ull, levels - 1});
+                    }
+            }
+        }
+        if (entry_only) return;
+        static std::mutex stubs_mutex;
+        static std::unordered_map<Process*, uint64_t> stubs;
+        uint64_t stub;
+        {
+            std::lock_guard lock(stubs_mutex);
+            auto& s = stubs[&proc];
+            if (!s)
+                s = proc.hle.make_stub("probe-return", [](Cpu& cpu) {
+                    if (probe_frames.empty()) return;
+                    const ProbeFrame frame = probe_frames.back();
+                    probe_frames.pop_back();
+                    std::fprintf(stderr, "[probe] %s returned x0=%llx\n", cpu.proc.describe(frame.pc).c_str(), (unsigned long long)cpu.x(0));
+                    cpu.set_x(30, frame.lr);
+                });
+            stub = s;
+        }
+        probe_frames.push_back({at, x(30)});
+        set_x(30, stub);
+        return;
+    }
     if (swi == kBridgeSvc) {  // IPAShim bridge (bridge.cpp)
         bridge_call(*this);
         return;
     }
     // xnu-10002.81.5 osfmk/arm64/sleh.c dispatches every ESR_EC_SVC_64
     // to handle_svc(state), without checking the instruction's immediate.
-    // The syscall selector is x16. Host bridge immediates were handled above.
+    // The syscall selector is signed w16. Host bridge immediates were handled above.
     {
         // While in the kernel this thread cannot be inside a restartable range.
         struct InKernel {
             GuestThread& t;
-            explicit InKernel(Cpu& cpu) : t(cpu.thread) { t.enter_kernel(cpu); }
+            explicit InKernel(Cpu& cpu) : t(cpu.thread) {
+                t.enter_kernel(cpu);
+                if (t.workqueue_thread) t.proc.kernel.workqueue_worker_entered(t.kernel_entered_at.load(std::memory_order_relaxed));
+            }
             ~InKernel() { t.leave_kernel(); }
         } in_kernel(*this);
-        // Darwin kernel entry: x16 > 0 BSD syscall, x16 < 0 Mach trap;
+        // Darwin kernel entry: signed w16 >= 0 BSD syscall, w16 < 0 Mach trap;
         // 0x80000000 selects the ARM platform calls (xnu arm64/sleh.c).
         // Unknown interfaces stop except in the explicit ENOSYS diagnostic.
-        const int64_t num = int64_t(jit_->GetRegister(16));
+        const int64_t num = arm64_svc_number(jit_->GetRegister(16));
         // xnu-10002.81.5 osfmk/arm64/sleh.c handle_svc: the platform and
         // ARM time traps return before the ordinary syscall statistics.
         const auto trap = int32_t(num);
@@ -579,6 +698,18 @@ void Cpu::CallSVC(std::uint32_t swi) {
         }
         return;
     }
+}
+
+// A JIT writes code through a writable alias of its executable mapping and then
+// runs sys_icache_invalidate (libplatform cache.s): IC IVAU on each line of the
+// executable addresses. Translations of those lines are made again on next entry.
+// 128 bytes covers hw.cachelinesize and the 64-byte line CTR_EL0 reports.
+void Cpu::InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, VAddr value) {
+    constexpr uint64_t kLine = 128;
+    if (op == Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU)
+        proc.translations.invalidate(value & ~(kLine - 1) & 0x0000FFFFFFFFFFFFull, kLine);
+    else
+        proc.translations.invalidate(0, uint64_t(1) << 48);
 }
 
 void Cpu::ExceptionRaised(VAddr pc, Exception exception) {
@@ -640,6 +771,7 @@ GuestThread::GuestThread(Process& p, int id, uint64_t low, uint64_t size, uint64
 
 GuestThread::~GuestThread() {
 #ifdef _WIN32
+    set_work_interval(nullptr); // work_interval_thread_terminate
     detach_host();
 #endif
     if (host.joinable()) host.detach();
@@ -748,6 +880,7 @@ void GuestThread::enter_kernel(Cpu& cpu) {
     // Like the EL0 exception frame: capture arguments before kernel code
     // changes return registers, including when a wait releases the IPC lock.
     saved_state_ = cpu.register_state();
+    kernel_entered_at.store(Cpu::counter_ticks(), std::memory_order_relaxed);
     in_kernel = true;
     if (user_stop_count_) suspension_changed_.notify_all();
 }
@@ -793,8 +926,23 @@ void GuestThread::prepare_pthread(const ArmThreadState64& initial, bool suspende
     user_stop_count_ = suspended ? 1 : 0;
 }
 
+// Diagnostics: a thread created but not yet started has no CPU context.
 std::string GuestThread::stopped_backtrace() const {
+    std::lock_guard lock(cpus_mutex_);
+    if (cpus_.empty()) return "  (not started)\n";
     return cpus_[0]->backtrace(cpus_[0]->pc());
+}
+
+std::string GuestThread::stopped_trap_arguments() const {
+    std::lock_guard lock(cpus_mutex_);
+    if (cpus_.empty()) return "none (not started)";
+    const auto& c = *cpus_[0];
+    char text[200];
+    std::snprintf(text, sizeof text, "w16=%d x16=%llx x0..x6=%llx %llx %llx %llx %llx %llx %llx", arm64_svc_number(c.x(16)), (unsigned long long)c.x(16),
+                  (unsigned long long)c.x(0), (unsigned long long)c.x(1), (unsigned long long)c.x(2),
+                  (unsigned long long)c.x(3), (unsigned long long)c.x(4), (unsigned long long)c.x(5),
+                  (unsigned long long)c.x(6));
+    return text;
 }
 
 }  // namespace ipa

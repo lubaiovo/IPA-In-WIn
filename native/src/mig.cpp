@@ -6,16 +6,22 @@
 // the reply is filled in by Kernel::msg_send. Unknown routines stop the
 // guest with the routine id instead of returning MIG_BAD_ID silently.
 #include <algorithm>
+#include <optional>
 #include <chrono>
 #include <cstring>
 #include <thread>
 
+#include "cf_plist.h"
 #include "cpu.h"
+#include "device_tree.h"
 #include "guest_process.h"
 #include "kernel.h"
 #include "mig_call.h"
 #include "layout.h"
 #include "iosurface.h"
+#include "vt_paravirt.h"
+#include "ioaudio2.h"
+#include "media_decoder.h"
 #if defined(_WIN32)
 #include <d3d12.h>
 #include <emmintrin.h>
@@ -58,12 +64,22 @@ const char* object_name(PortKind k) {
     case PortKind::TaskName: return "task name";
     case PortKind::MemoryEntry: return "memory entry";
     case PortKind::TaskIdentityToken: return "task identity token";
+    case PortKind::WorkInterval: return "work interval";
+    case PortKind::FilePort: return "fileport";
+    case PortKind::RegistryEntry: return "IODeviceTree entry";
     case PortKind::IOSurfaceSendRight: return "IOSurface send-right identity";
     case PortKind::Host: return "host";
     case PortKind::MainDevice: return "main device";
     case PortKind::IOIterator: return "IOKit iterator";
     case PortKind::IOSurfaceRoot: return "IOCoreSurfaceRoot";
     case PortKind::IOSurfaceConnection: return "IOSurface user client";
+    case PortKind::IOAccelerator: return "IOAcceleratorES";
+    case PortKind::VideoToolboxDriver: return "AppleVideoToolboxParavirtualizationDriver";
+    case PortKind::VideoToolboxConnection: return "AppleVideoToolboxParavirtualizationDriver user client";
+    case PortKind::IOAudio2Device: return "IOAudio2Device";
+    case PortKind::IOAudio2Connection: return "IOAudio2Device user client";
+    case PortKind::MobileFramebuffer: return "AppleCLCD2 (IOMobileFramebuffer)";
+    case PortKind::MobileFramebufferConnection: return "IOMobileFramebufferUserClient";
     case PortKind::Thread: return "thread";
     case PortKind::Clock: return "clock";
     case PortKind::Semaphore: return "semaphore";
@@ -85,6 +101,334 @@ std::shared_ptr<Port> resource_child(IpcDomain& domain, const std::string& name)
     }
 #endif
     return {};
+}
+
+// The GPU of this virtual device is the host's D3D12 adapter. Metal finds a
+// GPU through IOAcceleratorES services: 21D61 Metal MTLRegisterDevices
+// (0x1879dd130) matches IOServiceMatching("IOAcceleratorES"), reads the
+// service's MetalPluginName and MetalPluginClassName (0x1879dd224), loads
+// /System/Library/Extensions/<MetalPluginName>.bundle and sends the class
+// -initWithAcceleratorPort: (the class must be a subclass of _MTLDevice). QuartzCore CAMetalContextCreate (0x1896b5710)
+// waits up to 30 s for such a service before it asks Metal for a device.
+// The service is published only when the runner supplies that driver bundle.
+std::shared_ptr<Port> accelerator(IpcDomain& domain) {
+    if (!domain.metal_driver) return {};
+    if (!domain.accelerator) {
+        domain.accelerator = std::make_shared<Port>();
+        domain.accelerator->kind = PortKind::IOAccelerator;
+    }
+    return domain.accelerator;
+}
+
+// The kernel object port of an IODeviceTree entry: one per entry, as an
+// IORegistryEntry has one IKOT_IOKIT_OBJECT port.
+std::shared_ptr<Port> registry_entry_port(IpcDomain& domain, const DeviceTreeEntry& entry) {
+    auto& port = domain.registry_entries[&entry];
+    if (!port) {
+        port = std::make_shared<Port>();
+        port->kind = PortKind::RegistryEntry;
+        port->registry_entry = &entry;
+    }
+    return port;
+}
+
+// OSSerializeBinary.cpp: one object, the end bit set. OSData is type 0x0a
+// with its length; an OSSymbol is type 0x08 with its length counting the NUL.
+std::vector<uint8_t> serialize_registry_value(const DeviceTreeEntry::Property& property) {
+    const size_t length = property.value.size() + (property.symbol ? 1 : 0);
+    std::vector<uint8_t> out(8 + ((length + 3) & ~size_t(3)));
+    const uint32_t header[2] = {0xd3, 0x80000000u | (property.symbol ? 0x08000000u : 0x0a000000u) | uint32_t(length)};
+    std::memcpy(out.data(), header, sizeof header);
+    std::memcpy(out.data() + 8, property.value.data(), property.value.size());
+    return out;
+}
+
+// IORegistryEntry::copyPropertyKeys: an OSArray of the property table's
+// OSSymbol keys in table order (here the device tree's order; a table with
+// kSort is ordered by symbol address, which no run can reproduce).
+std::vector<uint8_t> serialize_registry_keys(const DeviceTreeEntry& entry) {
+    std::vector<uint8_t> out(4);
+    const uint32_t signature = 0xd3;
+    std::memcpy(out.data(), &signature, 4);
+    auto word = [&](uint32_t value) {
+        const auto at = out.size();
+        out.resize(at + 4);
+        std::memcpy(out.data() + at, &value, 4);
+    };
+    const auto count = uint32_t(entry.properties.size());
+    word(0x80000000u | 0x02000000u | count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& key = entry.properties[i].key;
+        word((i + 1 == count ? 0x80000000u : 0) | 0x08000000u | uint32_t(key.size() + 1));
+        const auto at = out.size();
+        out.resize(at + ((key.size() + 1 + 3) & ~size_t(3)));
+        std::memcpy(out.data() + at, key.data(), key.size());
+    }
+    return out;
+}
+
+// OSSerialize::binarySerializeInternal of the property table: the
+// dictionary (tag 0), then each key symbol and value in table order, each a
+// new tag; a value already written (the root's IONWInterrupts value is its
+// own key symbol) is a reference to its tag. The last value ends the dictionary.
+std::vector<uint8_t> serialize_registry_table(const DeviceTreeEntry& entry) {
+    std::vector<uint8_t> out;
+    auto object = [&](uint32_t key, const void* bytes, size_t size) {
+        const auto at = out.size();
+        out.resize(at + 4 + ((size + 3) & ~size_t(3)));
+        std::memcpy(out.data() + at, &key, 4);
+        if (size) std::memcpy(out.data() + at + 4, bytes, size);
+    };
+    const uint32_t signature = 0xd3;
+    object(signature, nullptr, 0);
+    const auto count = uint32_t(entry.properties.size());
+    object(0x80000000u | 0x01000000u | count, nullptr, 0);
+    uint32_t tag = 1;
+    std::map<std::string, uint32_t> symbols;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& property = entry.properties[i];
+        std::string key = property.key;
+        key.push_back(0);
+        symbols[property.key] = tag++;
+        object(0x08000000u | uint32_t(key.size()), key.data(), key.size());
+        const uint32_t end = i + 1 == count ? 0x80000000u : 0;
+        if (property.symbol) {
+            const std::string name(property.value.begin(), property.value.end());
+            if (const auto found = symbols.find(name); found != symbols.end()) {
+                object(end | 0x0c000000u | found->second, nullptr, 0);
+                continue;
+            }
+            std::string text = name;
+            text.push_back(0);
+            symbols[name] = tag++;
+            object(end | 0x08000000u | uint32_t(text.size()), text.data(), text.size());
+            continue;
+        }
+        ++tag;
+        object(end | 0x0a000000u | uint32_t(property.value.size()), property.value.data(), property.value.size());
+    }
+    return out;
+}
+
+// is_io_registry_entry_get_property_bin_buf: the entry's own property, or
+// with kIORegistryIterateRecursively and a plane, the first one found by
+// an IORegistryIterator over that plane from the entry (preorder through
+// children, or up through parents with kIORegistryIterateParents).
+const DeviceTreeEntry::Property* registry_property(const DeviceTreeEntry& entry, const std::string& plane,
+                                                   const std::string& key, uint32_t options, std::string& unsupported) {
+    if (const auto* own = entry.property(key)) return own;
+    if (!(options & 1) || plane.empty()) return nullptr;
+    if (plane != "IODeviceTree") { unsupported = "property search in plane " + plane; return nullptr; }
+    if (options & 2) {
+        for (const auto* parent = entry.parent; parent; parent = parent->parent)
+            if (const auto* found = parent->property(key)) return found;
+        // Above the device tree root is the registry root, in every plane.
+        unsupported = "property search reaching the registry root";
+        return nullptr;
+    }
+    const DeviceTreeEntry::Property* found = nullptr;
+    auto search = [&](auto& self, const DeviceTreeEntry& at) -> void {
+        for (const auto& child : at.children) {
+            if (found) return;
+            found = child->property(key);
+            if (!found) self(self, *child);
+        }
+    };
+    search(search, entry);
+    return found;
+}
+
+// IOService::getMatchingServices for the single-class dictionary that
+// class_matching accepts: IOProviderClass names a class in the service's
+// superclass chain; IONameMatch compares the entry name.
+// Video decoding runs on the host: 21D61 VideoToolbox registers the decoders
+// that AppleVideoToolboxParavirtualizationDriver lists (see vt_paravirt.h).
+// VideoToolboxParavirtualizationSupport finds it with
+// IOServiceMatching("AppleVideoToolboxParavirtualizationDriver")
+// (0x21e116780). The service exists only when the host has a decoder.
+std::shared_ptr<Port> video_toolbox_driver(IpcDomain& domain) {
+    if (HostVideoDecoder::available_codecs().empty()) return {};
+    if (!domain.video_toolbox_driver) {
+        domain.video_toolbox_driver = std::make_shared<Port>();
+        domain.video_toolbox_driver->kind = PortKind::VideoToolboxDriver;
+    }
+    return domain.video_toolbox_driver;
+}
+
+// The audio devices. On D84AP AppleEmbeddedAudio registers an IOAudio2Device
+// for each "audio-data" node of the device tree; the audio HAL matches
+// IOServiceMatching("IOAudio2Device") (21D61 CoreAudio HALS_IOA2Manager::
+// Activate, 0x1b90d0288) and VirtualAudio knows each by its UID. The ones this
+// machine has (ioaudio2.h):
+//   Speaker  the amplifier (compatible "audio-data,cs35l27"), with the host's
+//            sound card behind it, so only when the host has an output.
+//   Hawking  the capture path of compatible "audio-data,hawking". VirtualAudio
+//            cannot finish starting without it: its first route needs the
+//            Hawking device (21D61 VirtualAudio AlternateVAD.cpp), and only
+//            the devices that route may use are admitted until then
+//            (DeviceListener_Aspen.cpp, 0x43170c). The host has no such
+//            sensor: the device describes the stream the node declares and
+//            stops the guest if its IO is started.
+// A device exists only when the tree has its node.
+std::vector<std::shared_ptr<Port>> audio_devices(IpcDomain& domain) {
+#if defined(_WIN32)
+    if (!domain.audio_devices_made) {
+        domain.audio_devices_made = true;
+        auto add = [&](IOAudio2Device::Shape shape) {
+            auto port = std::make_shared<Port>();
+            port->kind = PortKind::IOAudio2Device;
+            port->io_audio = std::make_shared<IOAudio2Device>(std::move(shape));
+            domain.audio_devices.push_back(std::move(port));
+        };
+        const DeviceTree* tree = domain.device_tree.get();
+        if (tree && tree->from_path("/arm-io/aop-mca3/aop-mca3a/audio-speaker-top") && AudioOutput::default_rate() != 0)
+            add({"Speaker", "Speaker", false, IOAudio2Device::kRate, IOAudio2Device::kChannels});
+        if (const auto* node = tree ? tree->from_path("/arm-io/sio-mca0/sio-mca0a/audio-codec-hawking") : nullptr) {
+            // "data-sources" of D84AP: 'ap2h', the bytes 2, 0, 8, 0, two words,
+            // the sample rate and the source's name. The 2 is taken as the
+            // channel count (audio-loopback has 8 and 8 at 48 kHz there).
+            const auto* sources = node->property("data-sources");
+            if (sources && sources->value.size() >= 20 && sources->value[4]) {
+                uint32_t rate;
+                std::memcpy(&rate, sources->value.data() + 16, 4);
+                add({"Hawking", "Hawking", true, rate, sources->value[4]});
+            }
+        }
+    }
+    return domain.audio_devices;
+#else
+    (void)domain;
+    return {};
+#endif
+}
+// The display pipes. The 21D61 kernel cache has one driver personality for
+// them (com.apple.driver.AppleMobileDispH16P-DCP: IOClass AppleCLCD2,
+// IONameMatch "disp0,t8130" and "dispext0,t8130", provider AppleARMIODevice),
+// so each such node of the device tree gets an AppleCLCD2 service. Its class
+// chain, from the OSMetaClass constructors (0xfffffff029035480,
+// 0xfffffff029b3ed54, 0xfffffff029b8c44c, 0xfffffff029b8c20c): AppleCLCD2,
+// UnifiedPipeline2, IOMobileFramebufferAP, IOMobileFramebufferService,
+// IOMobileFramebuffer, IOService.
+// 21D61 IOMobileFramebuffer.framework counts the children of /arm-io whose
+// device_type is "display-subsystem" or "ext-display-subsystem" and waits up
+// to 30 seconds for that many services matching "IOMobileFramebuffer"
+// (0x1b89b98f4), so with the tree and without these every client of the
+// framework stalls.
+// What a service answers is only what has been read from the driver; see the
+// property routine. The order of the two in an iterator is the tree's; the
+// kernel's is that of registration, which was not determined.
+std::vector<std::shared_ptr<Port>> display_services(IpcDomain& domain) {
+    if (!domain.display_services_made) {
+        domain.display_services_made = true;
+        const auto* io = domain.device_tree ? domain.device_tree->from_path("/arm-io") : nullptr;
+        static const std::vector<std::unique_ptr<DeviceTreeEntry>> none;
+        for (const auto& child : io ? io->children : none) {
+            const auto* compatible = child->property("compatible");
+            if (!compatible) continue;
+            // IOService::compareNames against IONameMatch: any of the strings of "compatible".
+            const std::string names(compatible->value.begin(), compatible->value.end());
+            bool matched = false;
+            for (size_t at = 0; at < names.size(); at += std::strlen(names.c_str() + at) + 1) {
+                const std::string_view one(names.c_str() + at);
+                matched |= one == "disp0,t8130" || one == "dispext0,t8130";
+            }
+            if (!matched) continue;
+            auto port = std::make_shared<Port>();
+            port->kind = PortKind::MobileFramebuffer;
+            port->registry_entry = child.get(); // its provider's node
+            domain.display_services.push_back(std::move(port));
+        }
+    }
+    return domain.display_services;
+}
+
+} // namespace
+
+std::string audio_devices_report(const IpcDomain& domain) {
+    std::string out = "[";
+    for (const auto& port : domain.audio_devices) out += (out.size() > 1 ? ", " : "") + port->io_audio->report();
+    return out + "]";
+}
+
+namespace {
+
+std::vector<std::shared_ptr<Port>> matching_services(IpcDomain& domain, const std::string& key, const std::string& value) {
+    if (key == "IOProviderClass" && value == "IOAudio2Device") return audio_devices(domain);
+    if (key == "IOProviderClass")
+        for (const char* base : {"AppleCLCD2", "UnifiedPipeline2", "IOMobileFramebufferAP", "IOMobileFramebufferService",
+                                 "IOMobileFramebuffer"})
+            if (value == base) return display_services(domain);
+    std::shared_ptr<Port> one;
+    if (key == "IOProviderClass" && value == "IOAcceleratorES") one = accelerator(domain);
+    else if (key == "IOProviderClass" && value == "AppleVideoToolboxParavirtualizationDriver") one = video_toolbox_driver(domain);
+    else one = resource_child(domain, value);
+    return one ? std::vector<std::shared_ptr<Port>>{one} : std::vector<std::shared_ptr<Port>>{};
+}
+
+// An IOServiceMatching/IONameMatching dictionary in libkern/c++/
+// OSSerializeBinary.cpp form at req[pos, end): one symbol key and one string
+// value closing the dictionary (symbol length includes NUL, string excludes
+// it). bad maps to kIOReturnBadArgument; unsupported names what is not
+// evaluated here (iokit/Kernel/IOService.cpp::serviceMatching / nameMatching).
+// provider_only: more predicates than the provider class in fields; they
+// decide only for a service of that class (the caller then stops with why).
+// none: the dictionary matches no service of this registry.
+enum class Matching { ok, bad, unsupported, provider_only, none };
+
+// Whether a service of this registry publishes the property. IOAcceleratorES
+// has the table served by io_registry_entry_get_property_bin_buf below;
+// IOCoreSurfaceRoot has its 21D61 __PRELINK_INFO personality
+// (com.apple.iokit.IOSurface, FirstPersonality) and IOService's IOProbeScore;
+// the paravirtualization driver, which exists only on this virtual device,
+// takes the same personality keys.
+bool published_property(const std::string& key) {
+    for (const char* known : {"MetalPluginName", "MetalPluginClassName", "IOGLESMetalBundleName", "CFBundleIdentifier", "IOClass",
+                              "IOMatchCategory", "IOPersonalityPublisher", "IOProviderClass", "IOResourceMatch", "IOProbeScore"})
+        if (key == known) return true;
+    return false;
+}
+Matching class_matching(const std::vector<uint8_t>& req, size_t pos, size_t end, std::string fields[2], std::string& why) {
+    // OSUnserializeXML hands a buffer starting with the binary signature to
+    // OSUnserializeBinary; a result that is not an OSDictionary is a bad
+    // argument (IOUserClient.cpp).
+    CfValue matching;
+    std::string error;
+    if (end - pos < 4) return Matching::bad;
+    if (req[pos] != 0xd3) {
+        why = req[pos] == 0xd4 ? "indexed matching serialization" : "XML matching serialization";
+        return Matching::unsupported;
+    }
+    if (!decode_osserialize_binary(req.data() + pos, end - pos, matching, error) ||
+        matching.type != CfValue::Type::Dictionary) return Matching::bad;
+    const auto& entries = matching.entries;
+    if (entries.size() == 1 && entries[0].second.type == CfValue::Type::String &&
+        (entries[0].first.string == "IOProviderClass" || entries[0].first.string == "IONameMatch")) {
+        fields[0] = entries[0].first.string;
+        fields[1] = entries[0].second.string;
+        return Matching::ok;
+    }
+    why = "matching " + matching.describe();
+    // IOService::matchInternal, gIOPropertyMatchKey: the service's property
+    // table must hold every key of the dictionary with an equal value. A
+    // dictionary naming a property that no service here publishes matches
+    // nothing; comparing the values of published properties is not evaluated.
+    if (entries.size() == 1 && entries[0].first.string == "IOPropertyMatch" &&
+        entries[0].second.type == CfValue::Type::Dictionary && !entries[0].second.entries.empty()) {
+        for (const auto& [key, value] : entries[0].second.entries)
+            if (!published_property(key.string)) return Matching::none;
+        return Matching::unsupported;
+    }
+    // IOService::matchInternal ANDs the predicates, and without
+    // IOCompatibilityMatch a provider class outside the service's class chain
+    // fails it whatever the others say. When no service here is of that
+    // class, the dictionary matches nothing; the rest need not be evaluated.
+    const auto* provider = matching.find("IOProviderClass");
+    if (provider && provider->type == CfValue::Type::String && !matching.find("IOCompatibilityMatch")) {
+        fields[0] = "IOProviderClass";
+        fields[1] = provider->string;
+        return Matching::provider_only;
+    }
+    return Matching::unsupported;
 }
 
 }  // namespace
@@ -163,6 +507,33 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
                           MachMessage& answer) {
     const int32_t id = get<int32_t>(req, 20);
     MigCall m{req, answer.bytes};
+    // The reply of io_registry_entry_get_property(ies)_bin_buf: the
+    // serialization copied to the caller's buffer when it fits, else out of
+    // line (OOL descriptor, then NDR, bufsize, propertiesCnt).
+    const auto bin_buf_reply = [&](const std::vector<uint8_t>& serialized, uint64_t buffer, uint64_t capacity) {
+        m.begin_complex(1);
+        const auto descriptor = m.reply.size();
+        uint64_t written = 0;
+        if (buffer && serialized.size() <= capacity) {
+            if (!cpu.proc.mem.write(buffer, serialized.data(), serialized.size())) {
+                m.begin(int32_t(0xe00002c9u)); // kIOReturnVMError
+                return true;
+            }
+            written = serialized.size();
+            m.push<uint64_t>(0);
+            m.push<uint32_t>(0x01000100);
+            m.push<uint32_t>(0);
+        } else {
+            m.push<uint64_t>(0);
+            m.push<uint32_t>(0x01000100); // mach/message.h: virtual-copy OOL descriptor
+            m.push(uint32_t(serialized.size()));
+            answer.ool.push_back({descriptor, serialized});
+        }
+        m.ndr();
+        m.push<uint64_t>(written);
+        m.push<uint32_t>(written ? 0 : uint32_t(serialized.size()));
+        return true;
+    };
     const auto discard_request_ports = [&] {
         // ipc_kobject_server/ipc_kmsg_destroy cleans body rights when MIG
         // rejects a request's shape. copy_body already validated these
@@ -301,11 +672,77 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
             }
         } else if (flavor == 4) { // affinity hints disabled on iOS (kern/affinity.c)
             m.begin(28); // KERN_INVALID_POLICY
+        } else if (flavor == 5) { // THREAD_BACKGROUND_POLICY (not on macOS)
+            // thread_policy_set_internal: only a thread of the caller's task;
+            // the priority THREAD_BACKGROUND_POLICY_DARWIN_BG (0x1000) enables
+            // DARWIN_BG, any other value disables it, internally when the
+            // thread sets itself, externally otherwise.
+            if (!count) m.begin(KERN_INVALID_ARGUMENT);
+            else if (&target->proc != &cpu.proc) m.begin(2); // KERN_PROTECTION_FAILURE
+            else {
+                (target.get() == &cpu.thread ? target->darwin_bg_internal : target->darwin_bg_external) = value == 0x1000;
+                target->pthread_priority = 0; // thread_policy_set removes the requested QoS first
+                m.begin(KERN_SUCCESS);
+            }
         } else if (flavor == 9) { // THREAD_QOS_POLICY, mach/thread_policy_private.h
             m.begin(KERN_INVALID_ARGUMENT);
         } else {
             cpu.fault("thread_policy_set flavor " + std::to_string(flavor) + " is not implemented", cpu.pc()-4, 0);
             return false;
+        }
+        return true;
+    }
+    if (port->kind == PortKind::Thread && id == 3618) {
+        // xnu-10002.81.5 mach/thread_act.defs thread_policy_get: NDR, flavor,
+        // policy_infoCnt (CountInOut, at most 16) and get_default (inout).
+        // kern/thread_policy.c::thread_policy_get leaves the count alone; a
+        // thread that is not realtime reports the defaults for the time
+        // constraint flavor (period 0, computation std_quantum / 2,
+        // constraint std_quantum, preemptible) and sets get_default.
+        if (req.size() != 44 || (get<uint32_t>(req, 0) & 0x80000000u)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto flavor = get<uint32_t>(req, 32);
+        const auto count = std::min<uint32_t>(get<uint32_t>(req, 36), 16);
+        uint32_t get_default = get<uint32_t>(req, 40);
+        std::array<uint32_t, 16> info{};
+        auto target = port->thread_object.lock();
+        int32_t result = KERN_SUCCESS;
+        if (!target) result = KERN_INVALID_ARGUMENT;
+        else if (target->finished) result = 37; // KERN_TERMINATED
+        else if (flavor == 1) { // THREAD_EXTENDED_POLICY
+            uint32_t timeshare = 1;
+            if (!get_default) {
+                if (target->time_constraint) get_default = 1;
+                else timeshare = target->timeshare;
+            }
+            if (count >= 1) info[0] = timeshare;
+        } else if (flavor == 2) { // THREAD_TIME_CONSTRAINT_POLICY
+            constexpr uint32_t std_quantum = 240000; // sched_timeshare_timebase_init: 10 ms at 24 MHz
+            if (count < 4) result = KERN_INVALID_ARGUMENT;
+            else {
+                if (!get_default) {
+                    if (const auto& policy = target->time_constraint)
+                        info = {policy->period, policy->computation, policy->constraint, policy->preemptible};
+                    else get_default = 1;
+                }
+                if (get_default) info = {0, std_quantum / 2, std_quantum, 1};
+            }
+        } else if (flavor == 3) { // THREAD_PRECEDENCE_POLICY
+            if (count < 1) result = KERN_INVALID_ARGUMENT;
+            else info[0] = get_default ? 0 : uint32_t(target->importance);
+        } else if (flavor == 4) { // thread_affinity_is_supported() is false on iOS
+            result = 46; // KERN_NOT_SUPPORTED
+        } else {
+            cpu.fault("thread_policy_get flavor " + std::to_string(flavor) + " is not implemented", cpu.pc()-4, 0);
+            return false;
+        }
+        m.begin(result);
+        if (result == KERN_SUCCESS) {
+            m.push<uint32_t>(count);
+            for (uint32_t i = 0; i < count; ++i) m.push<uint32_t>(info[i]);
+            m.push<uint32_t>(get_default);
         }
         return true;
     }
@@ -449,7 +886,8 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
             return true;
         }
         const auto kind = get<uint32_t>(req, 52), notify_name = get<uint32_t>(req, 28);
-        if (kind != 66 && kind != 70) {
+        // mach_port.c: DEAD_NAME uses the same request slot, without send-possible options.
+        if (kind != 66 && kind != 70 && kind != 72) {
             cpu.fault("mach_port_request_notification MIG id " + std::to_string(kind) + " is not implemented",
                       cpu.pc() - 4, notify_name);
             return false;
@@ -467,7 +905,7 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
         uint32_t previous = 0;
         const auto target = get<uint32_t>(req, 48), sync = get<uint32_t>(req, 56);
         auto kr = kind == 70 ? request_no_senders(cpu, target, sync, notify, previous)
-                             : request_send_possible(target, sync != 0, notify, previous);
+                             : request_send_possible(target, sync != 0, notify, previous, kind == 72);
         if (kr) { send_name_notification(notify, 71, 0); m.begin(kr); }
         else m.port_reply(previous, 18); // MACH_MSG_TYPE_MOVE_SEND_ONCE
         return true;
@@ -554,11 +992,10 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
             cpu.fault("mach_vm_map executable named memory object is not implemented", cpu.pc() - 4, address);
             return false;
         }
+        // copy: for an is_copy handle too, each object of the list is
+        // entered with needs_copy (vm_map_enter(..., copy_object, copy_offset,
+        // copy, ...)), so the mapping is a private copy of the whole list.
         const bool private_copy = get<uint32_t>(req, 84) != 0;
-        if (private_copy && !backing->single_object) {
-            cpu.fault("mach_vm_map named memory object private copy is not implemented", cpu.pc() - 4, address);
-            return false;
-        }
         const bool anywhere = flags & 1;
         auto target = GuestMemory::page_floor(address);
         const auto limit = cpu.proc.map_limit();
@@ -583,7 +1020,7 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
         std::string unsupported;
         const auto kr = cpu.proc.mem.map_memory_entry(target, map_size, backing, object_offset,
             int(current), int(maximum), !anywhere && (flags & 0x4000), unsupported,
-            anywhere, false, mask, limit, private_copy);
+            anywhere, false, mask, limit, private_copy, uint8_t(inherit));
         if (!unsupported.empty()) {
             cpu.fault("mach_vm_map named memory object " + unsupported, cpu.pc() - 4, address);
             return false;
@@ -618,7 +1055,7 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
             return true;
         }
         const bool anywhere = flags & 1, random = flags & 8;
-        if ((flags & ~0x104009u) || (anywhere && (copy || (flags & 0x4000))) || (random && !anywhere)) {
+        if ((flags & ~0x104009u) || (anywhere && copy) || (random && !anywhere)) {
             const auto src = cpu.proc.mem.region_at(source), dst = cpu.proc.mem.region_at(address);
             std::fprintf(stderr, "[mach-vm-remap] source=%#llx (%s %d/%d) target=%#llx (%s) size=%#llx mask=%#llx copy=%u flags=%#x\n",
                          source, src ? src->tag.c_str() : "unmapped", src ? src->prot : 0, src ? src->max_prot : 0,
@@ -631,6 +1068,11 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
         const auto limit = cpu.proc.map_limit();
         auto target = GuestMemory::page_floor(address);
         const auto start = GuestMemory::page_floor(source);
+        // vm_map_remap rejects vm_map_range_overflows before extraction.
+        if (source + size < source || GuestMemory::page_ceil(source + size) <= start) {
+            m.begin(KERN_INVALID_ARGUMENT);
+            return true;
+        }
         if (source >= GuestMemory::kAddressLimit || size > GuestMemory::kAddressLimit - source) {
             m.begin(1); // KERN_INVALID_ADDRESS
             return true;
@@ -638,13 +1080,13 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
         // This kernel sets VM_FLAGS_RETURN_DATA_ADDR for the old interface
         // too. The source offset counts toward both size and returned address.
         const auto span = GuestMemory::page_ceil(source + size) - start;
-        if (!anywhere && (target & mask)) { m.begin(3); return true; } // KERN_NO_SPACE
-        if (!anywhere && (target >= limit || span > limit - target)) { m.begin(1); return true; }
+        if (copy && !anywhere && (target & mask)) { m.begin(3); return true; } // KERN_NO_SPACE
+        if (copy && !anywhere && (target >= limit || span > limit - target)) { m.begin(1); return true; }
         int current = 0, maximum = 0;
         std::string unsupported;
-        const int kr = copy ? mem.remap_copy(target, start, span, flags & 0x4000, current, maximum, unsupported)
+        const int kr = copy ? mem.remap_copy(target, start, span, flags & 0x4000, current, maximum, unsupported, uint8_t(inherit))
                             : mem.remap_shared(target, start, span, flags & 0x4000, current, maximum, unsupported,
-                                               anywhere, random, mask, limit);
+                                               anywhere, random, mask, limit, uint8_t(inherit));
         if (!unsupported.empty()) {
             cpu.fault("mach_vm_remap: " + unsupported, cpu.pc() - 4, target);
             return false;
@@ -983,17 +1425,51 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
         // Reject unknown flag bits before the is_copy parent and range checks.
         if ((permission & 0x00ffff00u) & ~0x00ffe000u) { m.begin(18 /* KERN_INVALID_VALUE */); return true; }
         if (copy_parent) { m.begin(KERN_INVALID_ARGUMENT); return true; }
-        if (object_parent) {
-            cpu.fault("mach_make_memory_entry_64 deriving an object parent is not implemented", cpu.pc() - 4, offset);
-            return false;
-        }
-        constexpr uint32_t vm_share = 0x400000, use_data = 0x100000, use_4k_data = 0x800000, is_mask = 0x40;
+        constexpr uint32_t vm_share = 0x400000, vm_copy = 0x200000, use_data = 0x100000, use_4k_data = 0x800000,
+                           is_mask = 0x40;
         const auto start = GuestMemory::page_floor(offset);
         const auto sum = offset + size, end = GuestMemory::page_ceil(sum);
         // vm_map_range_overflows excludes empty intervals, even at a
         // non-page-aligned address. Preserve that distinction for size zero.
         if (size && (sum < offset || end <= start)) { m.begin(1 /* KERN_INVALID_ADDRESS */); return true; }
-        if (permission & ~(vm_share | use_data | use_4k_data | is_mask | 7u)) {
+        // On this path (no MAP_MEM_ONLY, NAMED_CREATE or VM_COPY, no parent)
+        // PURGABLE, PURGABLE_KERNEL_ONLY and GRAB_SECLUDED only matter to
+        // NAMED_CREATE. GET_MAP_MEM (the top byte) sets the single object's
+        // WIMG cache mode through vm_prot_to_wimg, which these coherent host
+        // pages do not observe; with VM_SHARE it is unused.
+        constexpr uint32_t ignored = 0x40000 | 0x4000 | 0x8000 | 0xff000000u;
+        if ((permission & vm_copy) && !(permission & ~(vm_copy | use_data | use_4k_data | is_mask | ignored | 7u))) {
+            // MAP_MEM_VM_COPY (without MAP_MEM_ONLY or NAMED_CREATE, which
+            // are taken first): vm_map_copyin_internal of the rounded range.
+            // The parent is not looked at, the sum offset + size overflowing
+            // is KERN_INVALID_ARGUMENT, as are an empty range and one
+            // rounding up to 0, and the entry's protection is the requested
+            // bits as given: they are not checked against the source, nor is
+            // VM_PROT_IS_MASK applied. The entry is an is_copy list.
+            if (sum < offset || end == start || !end) { m.begin(KERN_INVALID_ARGUMENT); return true; }
+            if (start >= GuestMemory::kAddressLimit || end > GuestMemory::kAddressLimit) {
+                m.begin(1 /* KERN_INVALID_ADDRESS */); return true;
+            }
+            std::shared_ptr<MemoryEntryBacking> copy;
+            if (const auto kr = cpu.proc.mem.snapshot_memory_entry(start, end - start, copy)) { m.begin(kr); return true; }
+            auto data_offset = (permission & (use_data | use_4k_data)) ? offset - start : 0;
+            if (permission & use_4k_data) data_offset &= ~uint64_t(0xfff);
+            auto entry_port = std::make_shared<Port>();
+            entry_port->kind = PortKind::MemoryEntry;
+            entry_port->memory_size = copy->size;
+            entry_port->memory_prot = permission & 7u;
+            entry_port->memory_data_offset = data_offset;
+            entry_port->memory_backing = std::move(copy);
+            m.port_reply(insert_port(entry_port, false, 1));
+            m.ndr();
+            m.push(uint64_t(entry_port->memory_size - data_offset));
+            return true;
+        }
+        if (object_parent) {
+            cpu.fault("mach_make_memory_entry_64 deriving an object parent is not implemented", cpu.pc() - 4, offset);
+            return false;
+        }
+        if (permission & ~(vm_share | use_data | use_4k_data | is_mask | ignored | 7u)) {
             cpu.fault("mach_make_memory_entry_64 permission " + std::to_string(permission) +
                       " is not implemented", cpu.pc() - 4, offset);
             return false;
@@ -1071,6 +1547,61 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
         cpu.fault("task_get_special_port selector " + std::to_string(which) + " is not implemented",
                   cpu.pc() - 4, 0);
         return false;
+    }
+
+    if (port->kind == PortKind::Task && id == 3433) {
+        // mach/task.defs task_get_state, 21D61 libsystem_kernel 0x1cf56bb6c:
+        // flavor and CountInOut. kern/task.c checks active before flavor.
+        if (req.size() != 40 || (get<uint32_t>(req, 0) & 0x80000000u)) {
+            discard_request_ports();
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto task = domain_->live_tasks.find(uint32_t(port->object));
+        if (task == domain_->live_tasks.end() || task->second->exiting) m.begin(KERN_FAILURE);
+        else if (get<uint32_t>(req, 32) != 15 || get<uint32_t>(req, 36) != 130) m.begin(KERN_INVALID_ARGUMENT);
+        else {
+            // arm64/machine_task.c machine_task_get_state: LP64 accepts only
+            // ARM_DEBUG_STATE64 with exact count. task_debug is NULL until
+            // task_set_state (still unsupported); XNU zeroes all 65 uint64_t.
+            m.begin(KERN_SUCCESS);
+            m.push(130u);
+            m.push(std::array<uint32_t, 130>{});
+        }
+        return true;
+    }
+    if (port->kind == PortKind::Task && id == 3421) {
+        // xnu-10002.81.5 mach/task.defs + mach_types.defs: task_policy_get,
+        // CountInOut array[*:16] followed by the inout boolean get_default.
+        if (req.size() != 44 || (get<uint32_t>(req, 0) & 0x80000000u)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto flavor = get<uint32_t>(req, 32);
+        const auto count = std::min<uint32_t>(get<uint32_t>(req, 36), 16);
+        const auto defaults = get<uint32_t>(req, 40);
+        const auto found = domain_->live_tasks.find(uint32_t(port->object));
+        if (found == domain_->live_tasks.end() || found->second->exiting) {
+            m.begin(KERN_INVALID_ARGUMENT);
+            return true;
+        }
+        auto& task = *found->second;
+        const auto* control = task.kernel.entry(task.kernel.task_port_);
+        if (!control || control->port != port) { m.begin(KERN_INVALID_ARGUMENT); return true; }
+        // kern/task_policy.c and mach/task_policy.h: TASK_CATEGORY_POLICY (1)
+        // leaves count and get_default unchanged. Only the presented app has
+        // an assigned role (TASK_FOREGROUND_APPLICATION); default is TASK_UNSPECIFIED.
+        if (flavor != 1) {
+            cpu.fault("task_policy_get flavor " + std::to_string(flavor) + " is not implemented", cpu.pc()-4, 0);
+            return false;
+        }
+        if (!count) { m.begin(KERN_INVALID_ARGUMENT); return true; }
+        m.begin(KERN_SUCCESS);
+        m.push<uint32_t>(count);
+        m.push<uint32_t>(!defaults && task.foreground_application ? 1 : 0);
+        for (uint32_t i = 1; i < count; ++i) m.push<uint32_t>(0);
+        m.push<uint32_t>(defaults);
+        return true;
     }
 
     if (port->kind == PortKind::Task && id == 3410) {
@@ -1191,7 +1722,7 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
                                rev2 = rev3 - 42, rev1 = rev2 - 4, rev0 = rev1 - 2;
             const auto it = domain_->live_tasks.find(uint32_t(port->object));
             if (it == domain_->live_tasks.end()) { m.begin(KERN_INVALID_ARGUMENT); return true; }
-            const Process& task = *it->second;
+            Process& task = *it->second;
             uint32_t want = std::min(count, rev6);
             if (cpu.proc.executable_platform == 2 && cpu.proc.executable_sdk) {
                 const auto sdk = cpu.proc.executable_sdk >> 16;
@@ -1209,7 +1740,8 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
                 m.begin(KERN_FAILURE);
                 return true;
             }
-            const uint64_t footprint = internal - std::min(internal, surfaces.mapped_pixel_bytes) + surfaces.footprint_bytes;
+            const uint64_t footprint = surfaces.task_footprint(internal);
+            if (want >= rev1) task.observe_footprint(footprint);
             std::vector<uint8_t> info(rev6 * 4, 0);
             auto at = [&](size_t offset, auto value) { std::memcpy(info.data() + offset, &value, sizeof value); };
             at(0, virtual_size);
@@ -1232,8 +1764,8 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
                 // task_info.h rev3 exports network, media, graphics and neural.
                 for (size_t tag = 2; tag <= 5; ++tag) {
                     const size_t offset = 208 + (tag - 2) * 32;
-                    at(offset, surfaces.nonvolatile[tag]);
-                    at(offset + 16, surfaces.other[tag]);
+                    at(offset, surfaces.nonvolatile[tag] + pages.tagged_footprint[tag]);
+                    at(offset + 16, surfaces.other[tag] + pages.tagged_nofootprint[tag]);
                 }
             }
             uint32_t filled = rev0;
@@ -1243,7 +1775,7 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
                 at(160, uint64_t(task.map_limit()));
                 filled = rev2;
             }
-            if (want >= rev3) { at(168, int64_t(footprint)); filled = rev3; } // current, as for resident_size_peak
+            if (want >= rev3) { at(168, int64_t(task.peak_footprint)); filled = rev3; }
             if (want >= rev4) {
                 at(336, usage.available_memory());
                 filled = rev4;
@@ -1447,6 +1979,24 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
         m.begin(KERN_SUCCESS);
         return true;
     }
+    if (port->kind == PortKind::Host && id == 201) {
+        // mach/mach_host.defs host_kernel_version: kernel_version_t is
+        // c_string[*:512]. 21D61 libsystem_kernel 0x1cf560408..440 checks
+        // the count at +40 and rounded payload length after +44.
+        if (req.size() != 24 || (get<uint32_t>(req, 0) & 0x80000000u)) {
+            discard_request_ports();
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        static_assert(sizeof kKernelVersion <= 512);
+        m.begin(KERN_SUCCESS);
+        m.push(0u);
+        m.push(uint32_t(sizeof kKernelVersion));
+        const auto at = m.reply.size();
+        m.reply.resize(at + ((sizeof kKernelVersion + 3) & ~size_t(3)));
+        std::memcpy(m.reply.data() + at, kKernelVersion, sizeof kKernelVersion);
+        return true;
+    }
     if (port->kind == PortKind::Host && id == 200) {  // host_info(host, flavor, host_info_out[], *count)
         const int32_t flavor = get<int32_t>(req, 32);
         const uint32_t count = get<uint32_t>(req, 36);
@@ -1467,6 +2017,11 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
             break;
         case 5:  // HOST_PRIORITY_INFO: kernel system server user depress idle minimum maximum
             out = {95, 81, 63, 31, 0, 0, 0, 127};
+            break;
+        case 11: // HOST_CAN_HAS_DEBUGGER: pexpert/arm/pe_init.c PE_i_can_has_debugger
+            // returns debug_enabled, false on a production-fused device booted
+            // without a debug boot-arg (kern.bootargs is empty here).
+            out = {0};
             break;
         case 12: // xnu-10002.81.5 kern/host.c HOST_PREFERRED_USER_ARCH
             // iPhone uses the boot processor's slot_type and slot_subtype.
@@ -1505,6 +2060,29 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
                       " options " + std::to_string(options), cpu.pc() - 4, 0);
             return false;
         }
+        if (domain_->device_tree) {
+            // IORegistryIterator::iterateOver(plane, options) starts at the
+            // registry root, whose one child in this plane is the device tree
+            // root. Flat: that child; kIORegistryIterateRecursively (1):
+            // getNextObjectRecursive, preorder; kIORegistryIterateParents (2):
+            // the root has no parents.
+            if (options & ~3u) {
+                cpu.fault("io_registry_create_iterator options " + std::to_string(options), cpu.pc() - 4, 0);
+                return false;
+            }
+            auto iterator = std::make_shared<Port>();
+            iterator->kind = PortKind::IOIterator;
+            if (!(options & 2)) {
+                auto walk = [&](auto& self, const DeviceTreeEntry& entry) -> void {
+                    iterator->io_registry_walk.push_back(&entry);
+                    if (options & 1)
+                        for (const auto& child : entry.children) self(self, *child);
+                };
+                walk(walk, domain_->device_tree->root());
+            }
+            m.port_reply(copyout_send_right(iterator, 17));
+            return true;
+        }
         // No firmware device tree was imported at boot. IORegistryIterator::
         // iterateOver rejects a null plane before processing options.
         // IOUserClient.cpp is_io_registry_create_iterator maps NULL to BadArgument.
@@ -1540,16 +2118,63 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
                 return true;
             }
         }
+        if (path.starts_with("IOPower:")) {
+            // IOService::initialize makes the power plane before any driver
+            // starts, so the plane exists; this IOService tree has no power
+            // root domain attached in it (as for kern.willshutdown), and
+            // IORegistryEntry::fromPath returns NULL for a missing child.
+            // IORegisterForSystemPower asks for :/IOPowerConnection/IOPMrootDomain
+            // and returns IO_OBJECT_NULL to its caller without it.
+            if (cpu.proc.opts.trace_kernel) std::fprintf(stderr, "[registry] absent %s\n", path.c_str());
+            m.port_reply(0);
+            return true;
+        }
         if (!path.starts_with("IODeviceTree:")) {
             cpu.fault("io_registry_entry_from_path unsupported plane for " + path, cpu.pc() - 4, 0);
             return false;
         }
         // IODeviceTreeSupport.cpp creates this plane when importing an Apple
-        // device tree. This boot has no device tree. IORegistryEntry::fromPath
-        // returns NULL for a missing plane, and IOUserClient.cpp
-        // is_io_registry_entry_from_path returns success with that null right.
-        if (cpu.proc.opts.trace_kernel) std::fprintf(stderr, "[registry] absent %s\n", path.c_str());
-        m.port_reply(0);
+        // device tree. Without one IORegistryEntry::fromPath returns NULL for
+        // the missing plane; is_io_registry_entry_from_path returns success
+        // with a null right for anything it does not find.
+        const auto* found = domain_->device_tree
+                                ? domain_->device_tree->from_path(std::string_view(path).substr(13)) : nullptr;
+        if (cpu.proc.opts.trace_kernel) std::fprintf(stderr, "[registry] %s %s\n", found ? "found" : "absent", path.c_str());
+        m.port_reply(found ? copyout_send_right(registry_entry_port(*domain_, *found), 17) : 0);
+        return true;
+    }
+    if (port->kind == PortKind::RegistryEntry && (id == 2810 || id == 2849)) {
+        // device.defs io_registry_entry_get_name / _get_name_in_plane. The
+        // reply io_name_t (21D61 IOKit 0x190810908): offset at 36, count
+        // with the NUL at 40 (at most 128), the text at 44 padded to four.
+        const auto& entry = *port->registry_entry;
+        std::string name = entry.global_name;
+        if (id == 2849) {
+            const auto count = get<uint32_t>(req, 36);
+            if ((get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 32) || !count || count > 128 ||
+                req.size() != 40 + ((count + 3) & ~3u) || !std::memchr(req.data() + 40, 0, count)) {
+                m.begin(MIG_BAD_ARGUMENTS);
+                return true;
+            }
+            // getName(plane): the plane's name for the entry; an empty plane
+            // is getName(). Only the device tree root differs, in its plane.
+            const std::string plane(reinterpret_cast<const char*>(req.data() + 40));
+            if (!plane.empty() && plane != "IODeviceTree") {
+                cpu.fault("io_registry_entry_get_name_in_plane " + plane, cpu.pc() - 4, 0);
+                return false;
+            }
+            if (!plane.empty()) name = entry.name;
+        } else if (req.size() != 24 || (get<uint32_t>(req, 0) & 0x80000000u)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        if (name.size() > 127) name.resize(127); // strncpy into io_name_t
+        m.begin(KERN_SUCCESS);
+        m.push<uint32_t>(0);
+        m.push(uint32_t(name.size() + 1));
+        const auto at = m.reply.size();
+        m.reply.resize(at + ((name.size() + 1 + 3) & ~size_t(3)));
+        std::memcpy(m.reply.data() + at, name.data(), name.size());
         return true;
     }
     if (port->kind == PortKind::IOIterator && (id == 2802 || id == 2803)) {
@@ -1557,11 +2182,15 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
         // is_io_iterator_next returns kIOReturnNoDevice when copyNextObject is null.
         if (req.size() != 24 || get<uint32_t>(req, 0) & 0x80000000u) m.begin(MIG_BAD_ARGUMENTS);
         else if (id == 2803) {
-            port->io_iterator_consumed = false;
+            // IOServiceUserNotification::reset does not refill its set.
+            if (!port->io_iterator_notification) port->io_iterator_next = 0;
+            port->io_registry_next = 0;
             m.begin(KERN_SUCCESS);
-        } else if (port->io_iterator_match && !port->io_iterator_consumed) {
-            port->io_iterator_consumed = true;
-            m.port_reply(copyout_send_right(port->io_iterator_match, 17));
+        } else if (port->io_registry_next < port->io_registry_walk.size()) {
+            const auto* next = port->io_registry_walk[port->io_registry_next++];
+            m.port_reply(copyout_send_right(registry_entry_port(*domain_, *next), 17));
+        } else if (port->io_iterator_next < port->io_iterator_matches.size()) {
+            m.port_reply(copyout_send_right(port->io_iterator_matches[port->io_iterator_next++], 17));
         } else m.begin(int32_t(0xe00002c0u));
         return true;
     }
@@ -1578,50 +2207,980 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
         // OSUnserializeXML (also accepts the binary encoding), then requires an
         // OSDictionary. Support the single class predicate from IOServiceMatching.
         constexpr int32_t bad_argument = int32_t(0xe00002c2u), not_found = int32_t(0xe00002f0u); // IOReturn.h
-        const size_t end = 36 + count;
-        if (count < 8) { m.begin(bad_argument); return true; }
-        if (get<uint32_t>(req, 36) != 0xd3 || (get<uint32_t>(req, 40) & 0x7fffffffu) != 0x01000001) {
-            cpu.fault("io_service_get_matching_service_bin unsupported matching serialization", cpu.pc() - 4, 0);
+        std::string fields[2], why;
+        const auto parsed = class_matching(req, 36, 36 + count, fields, why);
+        if (parsed == Matching::bad) { m.begin(bad_argument); return true; }
+        const auto matches = parsed == Matching::unsupported || parsed == Matching::none
+                                 ? std::vector<std::shared_ptr<Port>>{} : matching_services(*domain_, fields[0], fields[1]);
+        // IOService::copyMatchingService: the first of them.
+        const auto match = matches.empty() ? nullptr : matches.front();
+        if (parsed == Matching::unsupported || (parsed == Matching::provider_only && match)) {
+            cpu.fault("io_service_get_matching_service_bin unsupported " + why, cpu.pc() - 4, 0);
             return false;
         }
-        // libkern/c++/OSSerializeBinary.cpp: symbol length includes NUL,
-        // string length excludes it, and the last value closes the dictionary.
-        size_t pos = 44;
-        std::string fields[2];
-        for (unsigned i = 0; i < 2; ++i) {
-            if (pos + 4 > end) { m.begin(bad_argument); return true; }
-            const auto tag = get<uint32_t>(req, pos);
-            pos += 4;
-            const auto type = (tag >> 24) & 0x7f, length = tag & 0xffffff;
-            const auto padded = (length + 3) & ~3u;
-            if (padded > end - pos) { m.begin(bad_argument); return true; }
-            if ((type != 8 && type != 9) || (tag >> 31) != i) {
-                cpu.fault("io_service_get_matching_service_bin unsupported matching tag " + std::to_string(tag), cpu.pc() - 4, 0);
-                return false;
-            }
-            if (type == 8 && (!length || req[pos + length - 1])) { m.begin(bad_argument); return true; }
-            fields[i].assign(reinterpret_cast<const char*>(req.data() + pos), length - unsigned(type == 8));
-            pos += padded;
-        }
-        // iokit/Kernel/IOService.cpp::serviceMatching / nameMatching.
-        if (pos != end || (fields[0] != "IOProviderClass" && fields[0] != "IONameMatch")) {
-            cpu.fault("io_service_get_matching_service_bin unsupported predicate " + fields[0], cpu.pc() - 4, 0);
-            return false;
-        }
-        auto match = resource_child(*domain_, fields[1]);
-        if (cpu.proc.opts.trace_kernel) std::fprintf(stderr, "[registry] %s %s %s\n", match ? "found" : "absent", fields[0].c_str(), fields[1].c_str());
+        if (cpu.proc.opts.trace_kernel)
+            std::fprintf(stderr, "[registry] %s %s %s\n", match ? "found" : "absent",
+                         parsed == Matching::none ? why.c_str() : fields[0].c_str(), fields[1].c_str());
         if (id == 2881) {
             // IOUserClient.cpp::internal_io_service_get_matching_services
             // wraps IOService::getMatchingServices in a new IOUserIterator.
             auto iterator = std::make_shared<Port>();
             iterator->kind = PortKind::IOIterator;
-            iterator->io_iterator_match = match;
+            iterator->io_iterator_matches = matches;
             m.port_reply(copyout_send_right(iterator, 17 /* MACH_MSG_TYPE_PORT_SEND */));
         } else if (match) m.port_reply(copyout_send_right(match, 17));
         else m.begin(not_found);
         return true;
     }
+    if ((port->kind == PortKind::IOAccelerator || port->kind == PortKind::RegistryEntry) && id == 2889) {
+        // xnu-10002.81.5 device/device.defs io_registry_entry_get_property_bin_buf.
+        // 21D61 IOKit 0x19081057c: plane offset/count at 32/36 and padded text
+        // at 40, then the property name the same way, options (u32), buf and
+        // bufsize (u64, 4-byte packed); 0x44 bytes plus both padded strings.
+        const auto plane_count = get<uint32_t>(req, 36);
+        const size_t name_at = 40 + ((size_t(plane_count) + 3) & ~size_t(3));
+        const auto name_count = get<uint32_t>(req, name_at + 4);
+        const size_t tail = name_at + 8 + ((size_t(name_count) + 3) & ~size_t(3));
+        if ((get<uint32_t>(req, 0) & 0x80000000u) || !plane_count || plane_count > 128 || !name_count ||
+            name_count > 128 || req.size() != tail + 20 || get<uint32_t>(req, 32) || get<uint32_t>(req, name_at) ||
+            !std::memchr(req.data() + 40, 0, plane_count) || !std::memchr(req.data() + name_at + 8, 0, name_count)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const std::string plane(reinterpret_cast<const char*>(req.data() + 40));
+        const std::string key(reinterpret_cast<const char*>(req.data() + name_at + 8));
+        const auto options = get<uint32_t>(req, tail);
+        const auto buffer = get<uint64_t>(req, tail + 4);
+        const auto capacity = get<uint64_t>(req, tail + 12);
+        std::vector<uint8_t> serialized;
+        if (port->kind == PortKind::RegistryEntry && key == "IORegistryEntryPropertyKeys") {
+            // gIORegistryEntryPropertyKeysKey: the keys, whatever the options.
+            serialized = serialize_registry_keys(*port->registry_entry);
+        } else if (port->kind == PortKind::RegistryEntry) {
+            std::string unsupported;
+            const auto* property = registry_property(*port->registry_entry, plane, key, options, unsupported);
+            if (!unsupported.empty()) {
+                cpu.fault("IODeviceTree entry " + port->registry_entry->name + ": " + unsupported, cpu.pc() - 4, 0);
+                return false;
+            }
+            if (cpu.proc.opts.trace_kernel)
+                std::fprintf(stderr, "[registry] %s property %s plane '%s' options %u: %s\n",
+                             port->registry_entry->name.c_str(), key.c_str(), plane.c_str(), options,
+                             property ? "found" : "absent");
+            if (!property) {
+                m.begin(int32_t(0xe00002f0u)); // kIOReturnNotFound
+                return true;
+            }
+            serialized = serialize_registry_value(*property);
+        }
+        // The properties the driver publishes (see accelerator()). IOUserClient.cpp
+        // is_io_registry_entry_get_property_bin_buf serializes a found value with
+        // OSSerializeBinary: signature 0xd3, then one string object (type 9,
+        // length without NUL, end bit) padded to four bytes.
+        std::string value;
+        if (key == "MetalPluginName") value = "IPAMetal";
+        else if (key == "MetalPluginClassName") value = "IPAMetalDriver";
+        // OpenGL ES renderer. 21D61 libGFXShared gfxInitializeLibrary
+        // (0x1f4b08d18..0x1f4b08e84) reads IOGLESBundleName and
+        // IOGLESMetalBundleName; with only the latter it loads
+        // /System/Library/Extensions/<name>.bundle. AppleMetalGLRenderer, the
+        // renderer on Metal, is the only GLES renderer bundle in 21D61; it
+        // draws through this GPU's Metal driver.
+        else if (key == "IOGLESMetalBundleName") value = "AppleMetalGLRenderer";
+        if (cpu.proc.opts.trace_kernel && serialized.empty())
+            std::fprintf(stderr, "[registry] IOAcceleratorES property %s plane '%s' options %u: %s\n", key.c_str(),
+                         plane.c_str(), options, value.empty() ? "absent" : value.c_str());
+        if (serialized.empty() && value.empty()) {
+            // IORegistryEntry::getProperty(key, plane, options) also searches
+            // parents/children with kIORegistryIterateRecursively; this service
+            // models no other registry entries to search.
+            if (options) {
+                cpu.fault("IOAcceleratorES property search " + key + " with options " + std::to_string(options),
+                          cpu.pc() - 4, 0);
+                return false;
+            }
+            m.begin(int32_t(0xe00002f0u)); // IOReturn.h kIOReturnNotFound
+            return true;
+        }
+        if (serialized.empty()) {
+            serialized.resize(8 + ((value.size() + 3) & ~size_t(3)));
+            const uint32_t header[2] = {0xd3, 0x80000000u | 0x09000000u | uint32_t(value.size())};
+            std::memcpy(serialized.data(), header, sizeof header);
+            std::memcpy(serialized.data() + 8, value.data(), value.size());
+        }
+        return bin_buf_reply(serialized, buffer, capacity);
+    }
+    if (port->kind == PortKind::RegistryEntry && id == 2812) {
+        // device.defs io_registry_entry_get_property_bytes (IOKit's
+        // IORegistryEntryGetProperty): the property name, a variable io_name_t
+        // (offset and count at 32/36, text at 40), then the caller's buffer
+        // size, which the MIG server takes up to io_struct_inband_t's 4096.
+        // IOUserClient.cpp: the entry's own property (no search), absent is
+        // kIOReturnNoResources. OSData gives its bytes and an OSString its
+        // text with the NUL (OSBoolean and OSNumber do not occur in this
+        // plane's tables); a buffer too small is kIOReturnIPCError. The
+        // reply is the count and the bytes padded to four.
+        const auto count = get<uint32_t>(req, 36);
+        const size_t tail = 40 + ((size_t(count) + 3) & ~size_t(3));
+        if ((get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 32) || !count || count > 128 ||
+            req.size() != tail + 4 || !std::memchr(req.data() + 40, 0, count)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const std::string key(reinterpret_cast<const char*>(req.data() + 40));
+        if (key == "IORegistryEntryPropertyKeys") {
+            cpu.fault("io_registry_entry_get_property_bytes of the property keys", cpu.pc() - 4, 0);
+            return false;
+        }
+        const auto capacity = std::min<uint32_t>(get<uint32_t>(req, tail), 4096);
+        const auto* property = port->registry_entry->property(key);
+        if (cpu.proc.opts.trace_kernel)
+            std::fprintf(stderr, "[registry] %s property bytes %s: %s\n", port->registry_entry->name.c_str(), key.c_str(),
+                         property ? "found" : "absent");
+        if (!property) { m.begin(int32_t(0xe00002beu)); return true; } // kIOReturnNoResources
+        const size_t length = property->value.size() + (property->symbol ? 1 : 0);
+        if (capacity < length) { m.begin(int32_t(0xe00002bfu)); return true; } // kIOReturnIPCError
+        m.begin(KERN_SUCCESS);
+        m.push<uint32_t>(uint32_t(length));
+        m.reply.insert(m.reply.end(), property->value.begin(), property->value.end());
+        m.reply.resize(m.reply.size() + (property->symbol ? 1 : 0) + ((4 - length % 4) % 4), 0);
+        return true;
+    }
+    if (port->kind == PortKind::MobileFramebuffer && id == 2814) {
+        // device.defs io_registry_entry_get_parent_iterator, laid out as
+        // get_child_iterator below. In the IOService plane the driver's one
+        // parent is its provider: the AppleARMIODevice nub, which is the
+        // device tree's entry itself (IOService::init(from, gIODTPlane)
+        // takes the entry's place and its property table).
+        const auto count = get<uint32_t>(req, 36);
+        if ((get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 32) || !count || count > 128 ||
+            req.size() != 40 + ((count + 3) & ~3u) || !std::memchr(req.data() + 40, 0, count)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const std::string plane(reinterpret_cast<const char*>(req.data() + 40));
+        if (plane != "IOService") {
+            cpu.fault("AppleCLCD2 io_registry_entry_get_parent_iterator in plane " + plane, cpu.pc() - 4, 0);
+            return false;
+        }
+        auto iterator = std::make_shared<Port>();
+        iterator->kind = PortKind::IOIterator;
+        iterator->io_registry_walk.push_back(port->registry_entry);
+        m.port_reply(copyout_send_right(iterator, 17));
+        return true;
+    }
+    if (port->kind == PortKind::RegistryEntry && id == 2813) {
+        // device.defs io_registry_entry_get_child_iterator: the plane, a
+        // variable io_name_t (offset and count at 32/36, text at 40).
+        // IOUserClient.cpp: IORegistryEntry::getChildIterator gives the
+        // entry's children in that plane in the order they were attached
+        // (IODeviceTreeAlloc: the tree's order), an empty iterator for an
+        // entry without any. On the phone most of these nodes are in the
+        // IOService plane too, which is not modelled here.
+        const auto count = get<uint32_t>(req, 36);
+        if ((get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 32) || !count || count > 128 ||
+            req.size() != 40 + ((count + 3) & ~3u) || !std::memchr(req.data() + 40, 0, count)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const std::string plane(reinterpret_cast<const char*>(req.data() + 40));
+        if (plane != "IODeviceTree") {
+            cpu.fault("io_registry_entry_get_child_iterator in plane " + plane, cpu.pc() - 4, 0);
+            return false;
+        }
+        auto iterator = std::make_shared<Port>();
+        iterator->kind = PortKind::IOIterator;
+        for (const auto& child : port->registry_entry->children) iterator->io_registry_walk.push_back(child.get());
+        m.port_reply(copyout_send_right(iterator, 17));
+        return true;
+    }
+    if (port->kind == PortKind::RegistryEntry && id == 2888) {        // device.defs io_registry_entry_get_properties_bin_buf: buf and
+        // bufsize (u64) after the NDR record. IOUserClient.cpp serializes the
+        // property table (IORegistryEntry::serializeProperties) the same way.
+        if (req.size() != 48 || (get<uint32_t>(req, 0) & 0x80000000u)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        if (cpu.proc.opts.trace_kernel)
+            std::fprintf(stderr, "[registry] %s properties\n", port->registry_entry->name.c_str());
+        return bin_buf_reply(serialize_registry_table(*port->registry_entry), get<uint64_t>(req, 32),
+                             get<uint64_t>(req, 40));
+    }
+    if (port->kind == PortKind::MainDevice && id == 2884) {
+        // xnu-10002.81.5 device/device.defs io_service_add_notification_bin_64.
+        // 21D61 IOKit 0x1908259f4..0x190825bd8: wake port descriptor at 28,
+        // io_name_t offset/count at 48/52 and text at 56, then the padded
+        // io_struct_inband_t (count first) and io_async_ref64_t (count, <= 8).
+        constexpr int32_t bad_argument = int32_t(0xe00002c2u);
+        const auto name_count = get<uint32_t>(req, 52);
+        if (!(get<uint32_t>(req, 0) & 0x80000000u) || req.size() < 64 || get<uint32_t>(req, 24) != 1 ||
+            req[38] != 17 || req[39] || get<uint32_t>(req, 48) || !name_count || name_count > 128 ||
+            req.size() < 64 + ((name_count + 3) & ~3u) || !std::memchr(req.data() + 56, 0, name_count)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const size_t matching_at = 56 + ((name_count + 3) & ~3u);
+        const auto matching_count = get<uint32_t>(req, matching_at);
+        const size_t refs_at = matching_at + 4 + ((size_t(matching_count) + 3) & ~size_t(3));
+        if (matching_count > 4096 || refs_at + 4 > req.size() || get<uint32_t>(req, refs_at) > 8 ||
+            req.size() != refs_at + 4 + 8 * size_t(get<uint32_t>(req, refs_at))) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        // The notification object holds the send right made from wake_port.
+        const auto wake_name = get<uint32_t>(req, 28);
+        const auto* wake_entry = entry(wake_name);
+        auto wake = wake_entry ? wake_entry->port : nullptr;
+        if (wake) port_deallocate(task_port_, wake_name);
+        // IOUserClient.cpp internal_io_service_add_notification: the
+        // dictionary must unserialize before the type is classified.
+        std::string fields[2], why;
+        const auto parsed = class_matching(req, matching_at + 4, matching_at + 4 + matching_count, fields, why);
+        if (parsed == Matching::bad) { m.begin(bad_argument); return true; }
+        if (parsed == Matching::unsupported ||
+            (parsed == Matching::provider_only && !matching_services(*domain_, fields[0], fields[1]).empty())) {
+            if (cpu.proc.opts.trace_kernel) std::fprintf(stderr, "[registry] notification %s\n", why.c_str());
+            cpu.fault("io_service_add_notification_bin_64 unsupported " + why, cpu.pc() - 4, 0);
+            return false;
+        }
+        const std::string type(reinterpret_cast<const char*>(req.data() + 56));
+        const bool arrival = type == "IOServicePublish" || type == "IOServiceFirstPublish" ||
+                             type == "IOServiceMatched" || type == "IOServiceFirstMatch";
+        if (!arrival && type != "IOServiceTerminate") {
+            cpu.fault("io_service_add_notification_bin_64 unsupported type " + type, cpu.pc() - 4, 0);
+            return false;
+        }
+        // IOService::addMatchingNotification hands registered/matched services
+        // that already exist to IOServiceUserNotification::handler. The
+        // notification is not armed until the client drains its set, so this
+        // initial batch sends no ping. The registry here is fixed at boot: no
+        // service publishes or terminates later, so wake_port is never sent to.
+        auto notification = std::make_shared<Port>();
+        notification->kind = PortKind::IOIterator;
+        notification->io_notification_wake = wake;
+        notification->io_iterator_notification = true;
+        if (arrival && parsed != Matching::none)
+            notification->io_iterator_matches = matching_services(*domain_, fields[0], fields[1]);
+        if (cpu.proc.opts.trace_kernel)
+            std::fprintf(stderr, "[registry] notification %s %s %s: %s\n", type.c_str(),
+                         parsed == Matching::none ? why.c_str() : fields[0].c_str(), fields[1].c_str(),
+                         notification->io_iterator_matches.empty() ? "no existing match" : "existing match");
+        m.port_reply(copyout_send_right(notification, 17));
+        return true;
+    }
 #if defined(_WIN32)
+    if ((port->kind == PortKind::IOAudio2Device || port->kind == PortKind::MobileFramebuffer) && id == 2801) {
+        // device.defs io_object_conforms_to. 21D61 IOKit 0x190824d70: the
+        // class name's offset and count at 32/36 and its padded text at 40;
+        // the reply is the result and a boolean.
+        const auto count = get<uint32_t>(req, 36);
+        if ((get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 32) || !count || count > 128 ||
+            req.size() != 40 + ((size_t(count) + 3) & ~size_t(3)) || !std::memchr(req.data() + 40, 0, count)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        // OSMetaClassBase::metaCast by name over the class chain.
+        const std::string name(reinterpret_cast<const char*>(req.data() + 40));
+        bool conforms = false;
+        if (port->kind == PortKind::IOAudio2Device)
+            for (const char* base : {"IOAudio2Device", "IOService", "IORegistryEntry", "OSObject"}) conforms |= name == base;
+        else
+            for (const char* base : {"AppleCLCD2", "UnifiedPipeline2", "IOMobileFramebufferAP", "IOMobileFramebufferService",
+                                     "IOMobileFramebuffer", "IOService", "IORegistryEntry", "OSObject"})
+                conforms |= name == base;
+        m.begin(KERN_SUCCESS);
+        m.push<uint32_t>(conforms);
+        return true;
+    }
+    if (port->kind == PortKind::MobileFramebuffer && id == 2889) {
+        // io_registry_entry_get_property_bin_buf, laid out as below. On these
+        // devices the display pipe runs in the DCP coprocessor and most of the
+        // service's properties come back from its firmware (not among the
+        // references; GainMapVersion, for one, is not a string of the kernel
+        // cache). What the service publishes was therefore read from a 21D61
+        // iPhone16,2 (`.build/references/device-21D61/iomfb-properties.txt`,
+        // taken with scripts/dev/iomfb_dump.c): the lists below are the names
+        // each service had (disp0 208, dispext0 117), without their values,
+        // some of which identify the panel. A name not in the list is absent;
+        // one in it stops unless its value is modelled here:
+        //   external        dispext0 only, true (AppleCLCD2 start
+        //                   0xfffffff02902aa74..aadc copies it from the node).
+        //   GainMapVersion  disp0 only, 0.
+        //   IOMFBDisplayRefresh  the device's values. Intervals are 32.32
+        //                   fixed-point seconds (35794257 is 1/120 s), the
+        //                   MachTime forms 24 MHz ticks; disp0 also has the
+        //                   always-on display (AOD...) set, whose maximum
+        //                   interval reads 343597: one second and a little,
+        //                   wrapped at 32 bits. The kernel's own builder
+        //                   (IOMobileFramebufferLegacy::setDisplayRefresh-
+        //                   Properties 0xfffffff029bb5b04) makes 64-bit
+        //                   OSNumbers; these are serialized with the smallest
+        //                   width that holds them, as for every number here.
+        // The whole table (2888) still stops. The lists are a snapshot of one
+        // running device: properties that come and go with display state may
+        // differ, and one set from user space would show too.
+        const auto plane_count = get<uint32_t>(req, 36);
+        const size_t name_at = 40 + ((size_t(plane_count) + 3) & ~size_t(3));
+        const auto name_count = name_at + 8 <= req.size() ? get<uint32_t>(req, name_at + 4) : 0;
+        const size_t tail = name_at + 8 + ((size_t(name_count) + 3) & ~size_t(3));
+        if ((get<uint32_t>(req, 0) & 0x80000000u) || !plane_count || plane_count > 128 || !name_count ||
+            name_count > 128 || req.size() != tail + 20 || get<uint32_t>(req, 32) || get<uint32_t>(req, name_at) ||
+            !std::memchr(req.data() + 40, 0, plane_count) || !std::memchr(req.data() + name_at + 8, 0, name_count)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const std::string key(reinterpret_cast<const char*>(req.data() + name_at + 8));
+        const auto options = get<uint32_t>(req, tail);
+        const bool external = port->registry_entry->property("external") != nullptr;
+        static const std::string_view internal_names[] = {
+            "ACSSColorChannelCount", "ACSSConfigVersion", "ACSSRegionCount", "ACSSSensorChannelCount", "ACSSSumsPrecision",
+            "ACSSSupported", "ACSSTapPoint", "ADCLLoadAll", "ADP is generic pipe", "ALSSChannelCount",
+            "ALSSRGBCoeffsPrecision", "ALSSSumsPrecision", "ALSSSupported", "ALSSWindowCount", "AODFixedRR",
+            "AODWaitForWalkdown", "AOTEnable", "AOTEnableOffTimestamp", "AOTEnableOnTimestamp", "APTDefaultGrayValue",
+            "APTDevice", "APTEnableCA", "APTEnableCDFD", "APTEnableConfigExpired", "APTEnableDefaultGray",
+            "APTEnableEvents", "APTEnableLogs", "APTEnablePRC", "APTEventsMask", "APTFixedRR", "APTLimitRefreshRate",
+            "APTPDCBrightness", "APTPDCEnable", "APTPDCEnablePM", "APTPDCEnableRepeat", "APTPDCTemperature",
+            "APTPanicOnChargeOOB", "APTPanicOnChargeParity", "APTPanicOnStuckPolarity", "APTResetCA", "AmbientBrightness",
+            "BICSPixelCaptureLocation", "BLNitsCap", "BacklightMatching", "BlendOutputCSCMethod",
+            "BlendPixelCaptureLocation", "Brightness_Scale", "CCPixelCaptureLocation", "CECorrectionFactor",
+            "CFBundleIdentifier", "CFBundleIdentifierKernel", "CMDegammaMethod", "CMPixelCaptureLocation",
+            "CalCLutPixelCaptureLocation", "ChargeValuesPublish", "ChargeValuesReset", "ColorElements", "DebugUInt32",
+            "DisableDisplayOptimize", "DisableTempComp", "DispPerfState", "DisplayAttributes", "DisplayClock",
+            "DisplayPipePlaneBaseAlignment", "DisplayPipeStrideRequirements", "FFR_raw_high_index", "FFR_raw_index",
+            "FFR_table_index", "FrameInfoForRepeats", "GP0PixelCaptureLocation", "GP1PixelCaptureLocation", "GPBandwidth",
+            "GainMapVersion", "IOClass", "IOFunctionParent000000B6", "IOGeneralInterest", "IOMFB Debug Info",
+            "IOMFBBICSType", "IOMFBBrightnessCompensationEnable", "IOMFBBrightnessLevel", "IOMFBBrightnessLevelIDAC",
+            "IOMFBBrightnessLevelMA", "IOMFBContrastEnhancerStrength", "IOMFBDigitalDimmingLevel", "IOMFBDisplayRefresh",
+            "IOMFBHGODLocation", "IOMFBMaxSrcPixels", "IOMFBNumLayers", "IOMFBScalingLimits", "IOMFBStatsTapPoint",
+            "IOMFBSupports2DBL", "IOMFBSupportsGPLite", "IOMFBSupportsXFlip", "IOMFBSupportsYFlip",
+            "IOMFBTemperatureCompensationEnable", "IOMFBTestBacklightDimValue", "IOMFB_KTRACE_API_VERSION",
+            "IOMatchCategory", "IOMatchedAtBoot", "IONameMatch", "IONameMatched", "IOPersonalityPublisher",
+            "IOPowerManagement", "IOProbeScore", "IOProviderClass", "IdleCachingMethod", "IdleState",
+            "InitialPanelTemperature", "M3TimingParameters", "MaxVideoSrcDownscalingWidth", "NormalModeActive",
+            "NormalModeEnable", "PCC0DBLCEnable", "PCC0DBLCTrinityEnable", "PCC2DEnable", "PCCCabalEnable", "PCCEnable",
+            "PCCEnableLogs", "PCCStabilityThreshold", "PCCStabilityThresholdAOT", "PDCAlwaysOnNits",
+            "PDCContentSwitchCount", "PDCCutoffLux", "PDCDataVersion", "PDCEntryTime", "PDCExitCount", "PDCExitTime",
+            "PDCSaveLongFrames", "PDCSaveRepeatUnstablePCC", "PDCSettleCount", "PRCBinningDebugEnable", "PanelLayout",
+            "Panel_ID", "PixelCaptureBlockMask", "PixelCaptureConfig", "PixelClock", "PreferredTimingElements",
+            "ProxScanPlan", "ProxScanPosition", "QMSVRREnableConfig", "QoSDebug", "RTPLCBLNitsCap", "RTPLCBLNitsScaler",
+            "RTPLCEnable", "RTPLCEnableFD", "RTPLCEnableFDBicMult", "RTPLCEnableFixedKnee", "RTPLCEnableNitsCap",
+            "RTPLCEnablePredThreshCross", "RTPLCEnableRT", "RTPLCNitsThresh", "RTPLCPixelCaptureLocation",
+            "RuntimeProperty::frameInfoTraceEnable", "RuntimeProperty::registerTraceEnable", "SPLCSupported",
+            "SupportsAOTPowerSaving", "SystemConsoleMode", "TemperatureStructVersion2D", "TimingElements", "VideoClock",
+            "W40a_Blending_OK", "WPCPixelCaptureLocation", "ammoliteStrength", "bics_mode", "brightnessCorrection",
+            "brightnessCorrectionB", "clockRatio", "color-accuracy-index", "darkBoot", "dcvrr-a", "dcvrr-b", "dcvrr-c",
+            "dcvrr-d", "dcvrr-version-control", "defaultTemperatureCorrectionValue", "disableDBSR",
+            "displayOnContinuousTimestamp", "displayOnTimestamp", "ean-mode-caching", "enable2DTemperatureCorrection",
+            "enableABGDynamicMap", "enableABGMode", "enableAmbientLightSensorStatistics", "enableBICMode",
+            "enableBICUpdates", "enableDBMMode", "enableDarkEnhancer", "enableDefaultTemperatureCorrection",
+            "enableDither", "enableGPAlphaDiv", "enableGPDeringing", "enableGamutMapper", "enableHighGrayOD",
+            "enableLatLeakComp", "enableLinearToPanel", "enablePixelCapture", "enableSBIM",
+            "enableSubPixelLayoutCompensation", "forceEnableACSS", "forcePixelBacklightModulation", "hgodCutoff",
+            "maxAverageBpp", "maxPeakBpp", "overdriveCompCutoff", "requestPixelBacklightModulation",
+            "set0DTempSensorValue", "twilightStrength", "uniformity2D"
+        };
+        static const std::string_view external_names[] = {
+            "ACSSSupported", "ADCLLoadAll", "ADP is generic pipe", "ALSSSupported", "AODFixedRR", "AODWaitForWalkdown",
+            "AOTEnable", "AOTEnableOffTimestamp", "APTDefaultGrayValue", "APTDevice", "APTEnableCA", "APTEnableCDFD",
+            "APTEnableConfigExpired", "APTEnableDefaultGray", "APTEnableEvents", "APTEnableLogs", "APTEnablePRC",
+            "APTEventsMask", "APTFixedRR", "APTLimitRefreshRate", "APTPDCEnable", "APTPDCEnablePM", "APTPanicOnChargeOOB",
+            "APTPanicOnChargeParity", "APTPanicOnStuckPolarity", "APTResetCA", "AmbientBrightness", "BacklightMatching",
+            "BlendOutputCSCMethod", "BlendPixelCaptureLocation", "CFBundleIdentifier", "CFBundleIdentifierKernel",
+            "CMDegammaMethod", "CMPixelCaptureLocation", "ChargeValuesPublish", "ChargeValuesReset", "DebugUInt32",
+            "DisableDisplayOptimize", "DisableTempComp", "DisplayPipePlaneBaseAlignment", "DisplayPipeStrideRequirements",
+            "FFR_table_index", "FrameInfoForRepeats", "GP0PixelCaptureLocation", "GP1PixelCaptureLocation", "GPBandwidth",
+            "IOClass", "IOFunctionParent000000C0", "IOMFB Debug Info", "IOMFBBICSType",
+            "IOMFBBrightnessCompensationEnable", "IOMFBBrightnessLevel", "IOMFBBrightnessLevelIDAC",
+            "IOMFBBrightnessLevelMA", "IOMFBDigitalDimmingLevel", "IOMFBDisplayRefresh", "IOMFBMaxSrcPixels",
+            "IOMFBNumLayers", "IOMFBScalingLimits", "IOMFBStatsTapPoint", "IOMFBSupports2DBL", "IOMFBSupportsGPLite",
+            "IOMFBSupportsXFlip", "IOMFBSupportsYFlip", "IOMFBTemperatureCompensationEnable", "IOMFB_KTRACE_API_VERSION",
+            "IOMatchCategory", "IOMatchedAtBoot", "IONameMatch", "IONameMatched", "IOPersonalityPublisher",
+            "IOPowerManagement", "IOProbeScore", "IOProviderClass", "IdleCachingMethod", "IdleState", "M3TimingParameters",
+            "NormalModeActive", "NormalModeEnable", "PCCEnableLogs", "PDCSaveLongFrames", "PDCSaveRepeatUnstablePCC",
+            "PDCSettleCount", "PanelLayout", "Panel_ID", "PixelCaptureBlockMask", "PixelCaptureConfig", "ProxScanPlan",
+            "ProxScanPosition", "QMSVRREnableConfig", "QoSDebug", "RuntimeProperty::frameInfoTraceEnable",
+            "RuntimeProperty::registerTraceEnable", "SPLCSupported", "SupportsAOTPowerSaving", "SystemConsoleMode",
+            "TemperatureStructVersion2D", "W40a_Blending_OK", "bics_mode", "brightnessCorrection", "brightnessCorrectionB",
+            "clockRatio", "color-accuracy-index", "darkBoot", "defaultTemperatureCorrectionValue",
+            "enable2DTemperatureCorrection", "enableDefaultTemperatureCorrection", "enableDither", "enableGPAlphaDiv",
+            "enableGPDeringing", "enableLinearToPanel", "enablePixelCapture", "external", "maxAverageBpp", "maxPeakBpp",
+            "set0DTempSensorValue", "uniformity2D"
+        };
+        const bool published = external ? std::find(std::begin(external_names), std::end(external_names), key) != std::end(external_names)
+                                         : std::find(std::begin(internal_names), std::end(internal_names), key) != std::end(internal_names);
+        std::optional<CfValue> value;
+        if (key == "external" && external) value = CfValue::flag(true);
+        else if (key == "GainMapVersion" && !external) value = CfValue::number(0);
+        else if (key == "IOMFBDisplayRefresh") {
+            auto refresh = CfValue::dictionary();
+            auto put = [&](const char* name, int64_t number) { refresh.set(name, CfValue::number(number)); };
+            if (!external) {
+                put("AODdisplayMaxRefreshInterval", 343597);
+                put("AODdisplayMaxRefreshIntervalMachTime", 24005280);
+                put("AODdisplayMinRefreshInterval", 71588514);
+                put("AODdisplayMinRefreshIntervalMachTime", 400088);
+                put("AODdisplayRefreshStep", 4167000);
+                put("AODdisplayRefreshStepMachTime", 100022);
+                put("displayMaxRefreshInterval", 429531089);
+                put("displayMaxRefreshIntervalMachTime", 2400528);
+                put("displayMinRefreshInterval", 35794257);
+                put("displayMinRefreshIntervalMachTime", 200044);
+                put("displayRefreshStep", 4167000);
+                put("displayRefreshStepMachTime", 100022);
+            } else {
+                put("displayMaxRefreshInterval", 178956970);
+                put("displayMaxRefreshIntervalMachTime", 999984);
+                put("displayMinRefreshInterval", 71582788);
+                put("displayMinRefreshIntervalMachTime", 399984);
+                put("displayRefreshStep", 0);
+                put("displayRefreshStepMachTime", 0);
+            }
+            value = std::move(refresh);
+        }
+        if (published && !value) {
+            cpu.fault("AppleCLCD2 property " + key + " (published on the device; its value is not modelled)", cpu.pc() - 4, 0);
+            return false;
+        }
+        if (cpu.proc.opts.trace_kernel)
+            std::fprintf(stderr, "[registry] AppleCLCD2 %s property %s options %u: %s\n", port->registry_entry->name.c_str(),
+                         key.c_str(), options, value ? "found" : "absent");
+        if (!value) {
+            if (options) {
+                cpu.fault("AppleCLCD2 property search " + key + " with options " + std::to_string(options), cpu.pc() - 4, 0);
+                return false;
+            }
+            m.begin(int32_t(0xe00002f0u)); // kIOReturnNotFound
+            return true;
+        }
+        std::vector<uint8_t> serialized;
+        encode_osserialize_binary(*value, serialized);
+        return bin_buf_reply(serialized, get<uint64_t>(req, tail + 4), get<uint64_t>(req, tail + 12));
+    }
+    if (port->kind == PortKind::IOAudio2Device && (id == 2888 || id == 2889)) {
+        // io_registry_entry_get_properties_bin_buf and
+        // io_registry_entry_get_property_bin_buf, laid out as for the
+        // IODeviceTree entries above. The table is the device's own
+        // (IOAudio2Device::properties); values are serialized as the kernel
+        // serializes OSDictionary, OSArray, OSString, OSNumber and OSBoolean.
+        const CfValue table = port->io_audio->properties();
+        std::vector<uint8_t> serialized;
+        if (id == 2888) {
+            if (req.size() != 48 || (get<uint32_t>(req, 0) & 0x80000000u)) {
+                m.begin(MIG_BAD_ARGUMENTS);
+                return true;
+            }
+            if (cpu.proc.opts.trace_kernel) std::fprintf(stderr, "[registry] IOAudio2Device properties\n");
+            encode_osserialize_binary(table, serialized);
+            return bin_buf_reply(serialized, get<uint64_t>(req, 32), get<uint64_t>(req, 40));
+        }
+        const auto plane_count = get<uint32_t>(req, 36);
+        const size_t name_at = 40 + ((size_t(plane_count) + 3) & ~size_t(3));
+        const auto name_count = get<uint32_t>(req, name_at + 4);
+        const size_t tail = name_at + 8 + ((size_t(name_count) + 3) & ~size_t(3));
+        if ((get<uint32_t>(req, 0) & 0x80000000u) || !plane_count || plane_count > 128 || !name_count ||
+            name_count > 128 || req.size() != tail + 20 || get<uint32_t>(req, 32) || get<uint32_t>(req, name_at) ||
+            !std::memchr(req.data() + 40, 0, plane_count) || !std::memchr(req.data() + name_at + 8, 0, name_count)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const std::string key(reinterpret_cast<const char*>(req.data() + name_at + 8));
+        const auto options = get<uint32_t>(req, tail);
+        const auto* value = table.find(key);
+        if (cpu.proc.opts.trace_kernel)
+            std::fprintf(stderr, "[registry] IOAudio2Device property %s options %u: %s\n", key.c_str(), options,
+                         value ? "found" : "absent");
+        if (!value) {
+            // A recursive search would go on to the device's parents or
+            // children in a plane; none of them is modelled.
+            if (options) {
+                cpu.fault("IOAudio2Device property search " + key + " with options " + std::to_string(options),
+                          cpu.pc() - 4, 0);
+                return false;
+            }
+            m.begin(int32_t(0xe00002f0u)); // kIOReturnNotFound
+            return true;
+        }
+        encode_osserialize_binary(*value, serialized);
+        return bin_buf_reply(serialized, get<uint64_t>(req, tail + 4), get<uint64_t>(req, tail + 12));
+    }
+    if (port->kind == PortKind::IOAudio2Device && id == 2869) {
+        // device.defs io_service_add_interest_notification_64, laid out as
+        // io_service_add_notification_bin_64 above without the matching
+        // data: wake port descriptor at 28, the interest type's offset and
+        // count at 48/52 and its text at 56, then the io_async_ref64_t count
+        // and words. HALS_IOA2Manager::IOServiceMatchingHandler (21D61
+        // CoreAudio 0x1b90d05d8) asks for IOGeneralInterest, which delivers
+        // IOService::messageClients messages (termination, and the driver's
+        // own). This device stays and sends none, so the wake port is never
+        // sent to; the reply is the IOServiceMessageUserNotification object.
+        const auto name_count = get<uint32_t>(req, 52);
+        const size_t refs_at = 56 + ((size_t(name_count) + 3) & ~size_t(3));
+        if (!(get<uint32_t>(req, 0) & 0x80000000u) || req.size() < 64 || get<uint32_t>(req, 24) != 1 ||
+            req[38] != 17 || req[39] || get<uint32_t>(req, 48) || !name_count || name_count > 128 ||
+            refs_at + 4 > req.size() || !std::memchr(req.data() + 56, 0, name_count) ||
+            get<uint32_t>(req, refs_at) > 8 || req.size() != refs_at + 4 + 8 * size_t(get<uint32_t>(req, refs_at))) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto wake_name = get<uint32_t>(req, 28);
+        const auto* wake_entry = entry(wake_name);
+        auto wake = wake_entry ? wake_entry->port : nullptr;
+        if (wake) port_deallocate(task_port_, wake_name);
+        const std::string type(reinterpret_cast<const char*>(req.data() + 56));
+        if (type != "IOGeneralInterest") {
+            cpu.fault("IOAudio2Device interest notification " + type, cpu.pc() - 4, 0);
+            return false;
+        }
+        auto notification = std::make_shared<Port>();
+        notification->kind = PortKind::IOIterator;
+        notification->io_notification_wake = wake;
+        notification->io_iterator_notification = true;
+        m.port_reply(copyout_send_right(notification, 17));
+        return true;
+    }
+    if (port->kind == PortKind::IOAudio2Device && id == 2828) {
+        // device.defs io_registry_entry_set_properties: the serialized
+        // properties as out-of-line data (descriptor at 28: address, flags
+        // and size), NDR at 44 and the byte count at 52. IOUserClient.cpp
+        // is_io_registry_entry_set_properties: the routine succeeds once the
+        // data is copied in, and the outcome of OSUnserializeXML and
+        // IORegistryEntry::setProperties is the reply's result word.
+        // IOKit's IORegistryEntrySetCFProperties sends the binary form.
+        if (req.size() != 56 || !(get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 24) != 1 || req[39] != 1 ||
+            get<uint32_t>(req, 40) != get<uint32_t>(req, 52)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto address = get<uint64_t>(req, 28);
+        const auto count = get<uint32_t>(req, 52);
+        if (count > 4096u * 1024) { m.begin(int32_t(0xe00002e9u)); return true; } // kIOReturnMessageTooLarge
+        std::vector<uint8_t> data(count);
+        if (!cpu.proc.mem.read(address, data.data(), data.size())) { m.begin(1 /* KERN_INVALID_ADDRESS */); return true; }
+        if (req[36]) { // deallocate: the sender's pages go with the message
+            cpu.fault("io_registry_entry_set_properties with deallocated out-of-line data", cpu.pc() - 4, 0);
+            return false;
+        }
+        CfValue properties;
+        std::string error;
+        int32_t result = 0;
+        if (!decode_osserialize_binary(data.data(), data.size(), properties, error)) {
+            // OSUnserializeXML also takes XML text, which IOKit does not send here.
+            if (data.size() < 4 || data[0] != 0xd3) {
+                cpu.fault("io_registry_entry_set_properties with XML properties", cpu.pc() - 4, 0);
+                return false;
+            }
+            result = int32_t(0xe00002c2u); // kIOReturnBadArgument
+        } else if (properties.type != CfValue::Type::Dictionary) result = int32_t(0xe00002c2u);
+        else
+            for (const auto& [key, value] : properties.entries)
+                if (key.type != CfValue::Type::String || !port->io_audio->set_property(key.string, value)) {
+                    cpu.fault("IOAudio2Device " + port->io_audio->uid() + " set property " + key.describe() + " = " +
+                              value.describe(), cpu.pc() - 4, 0);
+                    return false;
+                }
+        m.begin(KERN_SUCCESS);
+        m.push<int32_t>(result);
+        return true;
+    }
+    if (port->kind == PortKind::MobileFramebuffer && id == 2862) {
+        // io_service_open_extended, laid out as for IOCoreSurfaceRoot below.
+        // AppleCLCD2 inherits IOMobileFramebufferAP::newUserClient (21D61
+        // kernel 0xfffffff029b45354, its vtable slot 0x468): it allocates an
+        // IOMobileFramebufferUserClient whatever the type, then init
+        // (0xfffffff029b86b74), attach and start (0xfffffff029b86d4c); a
+        // failure of one is kIOReturnInternalError. init only records the
+        // task and which of the names in its entitlement
+        // com.apple.private.iomfb.set-block-client-profile it holds; none of
+        // the three refuses a task. (The MAC check of
+        // is_io_service_open_extended is not modelled for any service here.)
+        if (req.size() != 80 || !(get<uint32_t>(req, 0) & 0x80000000u) ||
+            get<uint32_t>(req, 24) != 2 || req[38] != 17 || req[39] || req[51] != 1 ||
+            get<uint32_t>(req, 52) != get<uint32_t>(req, 76)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto task = get<uint32_t>(req, 28);
+        if (task) port_deallocate(task_port_, task);
+        if (task != task_port_) { m.begin(int32_t(0xe00002c2u)); return true; }
+        if (get<uint32_t>(req, 52)) { m.begin(int32_t(0xe00002c7u)); return true; }
+        if (cpu.proc.opts.trace_kernel)
+            std::fprintf(stderr, "[iomfb] %s opened with type %u\n", port->registry_entry->name.c_str(),
+                         get<uint32_t>(req, 64));
+        auto connection = std::make_shared<Port>();
+        connection->kind = PortKind::MobileFramebufferConnection;
+        connection->io_owner_pid = cpu.proc.pid;
+        connection->registry_entry = port->registry_entry;
+        connection->send_rights = 1;
+        m.port_reply(0);
+        answer.rights.push_back({28, connection});
+        m.push<uint64_t>(uint64_t(1) << 32);
+        m.push<int32_t>(KERN_SUCCESS);
+        return true;
+    }
+    if (port->kind == PortKind::MobileFramebufferConnection && id == 2816) {
+        if (req.size() != 24 || get<uint32_t>(req, 0) & 0x80000000u) m.begin(MIG_BAD_ARGUMENTS);
+        else {
+            port->io_connection_closed = true;
+            m.begin(KERN_SUCCESS);
+        }
+        return true;
+    }
+    if (port->kind == PortKind::MobileFramebufferConnection && id == 2865) {
+        // io_connect_method, parsed as for the VideoToolbox client below.
+        // IOMobileFramebufferUserClient::externalMethod (21D61 kernel
+        // 0xfffffff029b89818) has 87 selectors in the table at
+        // 0xfffffff027ccd2d0. None is implemented yet: each stops with its
+        // shape until what the driver does for it has been read.
+        if (req.size() < 84 || get<uint32_t>(req, 0) & 0x80000000u || get<uint32_t>(req, 36) > 16) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto selector = get<uint32_t>(req, 32);
+        const uint32_t scalars = get<uint32_t>(req, 36);
+        size_t at = 40 + 8 * size_t(scalars);
+        const uint32_t inband = at + 4 <= req.size() ? get<uint32_t>(req, at) : UINT32_MAX;
+        if (inband > 4096 || at + 4 + ((size_t(inband) + 3) & ~size_t(3)) + 40 != req.size()) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        at += 4 + ((size_t(inband) + 3) & ~size_t(3));
+        cpu.fault("IOMobileFramebufferUserClient (" + port->registry_entry->name + ") selector " +
+                      std::to_string(selector) + " with " + std::to_string(scalars) + " scalars, " + std::to_string(inband) +
+                      " bytes, " + std::to_string(get<uint32_t>(req, at + 20)) + " scalar and " +
+                      std::to_string(get<uint32_t>(req, at + 16)) + " byte outputs",
+                  cpu.pc() - 4, 0);
+        return false;
+    }
+    if (port->kind == PortKind::IOAudio2Device && id == 2862) {        // io_service_open_extended, laid out as for IOCoreSurfaceRoot below.
+        if (req.size() != 80 || !(get<uint32_t>(req, 0) & 0x80000000u) ||
+            get<uint32_t>(req, 24) != 2 || req[38] != 17 || req[39] || req[51] != 1 ||
+            get<uint32_t>(req, 52) != get<uint32_t>(req, 76)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto task = get<uint32_t>(req, 28);
+        if (task) port_deallocate(task_port_, task);
+        if (task != task_port_) { m.begin(int32_t(0xe00002c2u)); return true; }
+        if (get<uint32_t>(req, 52)) { m.begin(int32_t(0xe00002c7u)); return true; }
+        // HALS_IOA2Device::_OpenConnection (21D61 CoreAudio 0x1b8e5d704) opens type 0.
+        if (const auto type = get<uint32_t>(req, 64)) {
+            cpu.fault("IOAudio2Device connection type " + std::to_string(type), cpu.pc() - 4, 0);
+            return false;
+        }
+        if (const auto kr = port->io_audio->open(cpu.proc.pid, cpu.proc.opts.mute_audio, cpu.proc.opts.trace_kernel)) {
+            m.begin(kr);
+            return true;
+        }
+        auto connection = std::make_shared<Port>();
+        connection->kind = PortKind::IOAudio2Connection;
+        connection->io_owner_pid = cpu.proc.pid;
+        connection->io_audio = port->io_audio;
+        connection->send_rights = 1;
+        m.port_reply(0);
+        answer.rights.push_back({28, connection});
+        m.push<uint64_t>(uint64_t(1) << 32);
+        m.push<int32_t>(KERN_SUCCESS);
+        return true;
+    }
+    if (port->kind == PortKind::IOAudio2Connection && id == 2816) {
+        if (req.size() != 24 || get<uint32_t>(req, 0) & 0x80000000u) m.begin(MIG_BAD_ARGUMENTS);
+        else {
+            if (!port->io_connection_closed) port->io_audio->close(cpu.proc.mem);
+            port->io_connection_closed = true;
+            m.begin(KERN_SUCCESS);
+        }
+        return true;
+    }
+    if (port->kind == PortKind::IOAudio2Connection && id == 2867) {
+        // io_connect_set_notification_port_64, laid out as for the
+        // VideoToolbox client below. The HAL registers its port for the
+        // device's IOAudio2Notification messages (configuration changes);
+        // this device never changes its configuration, so none is sent.
+        if (req.size() != 60 || !(get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 24) != 1 ||
+            req[38] != 17 || req[39]) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto name = get<uint32_t>(req, 28);
+        const auto* wake_entry = entry(name);
+        auto wake = wake_entry ? wake_entry->port : nullptr;
+        if (wake) port_deallocate(task_port_, name);
+        if (port->io_connection_closed) { m.begin(int32_t(0xe00002cdu)); return true; }
+        if (get<uint32_t>(req, 48) != 0) {
+            cpu.fault("IOAudio2Device notification port type " + std::to_string(get<uint32_t>(req, 48)), cpu.pc() - 4, 0);
+            return false;
+        }
+        port->io_notification_wake = std::move(wake);
+        m.begin(KERN_SUCCESS);
+        return true;
+    }
+    if (port->kind == PortKind::IOAudio2Connection && id == 2863) {
+        // device.defs io_connect_map_memory_into_task. 21D61 IOKit
+        // 0x1908939b4: the task's port descriptor at 24 (name at 28; a copied
+        // send right, which arrives as MACH_MSG_TYPE_PORT_SEND), NDR at
+        // 40, memory type at 48, address and size (u64, 4-byte packed) at 52
+        // and 60, flags at 68; the reply is the result, address and size.
+        if (req.size() != 72 || !(get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 24) != 1 ||
+            req[38] != 17 || req[39]) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto task = get<uint32_t>(req, 28);
+        if (task) port_deallocate(task_port_, task);
+        if (task != task_port_) {
+            cpu.fault("IOAudio2Device mapping into another task", cpu.pc() - 4, 0);
+            return false;
+        }
+        if (port->io_connection_closed) { m.begin(int32_t(0xe00002cdu)); return true; }
+        uint64_t address = 0, size = 0;
+        std::string unsupported;
+        const auto kr = port->io_audio->map_memory(cpu.proc.mem, get<uint32_t>(req, 48), get<uint32_t>(req, 68),
+                                                   address, size, unsupported);
+        if (!unsupported.empty()) { cpu.fault(unsupported, cpu.pc() - 4, 0); return false; }
+        m.begin(kr);
+        if (!kr) {
+            m.push<uint64_t>(address);
+            m.push<uint64_t>(size);
+        }
+        return true;
+    }
+    if (port->kind == PortKind::IOAudio2Connection && id == 2864) {
+        // device.defs io_connect_unmap_memory_from_task. 21D61 IOKit: the
+        // task's port descriptor at 24 (name at 28), NDR at 40, the memory
+        // type at 48 and the address (u64, 4-byte packed) at 52.
+        if (req.size() != 60 || !(get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 24) != 1 ||
+            req[38] != 17 || req[39]) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto task = get<uint32_t>(req, 28);
+        if (task) port_deallocate(task_port_, task);
+        if (task != task_port_) {
+            cpu.fault("IOAudio2Device unmapping from another task", cpu.pc() - 4, 0);
+            return false;
+        }
+        if (port->io_connection_closed) { m.begin(int32_t(0xe00002cdu)); return true; }
+        std::string unsupported;
+        const auto kr = port->io_audio->unmap_memory(cpu.proc.mem, get<uint32_t>(req, 48), get<uint64_t>(req, 52), unsupported);
+        if (!unsupported.empty()) { cpu.fault(unsupported, cpu.pc() - 4, 0); return false; }
+        m.begin(kr);
+        return true;
+    }
+    if (port->kind == PortKind::IOAudio2Connection && id == 2865) {
+        // io_connect_method, parsed as for the VideoToolbox client below.
+        if (req.size() < 84 || get<uint32_t>(req, 0) & 0x80000000u || get<uint32_t>(req, 36) > 16) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto selector = get<uint32_t>(req, 32);
+        const uint32_t scalars = get<uint32_t>(req, 36);
+        size_t at = 40 + 8 * size_t(scalars);
+        const uint32_t inband = at + 4 <= req.size() ? get<uint32_t>(req, at) : UINT32_MAX;
+        if (inband > 4096 || at + 4 + ((size_t(inband) + 3) & ~size_t(3)) + 40 != req.size()) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        at += 4 + ((size_t(inband) + 3) & ~size_t(3));
+        const uint64_t ool_in = get<uint64_t>(req, at), ool_in_size = get<uint64_t>(req, at + 8);
+        const uint32_t inband_out = get<uint32_t>(req, at + 16), scalar_out = get<uint32_t>(req, at + 20);
+        const uint64_t ool_out = get<uint64_t>(req, at + 24), ool_out_size = get<uint64_t>(req, at + 32);
+        auto scalar = [&](uint32_t i) { return get<uint64_t>(req, 40 + 8 * size_t(i)); };
+        if (port->io_connection_closed) { m.begin(int32_t(0xe00002cdu)); return true; }
+        auto shape = [&](uint32_t in) {
+            return scalars == in && !inband && !scalar_out && !inband_out && !ool_in && !ool_in_size && !ool_out &&
+                   !ool_out_size;
+        };
+        // The HAL's calls (ioaudio2.h). Which argument counts the driver's
+        // dispatch table accepts for them is not known beyond what the HAL
+        // sends, so any other shape stops here rather than guess an error.
+        std::string unsupported;
+        int32_t kr = 0;
+        if (selector == 0 && shape(0)) kr = port->io_audio->start(unsupported);
+        else if (selector == 1 && shape(0)) kr = port->io_audio->stop();
+        else if (selector == 6 && shape(2)) kr = port->io_audio->set_stream_active(scalar(0), scalar(1), unsupported);
+        else if (selector == 3 && !scalars && inband == 32 && !scalar_out && !inband_out && !ool_in && !ool_in_size &&
+                 !ool_out && !ool_out_size)
+            kr = port->io_audio->perform_config_change(req.data() + 44, unsupported);
+        else unsupported = "IOAudio2DeviceUserClient selector " + std::to_string(selector) + " with " +
+                           std::to_string(scalars) + " scalars, " + std::to_string(inband) + " bytes, " +
+                           std::to_string(scalar_out) + " scalar and " + std::to_string(inband_out) + " byte outputs";
+        if (!unsupported.empty()) { cpu.fault(unsupported, cpu.pc() - 4, 0); return false; }
+        m.begin(kr);
+        if (!kr) {
+            m.push<uint32_t>(0);
+            m.push<uint32_t>(0);
+            m.push<uint64_t>(0);
+        }
+        return true;
+    }
+    if (port->kind == PortKind::VideoToolboxDriver && id == 2862) {        // io_service_open_extended, laid out as for IOCoreSurfaceRoot below.
+        if (req.size() != 80 || !(get<uint32_t>(req, 0) & 0x80000000u) ||
+            get<uint32_t>(req, 24) != 2 || req[38] != 17 || req[39] || req[51] != 1 ||
+            get<uint32_t>(req, 52) != get<uint32_t>(req, 76)) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto task = get<uint32_t>(req, 28);
+        if (task) port_deallocate(task_port_, task);
+        if (task != task_port_) { m.begin(int32_t(0xe00002c2u)); return true; }
+        if (get<uint32_t>(req, 52)) { m.begin(int32_t(0xe00002c7u)); return true; }
+        if (const auto type = get<uint32_t>(req, 64)) {
+            cpu.fault("AppleVideoToolboxParavirtualizationDriver connection type " + std::to_string(type),
+                      cpu.pc() - 4, 0);
+            return false;
+        }
+        auto connection = std::make_shared<Port>();
+        connection->kind = PortKind::VideoToolboxConnection;
+        connection->io_owner_pid = cpu.proc.pid;
+        VideoToolboxConnection::Host host;
+        IpcDomain* domain = domain_.get();
+        host.domain_mutex = &domain->mutex;
+        host.keep_domain = domain_;
+        host.trace = cpu.proc.opts.trace_kernel;
+        const std::weak_ptr<Port> self = connection;
+        // xnu-10002.81.5 IOSharedDataQueue::sendDataAvailableNotification:
+        // a header-only message (COPY_SEND, id 0) sent with a zero timeout,
+        // so it is dropped while the port's queue is full (IODataQueue
+        // allocates its notification port with a queue limit of 1).
+        host.notify = [domain, self] {
+            const auto client = self.lock();
+            const auto target = client ? client->io_notification_wake : nullptr;
+            if (!target || !target->active || target->queue.size() >= target->queue_limit) return;
+            const uint32_t header[] = {17u << 8, 24, 0, 0, 0, 0};
+            MachMessage message;
+            message.bytes.resize(sizeof header);
+            std::memcpy(message.bytes.data(), header, sizeof header);
+            queue_message(*target, std::move(message));
+            if (auto* owner = target->receiver; owner && !owner->process_.exiting && !owner->notify_event_queues())
+                owner->process_.record_fault(Fault{"VideoToolbox data queue notification could not schedule receiver"});
+            domain->changed.notify_all();
+        };
+        host.surface = [domain](uint32_t id) -> std::shared_ptr<SurfaceObject> {
+            for (const auto& weak : domain->surface_objects)
+                if (auto object = weak.lock(); object && object->id == id) return object;
+            return {};
+        };
+        const uint32_t pid = cpu.proc.pid;
+        host.stop = [domain, pid](const std::string& why) {
+            if (const auto task = domain->live_tasks.find(pid); task != domain->live_tasks.end())
+                task->second->record_fault(Fault{why});
+        };
+        connection->video_toolbox = std::make_shared<VideoToolboxConnection>(std::move(host));
+        connection->send_rights = 1;
+        m.port_reply(0);
+        answer.rights.push_back({28, connection});
+        m.push<uint64_t>(uint64_t(1) << 32);
+        m.push<int32_t>(KERN_SUCCESS);
+        return true;
+    }
+    if (port->kind == PortKind::VideoToolboxConnection && id == 2816) {
+        if (req.size() != 24 || get<uint32_t>(req, 0) & 0x80000000u) m.begin(MIG_BAD_ARGUMENTS);
+        else {
+            if (port->video_toolbox) port->video_toolbox->close();
+            m.begin(KERN_SUCCESS);
+        }
+        return true;
+    }
+    if (port->kind == PortKind::VideoToolboxConnection && id == 2867) {
+        // device.defs io_connect_set_notification_port_64. 21D61 IOKit
+        // 0x190893cc8: port descriptor at 24 (name at 28), NDR at 40,
+        // notification type at 48, reference (u64) at 52; 60 bytes.
+        if (req.size() != 60 || !(get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 24) != 1 ||
+            req[38] != 17 || req[39]) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto name = get<uint32_t>(req, 28);
+        const auto* wake_entry = entry(name);
+        auto wake = wake_entry ? wake_entry->port : nullptr;
+        if (wake) port_deallocate(task_port_, name);
+        // IOSharedDataQueue::setNotificationPort; type 0 is the guest's only
+        // queue (VideoToolboxParavirtualizationSupport 0x21e116780).
+        if (get<uint32_t>(req, 48) != 0 || !port->video_toolbox) {
+            m.begin(int32_t(0xe00002c2u));
+            return true;
+        }
+        port->io_notification_wake = std::move(wake);
+        m.begin(KERN_SUCCESS);
+        return true;
+    }
+    if (port->kind == PortKind::VideoToolboxConnection && id == 2865) {
+        // io_connect_method: selector at 32, scalar count and scalars from
+        // 36, inband count and bytes, OOL input, then output counts and OOL
+        // output (see the IOSurface user client below).
+        if (req.size() < 84 || get<uint32_t>(req, 0) & 0x80000000u || get<uint32_t>(req, 36) > 16) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto selector = get<uint32_t>(req, 32);
+        const uint32_t scalars = get<uint32_t>(req, 36);
+        size_t at = 40 + 8 * size_t(scalars);
+        const uint32_t inband = at + 4 <= req.size() ? get<uint32_t>(req, at) : UINT32_MAX;
+        if (inband > 4096 || at + 4 + ((size_t(inband) + 3) & ~size_t(3)) + 40 != req.size()) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const size_t inband_at = at + 4;
+        at = inband_at + ((size_t(inband) + 3) & ~size_t(3));
+        const uint64_t ool_in = get<uint64_t>(req, at), ool_in_size = get<uint64_t>(req, at + 8);
+        const uint32_t inband_out = get<uint32_t>(req, at + 16), scalar_out = get<uint32_t>(req, at + 20);
+        const uint64_t ool_out = get<uint64_t>(req, at + 24), ool_out_size = get<uint64_t>(req, at + 32);
+        auto scalar = [&](uint32_t i) { return get<uint64_t>(req, 40 + 8 * size_t(i)); };
+        constexpr int32_t bad_argument = int32_t(0xe00002c2u);
+        auto& vt = port->video_toolbox;
+        if (!vt || !port->active) { m.begin(int32_t(0xe00002cdu)); return true; } // kIOReturnNotOpen
+        // The guest library's calls (see vt_paravirt.h); IOUserClient2022
+        // dispatch rejects other argument counts with kIOReturnBadArgument.
+        auto shape = [&](uint32_t in, uint32_t in_bytes, uint32_t out) {
+            return scalars == in && inband == in_bytes && scalar_out == out && !inband_out && !ool_in &&
+                   !ool_in_size && !ool_out && !ool_out_size;
+        };
+        auto reply = [&](int32_t kr, std::initializer_list<uint64_t> values) {
+            m.begin(kr);
+            if (kr) return;
+            m.push<uint32_t>(0);
+            m.push<uint32_t>(uint32_t(values.size()));
+            for (uint64_t v : values) m.push<uint64_t>(v);
+            m.push<uint64_t>(0);
+        };
+        switch (selector) {
+        case 0: {
+            if (!shape(1, 0, 3)) { m.begin(bad_argument); return true; }
+            std::array<uint64_t, 3> out{};
+            const int32_t kr = vt->map_buffers(cpu.proc.mem, scalar(0), out);
+            reply(kr, {out[0], out[1], out[2]});
+            return true;
+        }
+        case 1: case 2: {
+            if (!shape(0, 16, 0)) { m.begin(bad_argument); return true; }
+            reply(vt->register_guest(req.data() + inband_at, selector == 1), {});
+            return true;
+        }
+        case 3: {
+            if (!shape(6, 0, 1)) { m.begin(bad_argument); return true; }
+            std::array<uint32_t, 5> surfaces{};
+            for (uint32_t i = 0; i < 5; ++i) surfaces[i] = uint32_t(scalar(i + 1));
+            uint64_t status = 0;
+            std::string unsupported;
+            const int32_t kr = vt->send(scalar(0), surfaces, status, unsupported);
+            if (!unsupported.empty()) {
+                cpu.fault(unsupported, cpu.pc() - 4, 0);
+                return false;
+            }
+            reply(kr, {status});
+            return true;
+        }
+        case 4:
+            if (!shape(0, 0, 0)) { m.begin(bad_argument); return true; }
+            vt->drained();
+            reply(0, {});
+            return true;
+        default:
+            cpu.fault("AppleVideoToolboxParavirtualizationDriver selector " + std::to_string(selector) +
+                      " is not implemented", cpu.pc() - 4, 0);
+            return false;
+        }
+    }
     if (port->kind == PortKind::IOSurfaceRoot && id == 2862) {
         // xnu-10002.81.5 device/device.defs io_service_open_extended and
         // IOUserClient.cpp is_io_service_open_extended. 21D61 IOKit
@@ -1723,10 +3282,14 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
             const auto found = port->surfaces.find(get<uint32_t>(req,40));
             if (found == port->surfaces.end()) { m.begin(int32_t(0xe00002c2u)); return true; }
             const uint32_t options = get<uint32_t>(req,48);
-            if (options & 1) {
-                cpu.fault("IOSurfaceCreateMachPortWithOptions wired memory preparation", cpu.pc()-4, 0);
-                return false;
-            }
+            // Bit 0 selects the wired wrapper (0xfffffff029d076cc ->
+            // 0xfffffff029d193f0): its init (0xfffffff029d194bc) runs the
+            // ordinary one with bit 1 added, so it holds no use count, then
+            // prepare()s the surface's memory descriptor and counts the wiring
+            // in the surface (+0x458) until the wrapper is freed. Surface
+            // memory here is committed host memory that never pages out, so
+            // preparing it always succeeds and leaves nothing else to observe.
+            const bool wired = options & 1;
             // Each factory allocates a new IOSurfaceSendRight wrapper; type
             // IKOT_IOKIT_IDENT=27 (IOUserClient.cpp copyPortNameForObjectInTask).
             // The wrapper holds the object, not this connection or source VA.
@@ -1735,7 +3298,7 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
             exported->surface_send_right = std::make_shared<SurfaceSendRight>();
             auto& wrapper = *exported->surface_send_right;
             wrapper.surface = found->second.object;
-            wrapper.holds_use = !(options & 2);
+            wrapper.holds_use = !(options & 2) && !wired;
             if (wrapper.holds_use) change_surface_use(*wrapper.surface, 0, true);
             const uint32_t name = copyout_send_right(exported, 17);
             m.begin(KERN_SUCCESS);
@@ -1935,6 +3498,31 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
             m.push<uint32_t>(0); m.push<uint32_t>(1); m.push<uint64_t>(previous); m.push<uint64_t>(0);
             return true;
         }
+        if (selector == 5 && !port->io_connection_closed) {
+            // 21D61 IOSurfaceRootUserClient record 5 (0xfffffff029d0b85c ->
+            // 0xfffffff029d0e050): two scalars, truncated to u32, no output.
+            // 0xfffffff029cfab68 stores the YCbCr matrix at +0xbc and +0x1be
+            // and in the shared state (+0x24 as u32, +0x6a as a byte, the
+            // field selector 27 bit 5 also writes); it always succeeds.
+            if (req.size() != 100 || get<uint32_t>(req,36) != 2 ||
+                get<uint32_t>(req,56) || get<uint64_t>(req,60) || get<uint64_t>(req,68) ||
+                get<uint32_t>(req,76) || get<uint32_t>(req,80) ||
+                get<uint64_t>(req,84) || get<uint64_t>(req,92)) {
+                m.begin(int32_t(0xe00002c2u)); return true;
+            }
+            const auto found = port->surfaces.find(get<uint32_t>(req,40));
+            if (found == port->surfaces.end() || found->second.released) {
+                m.begin(int32_t(0xe00002c2u)); return true;
+            }
+            const uint32_t matrix = get<uint32_t>(req,48);
+            found->second.object->ycbcr_matrix = matrix;
+            auto* state = found->second.object->storage->state;
+            std::memcpy(state+0x24, &matrix, sizeof matrix);
+            state[0x6a] = uint8_t(matrix);
+            m.begin(KERN_SUCCESS);
+            m.push<uint32_t>(0); m.push<uint32_t>(0); m.push<uint64_t>(0);
+            return true;
+        }
         if (selector == 41 && !port->io_connection_closed) {
             // 21D61 IOSurface.kext 0xfffffff029d0c624..c630 calls the removal
             // routine: compare listener refcon at +0x48, remove the matching
@@ -2109,6 +3697,86 @@ bool Kernel::kobject_call(Cpu& cpu, const std::shared_ptr<Port>& port, const std
         return true;
     }
 
+    // xnu-10002.81.5 osfmk/mach/memory_entry.defs routine 4902 and vm/vm_user.c
+    // mach_memory_entry_ownership_from_user / mach_memory_entry_ownership.
+    if (port->kind == PortKind::MemoryEntry && id == 4902) {
+        // owner: mach_port_t sent COPY_SEND, received as MOVE_SEND.
+        if (req.size() != 56 || !(get<uint32_t>(req, 0) & 0x80000000u) || get<uint32_t>(req, 24) != 1 ||
+            req[38] != 17 || req[39] != 0) {
+            m.begin(MIG_BAD_ARGUMENTS);
+            return true;
+        }
+        const auto name = get<uint32_t>(req, 28);
+        const int tag = get<int32_t>(req, 48);
+        const auto flags = get<uint32_t>(req, 52);
+        // A task identity token or a task control port names the owner; any
+        // other right converts to TASK_NULL, which leaves the owner unchanged.
+        Process* owner_task = nullptr;
+        if (const auto* target = entry(name); name && name != UINT32_MAX && target && target->send_refs &&
+                                              target->port && target->port->active) {
+            if (target->port->kind == PortKind::TaskIdentityToken && target->port->task_identity) {
+                const auto& identity = *target->port->task_identity;
+                const auto found = domain_->live_tasks.find(identity.pid);
+                if (found != domain_->live_tasks.end() && !found->second->exiting &&
+                    found->second->unique_id == identity.unique_id &&
+                    found->second->pid_version == identity.pid_version) owner_task = found->second;
+            } else if (target->port->kind == PortKind::Task) {
+                const auto found = domain_->live_tasks.find(uint32_t(target->port->object));
+                if (found != domain_->live_tasks.end()) {
+                    const auto* control = found->second->kernel.entry(found->second->kernel.task_port_);
+                    if (control && control->port == target->port) owner_task = found->second;
+                }
+            }
+        }
+        // The right is consumed on success and destroyed with the request on failure.
+        if (name && name != UINT32_MAX) port_deallocate(task_port_, name);
+        if ((owner_task && owner_task != &cpu.proc) || (flags & 3) || tag == 2 /* VM_LEDGER_TAG_NETWORK */) {
+            const auto& sig = cpu.proc.executable_signature;
+            const auto allowed = sig ? signed_boolean_entitlement(*sig, "com.apple.private.memory.ownership_transfer")
+                                     : std::optional<bool>(false);
+            if (!allowed) { cpu.fault("memory ownership entitlement decoding", cpu.pc() - 4, 0); return false; }
+            if (!*allowed) { m.begin(8 /* KERN_NO_ACCESS */); return true; }
+            cpu.fault("mach_memory_entry_ownership transfer to another task, no-footprint or network tagging "
+                      "is not implemented", cpu.pc() - 4, 0);
+            return false;
+        }
+        if ((flags & ~3u) || (tag != -1 && (tag < 0 || tag > 5))) { m.begin(KERN_INVALID_ARGUMENT); return true; }
+        const auto& backing = port->memory_backing;
+        // is_fully_owned: every object has an owner. Only purgeable objects
+        // get one when created (vm_map_enter, vm_purgeable_nonvolatile_enqueue).
+        if (!backing || backing->pieces.empty() ||
+            std::any_of(backing->pieces.begin(), backing->pieces.end(), [](const auto& piece) { return !piece.purgeable; })) {
+            m.begin(KERN_INVALID_ARGUMENT);
+            return true;
+        }
+        // The entry must cover each whole object (is_object: entry offset and
+        // size; is_copy: each copy entry). Objects before a failing one keep
+        // their change, as in the copy loop.
+        int32_t kr = KERN_SUCCESS;
+        for (const auto& piece : backing->pieces) {
+            const auto covered = backing->single_object ? backing->size : piece.size;
+            if (piece.offset != 0 || covered != piece.purgeable->size) { kr = KERN_INVALID_ARGUMENT; break; }
+            if (tag != -1) piece.purgeable->ledger_tag = tag;
+            // An owner of TASK_NULL leaves the owner; otherwise it is this task.
+            if (owner_task && !cpu.proc.mem.take_purgeable_ownership(piece.purgeable)) {
+                kr = 6; // KERN_RESOURCE_SHORTAGE
+                break;
+            }
+            if (backing->single_object) break;
+        }
+        m.begin(kr);
+        return true;
+    }
+    {
+        // The request words help to identify the layout of the missing routine.
+        std::string words;
+        for (size_t at = 0; at + 4 <= req.size() && at < 512; at += 4) {
+            char b[12];
+            std::snprintf(b, sizeof b, " %08x", get<uint32_t>(req, at));
+            words += b;
+        }
+        std::fprintf(stderr, "[mig] unimplemented %u request:%s\n", unsigned(id), words.c_str());
+    }
     cpu.fault(std::string("unimplemented MIG routine ") + std::to_string(id) + " on " + object_name(port->kind) +
                   " port (request " + std::to_string(req.size()) + " bytes)",
               cpu.pc() - 4, 0);

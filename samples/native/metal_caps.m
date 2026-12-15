@@ -1,18 +1,25 @@
 #import <Metal/Metal.h>
 #include <stdio.h>
 
+@protocol DeviceTopology
+- (NSUInteger)gpuCoreCount;
+@end
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device || !device.registryID || device.registryID != MTLCreateSystemDefaultDevice().registryID) return 1;
         printf("Metal adapter registry ID %llu\n", (unsigned long long)device.registryID);
+        if ([(id<DeviceTopology>)device gpuCoreCount] != 6) return 12;
         for (NSUInteger count = 0; count <= 16; ++count)
             if ([device supportsTextureSampleCount:count] != (count == 1 || count == 2 || count == 4))
                 return 2;
         if ([device supportsTextureSampleCount:NSUIntegerMax]) return 3;
         if (![device supportsFamily:(MTLGPUFamily)1009] ||
             [device supportsFamily:(MTLGPUFamily)1010] || [device supportsFamily:MTLGPUFamilyMac2]) return 4;
-        if (!device.programmableSamplePositionsSupported || !device.rasterOrderGroupsSupported ||
+        // Raster order groups are reported unsupported: the AIR translator
+        // emits no rasterizer ordered views for [[raster_order_group]].
+        if (!device.programmableSamplePositionsSupported || device.rasterOrderGroupsSupported ||
             device.argumentBuffersSupport != MTLArgumentBuffersTier2 ||
             !device.supportsShaderBarycentricCoordinates || !device.supportsQueryTextureLOD ||
             device.maxThreadgroupMemoryLength != 32 * 1024) return 5;
@@ -56,7 +63,7 @@ int main(void) {
         if (device.readWriteTextureSupport != MTLReadWriteTextureTierNone) return 15;
         printf("maxBufferLength=%lu layout=%lu align=%lu; oversized allocations rejected\n",
                (unsigned long)limit, (unsigned long)layout.size, (unsigned long)layout.align);
-        puts("Apple9 sample counts 1/2/4; programmable positions, raster groups, tier2, barycentrics, LOD, BC; 32768 bytes");
+        puts("Apple9 sample counts 1/2/4; programmable positions, no raster groups, tier2, barycentrics, LOD, BC; 32768 bytes");
         return 0;
     }
 }

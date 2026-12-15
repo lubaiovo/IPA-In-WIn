@@ -28,10 +28,20 @@ struct NetworkRoute {
     std::vector<uint8_t> source, gateway;
 };
 std::vector<NetworkInterface> network_interfaces();
+std::vector<uint8_t> network_ifconf(size_t capacity);
 std::string network_resolver_config();
 std::optional<NetworkRoute> network_route(std::span<const uint8_t> destination, uint32_t scope = 0);
 std::vector<uint8_t> network_interface_list(int family, uint32_t index, bool extended);
-std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool extended);
+struct NetworkRouteQuery {
+    std::span<const uint8_t> destination, mask;
+    uint32_t scope;
+    bool interface_addresses;
+};
+std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool extended,
+                                        const NetworkRouteQuery* query = nullptr);
 std::vector<uint8_t> network_interface_details(uint32_t index);
 std::optional<bool> network_is_expensive(std::span<const uint8_t> destination);
+// configd IPMonitor's nwi_state (libsystem_configuration 21D61 nwi_state_copy
+// reads version 0x20170601) for the interfaces that carry a default route.
+std::vector<uint8_t> network_information_state();
 }

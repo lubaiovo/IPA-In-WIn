@@ -75,7 +75,7 @@ bool map_image(Process& p, const macho::Image& image, uint64_t slide, const std:
         }
     }
     for (const auto& s : image.segments) {
-        if (s.filesize && !p.mem.write(s.vmaddr + slide, image.file->data() + image.slice_off + s.fileoff, size_t(s.filesize))) {
+        if (s.filesize && !p.mem.write(s.vmaddr + slide, image.file.data() + image.slice_off + s.fileoff, size_t(s.filesize))) {
             error = "cannot copy exec segment"; return false;
         }
     }
@@ -213,6 +213,8 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
             return uint64_t(range.first_page) * range.page_size < 32ull + command_bytes;
         });
     }
+    p.static_trust_path = input.static_trust_cache;
+    p.cryptex_trust_path = input.cryptex_trust_cache;
     if (!input.static_trust_cache.empty() && p.executable_signature) {
         p.static_trust = static_trust_member(input.static_trust_cache, *p.executable_signature, error);
         if (!p.static_trust.has_value()) return false;
@@ -237,14 +239,17 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
         p.jumbo_map = *dynamic || *extended;
     }
     p.files.executable_path = out.executable;
+    if (!map_image(p, image, 0, name, out.executable, error)) return false;
     // xnu-10002.81.5 mach_loader.c load_code_signature: the verified blob
     // belongs to this executable vnode and slice for later pager range checks.
+    // The vnode takes the file's bytes (hundreds of MiB for large Apps): the
+    // segments are already copied, and `image` is not read from them after this.
+    const uint64_t slice_offset = image.slice_off;
     if (system_vnode.empty()) {
-        p.files.add_file(out.executable, *bytes, p.executable_signature ? &*p.executable_signature : nullptr, image.slice_off);
+        p.files.add_file(out.executable, std::move(*bytes), p.executable_signature ? &*p.executable_signature : nullptr, slice_offset);
     } else if (p.executable_signature) {
-        p.files.record_system_signature(system_vnode,*p.executable_signature,image.slice_off);
+        p.files.record_system_signature(system_vnode,*p.executable_signature,slice_offset);
     }
-    if (!map_image(p, image, 0, name, out.executable, error)) return false;
     // xnu-10002.81.5 bsd/kern/kern_exec.c: proc_setexecutableuuid(load_result.uuid).
     p.executable_uuid = image.uuid.value_or(std::array<uint8_t, 16>{});
 
@@ -388,6 +393,7 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
         error = "cannot write exec initial stack";
         return false;
     }
+    system_services.insert(system_services.end(), input.system_services.begin(), input.system_services.end());
     p.kernel.install_bootstrap_endpoint(input.mach_services, system_services);
     p.kernel.register_job(out.executable);
     return true;

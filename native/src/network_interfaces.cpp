@@ -186,7 +186,71 @@ std::optional<NetworkRoute> network_route(std::span<const uint8_t> destination, 
     return result;
 }
 
-std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool extended) {
+static std::vector<uint8_t> link_address(const NetworkInterface& iface);
+
+// route.c rt_lookup_common/node_lookup, radix.c rn_lookup_args/rn_match_args.
+// Walk the same live prefixes as sysctl_dumpentry, not a second routing table.
+// Resolve duplicate Windows prefixes by the same route + interface metric as
+// network_route; an explicit mask only searches duplicates of the winning key.
+static const MIB_IPFORWARD_ROW2* lookup_route(const MIB_IPFORWARD_TABLE2& table,
+        const std::vector<NetworkInterface>& interfaces, const NetworkRouteQuery& q) {
+    const bool v6 = q.destination[1] == 30;
+    const size_t offset = v6 ? 8 : 4, width = v6 ? 16 : 4;
+    using Row = MIB_IPFORWARD_ROW2;
+    const Row *best = nullptr, *fallback = nullptr;
+    uint64_t cost = 0, default_cost = 0;
+    auto key = [&](const Row& row) {
+        return reinterpret_cast<const uint8_t*>(&row.DestinationPrefix.Prefix) + offset;
+    };
+    auto consider = [&](const Row& row, const Row*& current, uint64_t& metric) {
+        const auto prefix = row.DestinationPrefix.PrefixLength;
+        if (current && current->DestinationPrefix.PrefixLength > prefix) return;
+        MIB_IPINTERFACE_ROW iface{};
+        iface.Family = row.NextHop.si_family;
+        iface.InterfaceLuid = row.InterfaceLuid;
+        const auto status = GetIpInterfaceEntry(&iface);
+        if (status) throw std::runtime_error("GetIpInterfaceEntry route " + std::to_string(status));
+        const uint64_t value = uint64_t(row.Metric) + iface.Metric;
+        if (current && current->DestinationPrefix.PrefixLength == prefix && metric <= value) return;
+        current = &row;
+        metric = value;
+    };
+    auto eligible = [&](const Row& row) {
+        if (!row.ValidLifetime) return false;
+        if (!q.scope || row.InterfaceIndex == q.scope) return true;
+        // rt_lookup_common keeps a non-gateway loopback match across scopes.
+        return row.Loopback && std::any_of(interfaces.begin(), interfaces.end(), [&](const auto& i) {
+            return i.index == row.InterfaceIndex && (i.flags & 8);
+        });
+    };
+    for (ULONG i = 0; i < table.NumEntries; ++i) {
+        const auto& row = table.Table[i];
+        const auto prefix = row.DestinationPrefix.PrefixLength;
+        if (!eligible(row) || prefix > width * 8) continue;
+        const auto* dst = q.destination.data() + offset;
+        if (std::memcmp(dst, key(row), prefix / 8)) continue;
+        if (prefix % 8 && ((dst[prefix/8] ^ key(row)[prefix/8]) >> (8 - prefix%8))) continue;
+        consider(row, best, cost);
+        if (!prefix) consider(row, fallback, default_cost);
+    }
+    if (!best || q.mask.empty()) return best;
+    const Row* exact = nullptr;
+    for (ULONG i = 0; i < table.NumEntries; ++i) {
+        const auto& row = table.Table[i];
+        const auto prefix = row.DestinationPrefix.PrefixLength;
+        if (!eligible(row) || prefix == width * 8 || std::memcmp(key(row), key(*best), width)) continue;
+        bool same = true;
+        for (size_t j = 0; j < width; ++j) {
+            const int bits = std::clamp(int(prefix) - int(j * 8), 0, 8);
+            if (uint8_t(0xff << (8 - bits)) != (offset+j < q.mask.size() ? q.mask[offset+j] : 0)) same = false;
+        }
+        if (same) consider(row, exact, cost);
+    }
+    // rt_lookup_common's final node_lookup_default on the selected scope.
+    return exact ? exact : fallback;
+}
+
+std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool extended, const NetworkRouteQuery* query) {
     // XNU 10002.81.5 rtsock.c::sysctl_dumpentry / rt_msg2. NET_RT_FLAGS
     // with RTF_GATEWAY walks only routes whose next hop is another host.
     const ADDRESS_FAMILY af = family == 2 ? AF_INET : family == 30 ? AF_INET6 : AF_UNSPEC;
@@ -197,7 +261,10 @@ std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool ext
     std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> owner(table, FreeMibTable);
     auto interfaces = network_interfaces();
     std::vector<uint8_t> out;
+    const auto* match = query ? lookup_route(*table, interfaces, *query) : nullptr;
+    if (query && !match) return {};
     for (ULONG i = 0; i < table->NumEntries; ++i) {
+        if (match && &table->Table[i] != match) continue;
         const auto& route = table->Table[i];
         auto gateway = address(reinterpret_cast<const SOCKADDR*>(&route.NextHop));
         if (gateway.empty() || !route.ValidLifetime) continue;
@@ -243,12 +310,21 @@ std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool ext
             mask[0] = uint8_t(len);
             append_address(row, mask);
         }
-        MIB_IPFORWARD_ROW2 best{};
-        SOCKADDR_INET source{};
-        const auto* target = direct ? &route.DestinationPrefix.Prefix : &route.NextHop;
-        if (!GetBestRoute2(nullptr, route.InterfaceIndex, nullptr, target, 0, &best, &source)) {
-            auto ifa = address(reinterpret_cast<const SOCKADDR*>(&source));
-            if (!ifa.empty()) { addrs |= 0x20; append_address(row, ifa); }
+        // rtsock.c route_output: either RTA_IFP or RTA_IFA asks for both.
+        if (query && query->interface_addresses) {
+            if (iface_entry == interfaces.end()) throw std::runtime_error("RTM_GET missing ifnet");
+            addrs |= 0x10;
+            append_address(row, link_address(*iface_entry));
+        }
+        if (!query || query->interface_addresses) {
+            MIB_IPFORWARD_ROW2 best{};
+            SOCKADDR_INET source{};
+            const auto* target = direct ? &route.DestinationPrefix.Prefix : &route.NextHop;
+            if (!GetBestRoute2(nullptr, route.InterfaceIndex, nullptr, target, 0, &best, &source)) {
+                auto ifa = address(reinterpret_cast<const SOCKADDR*>(&source));
+                if (!ifa.empty()) { addrs |= 0x20; append_address(row, ifa); }
+            }
+            if (query && !(addrs & 0x20)) throw std::runtime_error("RTM_GET missing rt_ifa");
         }
         MIB_IPINTERFACE_ROW iface{};
         iface.Family = route.NextHop.si_family;
@@ -257,6 +333,46 @@ std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool ext
         put<uint32_t>(row, 12, addrs);
         put<uint16_t>(row, 0, uint16_t(row.size()));
         out.insert(out.end(), row.begin(), row.end());
+    }
+    return out;
+}
+
+static std::vector<uint8_t> link_address(const NetworkInterface& iface) {
+    std::vector<uint8_t> link(std::max<size_t>(20, 8 + iface.name.size() + iface.hardware.size()));
+    link[0] = uint8_t(link.size()); link[1] = 18; // AF_LINK, sockaddr_dl
+    put<uint16_t>(link, 2, uint16_t(iface.index)); link[4] = iface.type;
+    link[5] = uint8_t(iface.name.size()); link[6] = uint8_t(iface.hardware.size());
+    std::memcpy(link.data()+8, iface.name.data(), iface.name.size());
+    std::copy(iface.hardware.begin(), iface.hardware.end(), link.begin()+8+iface.name.size());
+    return link;
+}
+
+// xnu-10002.81.5 bsd/net/if.c ifconf: the loop requires strictly more
+// than sizeof(ifreq) bytes. Long sockaddrs are not rounded up for routing.
+std::vector<uint8_t> network_ifconf(size_t capacity) {
+    std::vector<uint8_t> out;
+    if (capacity <= 32) return out;
+    for (const auto& iface : network_interfaces()) {
+        auto append = [&](const std::vector<uint8_t>& sa) {
+            const size_t bytes = 16 + std::max<size_t>(16, sa.size()); // IFNAMSIZ + sockaddr
+            const size_t at = out.size();
+            if (capacity - at <= 32 || bytes > capacity - at) return false;
+            out.resize(at + bytes);
+            std::memcpy(out.data()+at, iface.name.data(), iface.name.size());
+            std::memcpy(out.data()+at+16, sa.data(), sa.size());
+            return true;
+        };
+        if (iface.name.size() >= 16) throw std::runtime_error("SIOCGIFCONF interface name exceeds IFNAMSIZ");
+        auto link = link_address(iface);
+        // No app grant for net.link.addr. Use the guarded link address per
+        // net/kpi_interface.c and dlil.c dlil_ifaddr_bytes, not the host MAC.
+        if (link[6]) {
+            auto first = link.begin()+8+link[5];
+            std::fill_n(first, link[6], uint8_t(0));
+            *first = 2;
+        }
+        if (!append(link)) continue;
+        for (const auto& addr : iface.addresses) if (!append(addr.bytes)) break;
     }
     return out;
 }
@@ -282,12 +398,7 @@ std::vector<uint8_t> network_interface_list(int family, uint32_t index, bool ext
             put<uint32_t>(row, data+16, uint32_t(std::min<uint64_t>(iface.speed, UINT32_MAX)));
             for (size_t i = 0; i < 11; ++i) put<uint32_t>(row, data+20+i*4, uint32_t(iface.counters[i]));
         }
-        std::vector<uint8_t> link(std::max<size_t>(20, 8 + iface.name.size() + iface.hardware.size()));
-        link[0] = uint8_t(link.size()); link[1] = 18; // AF_LINK, sockaddr_dl
-        put<uint16_t>(link, 2, uint16_t(iface.index)); link[4] = iface.type;
-        link[5] = uint8_t(iface.name.size()); link[6] = uint8_t(iface.hardware.size());
-        std::memcpy(link.data()+8, iface.name.data(), iface.name.size());
-        std::copy(iface.hardware.begin(), iface.hardware.end(), link.begin()+8+iface.name.size());
+        auto link = link_address(iface);
         append_address(row, link); put<uint16_t>(row, 0, uint16_t(row.size()));
         out.insert(out.end(), row.begin(), row.end());
         for (const auto& addr : iface.addresses) {
@@ -354,6 +465,108 @@ std::optional<bool> network_is_expensive(std::span<const uint8_t> destination) {
     }
     if (SUCCEEDED(initialized)) CoUninitialize();
     return result;
+}
+
+std::vector<uint8_t> network_information_state() {
+    // Layout as 21D61 libsystem_configuration reads it (nwi_state_copy checks
+    // the version; nwi_state_get_first_ifstate, nwi_state_get_ifstate,
+    // nwi_ifstate_get_next/_flags/_generation/_reachability_flags/_vpn_server/
+    // _signature and nwi_state_get_interface_names read the fields):
+    //   0x00 version  0x04 max_if_count  0x08 ipv4_count  0x0c ipv6_count
+    //   0x10 if_list_count  0x14 reference count (the client's)  0x18/0x1c
+    //   reachability flags v4/v6  0x20 generation  0x28 2 * max_if_count
+    //   ifstates of 0x70 bytes (IPv4 slots, then IPv6), then if_list_count
+    //   int32 ifstate indices, one per interface.
+    // ifstate: 0x00 name  0x10 flags (4 DNS; 8 not in the list; 0x1000 the
+    //   last of its list, where nwi_ifstate_get_next stops)  0x18 relative
+    //   index of the same interface's other family  0x1c rank  0x20 family
+    //   0x24 address  0x34 interface generation  0x3c reachability flags
+    //   0x40 VPN server sockaddr  0x5c signature (flag 0x10 when present).
+    // Like IPMonitor, only interfaces that carry a default route are listed,
+    // in route preference order (route metric plus interface metric).
+    constexpr uint32_t kVersion = 0x20170601, kReachable = 2; // kSCNetworkReachabilityFlagsReachable
+    constexpr size_t kHeader = 0x28, kState = 0x70;
+    const auto interfaces = network_interfaces();
+    struct Entry { const NetworkInterface* iface; std::vector<uint8_t> address; uint64_t metric; };
+    auto list = [&](ADDRESS_FAMILY af) {
+        std::vector<Entry> out;
+        MIB_IPFORWARD_TABLE2* table = nullptr;
+        const DWORD status = GetIpForwardTable2(af, &table);
+        if (status == ERROR_NOT_FOUND) return out;
+        if (status) throw std::runtime_error("GetIpForwardTable2 " + std::to_string(status));
+        std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> owner(table, FreeMibTable);
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& route = table->Table[i];
+            if (route.DestinationPrefix.PrefixLength || !route.ValidLifetime) continue;
+            const auto found = std::find_if(interfaces.begin(), interfaces.end(),
+                [&](const NetworkInterface& item) { return item.index == route.InterfaceIndex; });
+            if (found == interfaces.end() || !(found->flags & 1) || (found->flags & 8)) continue; // down or loopback
+            const auto usable = std::find_if(found->addresses.begin(), found->addresses.end(), [&](const NetworkAddress& a) {
+                if (af == AF_INET) return a.bytes[1] == 2 && !(a.bytes[4] == 169 && a.bytes[5] == 254);
+                return a.bytes[1] == 30 && !(a.bytes[8] == 0xfe && (a.bytes[9] & 0xc0) == 0x80);
+            });
+            if (usable == found->addresses.end()) continue;
+            uint64_t metric = route.Metric;
+            MIB_IPINTERFACE_ROW row{}; row.Family = af; row.InterfaceLuid = route.InterfaceLuid;
+            if (!GetIpInterfaceEntry(&row)) metric += row.Metric;
+            auto same = std::find_if(out.begin(), out.end(), [&](const Entry& e) { return e.iface == &*found; });
+            if (same != out.end()) { same->metric = std::min(same->metric, metric); continue; }
+            const size_t offset = af == AF_INET ? 4 : 8, length = af == AF_INET ? 4 : 16;
+            out.push_back({&*found, std::vector<uint8_t>(usable->bytes.begin() + offset, usable->bytes.begin() + offset + length), metric});
+        }
+        std::stable_sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) { return a.metric < b.metric; });
+        return out;
+    };
+    const auto v4 = list(AF_INET), v6 = list(AF_INET6);
+    const size_t max = std::max(v4.size(), v6.size());
+    std::vector<const NetworkInterface*> names;
+    for (const auto* family : {&v4, &v6})
+        for (const auto& e : *family)
+            if (std::find(names.begin(), names.end(), e.iface) == names.end()) names.push_back(e.iface);
+    std::vector<uint8_t> out(kHeader + 2 * max * kState + 4 * names.size());
+    put<uint32_t>(out, 0, kVersion);
+    put<int32_t>(out, 4, int32_t(max));
+    put<int32_t>(out, 8, int32_t(v4.size()));
+    put<int32_t>(out, 12, int32_t(v6.size()));
+    put<int32_t>(out, 16, int32_t(names.size()));
+    put<uint32_t>(out, 0x18, v4.empty() ? 0 : kReachable);
+    put<uint32_t>(out, 0x1c, v6.empty() ? 0 : kReachable);
+    auto slot = [&](size_t index) { return kHeader + index * kState; };
+    auto find = [&](const std::vector<Entry>& family, const NetworkInterface* iface) -> std::ptrdiff_t {
+        for (size_t i = 0; i < family.size(); ++i) if (family[i].iface == iface) return std::ptrdiff_t(i);
+        return -1;
+    };
+    for (int f = 0; f < 2; ++f) {
+        const auto& family = f ? v6 : v4;
+        const auto& other = f ? v4 : v6;
+        for (size_t i = 0; i < max; ++i) {
+            const size_t at = slot(f * max + i);
+            if (i >= family.size()) { put<uint64_t>(out, at + 0x10, 8); continue; }
+            const auto& e = family[i];
+            std::memcpy(out.data() + at, e.iface->name.data(), std::min<size_t>(15, e.iface->name.size()));
+            put<uint64_t>(out, at + 0x10, (e.iface->has_dns ? 4u : 0u) | (i + 1 == family.size() ? 0x1000u : 0u));
+            if (const auto j = find(other, e.iface); j >= 0)
+                put<int32_t>(out, at + 0x18, int32_t((f ? 0 : max) + size_t(j)) - int32_t(f * max + i));
+            put<uint32_t>(out, at + 0x1c, uint32_t(std::find(names.begin(), names.end(), e.iface) - names.begin()));
+            out[at + 0x20] = f ? 30 : 2;
+            std::memcpy(out.data() + at + 0x24, e.address.data(), e.address.size());
+            put<uint64_t>(out, at + 0x34, e.iface->generation);
+            put<uint32_t>(out, at + 0x3c, kReachable);
+        }
+    }
+    for (size_t n = 0; n < names.size(); ++n) {
+        std::ptrdiff_t index = find(v4, names[n]);
+        if (index < 0) index = std::ptrdiff_t(max) + find(v6, names[n]);
+        put<int32_t>(out, kHeader + 2 * max * kState + 4 * n, int32_t(index));
+    }
+    // A new generation whenever the content changes, as IPMonitor publishes.
+    static std::mutex mutex;
+    static std::vector<uint8_t> last;
+    static uint64_t generation = 0;
+    std::lock_guard lock(mutex);
+    if (out != last || !generation) { last = out; ++generation; }
+    put<uint64_t>(out, 0x20, generation);
+    return out;
 }
 }
 #endif

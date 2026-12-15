@@ -12,6 +12,8 @@ extern kern_return_t mach_make_memory_entry_64(mach_port_t, memory_object_size_t
                                                mach_port_t *, mach_port_t);
 extern kern_return_t mach_vm_allocate(mach_port_t, mach_vm_address_t *, mach_vm_size_t, int);
 extern kern_return_t mach_vm_deallocate(mach_port_t, mach_vm_address_t, mach_vm_size_t);
+extern kern_return_t mach_vm_map(mach_port_t, mach_vm_address_t *, mach_vm_size_t, mach_vm_offset_t, int,
+                                 mach_port_t, memory_object_offset_t, boolean_t, vm_prot_t, vm_prot_t, vm_inherit_t);
 
 #define CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "memory entry MIG line %d: %s\n", __LINE__, #x); return 1; \
@@ -133,6 +135,23 @@ int main(void) {
     CHECK(rejected_request(task, entry, source, page, MakeEntryId, 1) == 0);
     CHECK(*(const unsigned char *)source == 0x53);
     CHECK(mach_port_deallocate(task, entry) == KERN_SUCCESS);
+    // vm_user.c: without VM_SHARE the entry is the single object at the
+    // address. PURGABLE matters only to NAMED_CREATE and the top byte
+    // (MAP_MEM_WCOMB) only sets the object's cache mode: GLEngine's
+    // 0x04040003 entry maps back onto the same pages.
+    size = page;
+    entry = MACH_PORT_NULL;
+    CHECK(mach_make_memory_entry_64(task, &size, source, (MAP_MEM_WCOMB << 24) | MAP_MEM_PURGABLE | VM_PROT_DEFAULT,
+                                    &entry, MACH_PORT_NULL) == KERN_SUCCESS);
+    CHECK(MACH_PORT_VALID(entry) && size == page);
+    mach_vm_address_t mapped = 0;
+    CHECK(mach_vm_map(task, &mapped, page, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE,
+                      VM_PROT_DEFAULT, VM_PROT_DEFAULT, VM_INHERIT_NONE) == KERN_SUCCESS);
+    ((volatile unsigned char *)mapped)[1] = 0x7a;
+    CHECK(*(const unsigned char *)mapped == 0x53 && ((const unsigned char *)source)[1] == 0x7a);
+    CHECK(mach_vm_deallocate(task, mapped, page) == KERN_SUCCESS);
+    CHECK(mach_port_deallocate(task, entry) == KERN_SUCCESS);
+    puts("memory entry: single object with purgeable and write-combine flags shares pages");
     CHECK(mach_vm_deallocate(task, source, page) == KERN_SUCCESS);
     puts("memory entry MIG: malformed request refs verified");
     return 0;

@@ -30,6 +30,27 @@ struct Process;
 class GuestThread;
 struct Port;
 
+// xnu-10002.81.5 osfmk/kern/work_interval.c struct work_interval. Joined
+// threads hold references, and so does the IKOT_WORK_INTERVAL port of a
+// joinable one.
+struct WorkInterval {
+    uint64_t id = 0;
+    uint32_t create_flags = 0;
+    uint64_t creator_uniqueid = 0;
+    uint32_t creator_pid = 0, creator_pidversion = 0;
+    std::atomic<uint32_t> wlid_flags{0};   // WORK_INTERVAL_WORKLOAD_ID_*
+    std::atomic<uint32_t> group_flags{0};  // WORK_INTERVAL_GROUP_FLAGS_THREAD_JOINED
+    std::atomic<bool> has_group{false};    // wi_group != NULL
+    // wi_recount of an interval with WORK_INTERVAL_FLAG_ENABLE_TELEMETRY_DATA:
+    // the CPU time of its threads while they are joined, in 100 ns units.
+    struct Member { GuestThread* thread; uint64_t user, system; }; // usage at the join
+    std::mutex usage_mutex;
+    std::vector<Member> members;
+    uint64_t user = 0, system = 0; // of threads that left
+    // Sums the above with the joined threads' time; false if the host cannot tell.
+    bool usage(uint64_t& user_mach, uint64_t& system_mach);
+};
+
 // xnu-10002.81.5 mach/arm/_structs.h, _STRUCT_ARM_THREAD_STATE64.
 struct ArmThreadState64 {
     std::array<uint64_t, 31> x;
@@ -120,6 +141,7 @@ public:
     void InterpreterFallback(Dynarmic::A64::VAddr pc, size_t num_instructions) override;
     void CallSVC(std::uint32_t swi) override;
     void ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::Exception exception) override;
+    void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, Dynarmic::A64::VAddr value) override;
     void AddTicks(std::uint64_t) override {}
     std::uint64_t GetTicksRemaining() override { return ~uint64_t(0); }
     static uint64_t counter_ticks();
@@ -165,10 +187,11 @@ public:
     RunResult call(uint64_t fn, std::initializer_list<uint64_t> args);
     RunResult start(uint64_t entry, uint64_t stack, std::initializer_list<uint64_t> args = {});
     struct Usage { uint64_t user = 0, system = 0; int load = 0; }; // 100 ns units, load of 1000
-    std::optional<Usage> usage();
+    std::optional<Usage> usage(bool require_running = false);
     int run_state(int& suspended); // TH_STATE_* and the suspend count
     // Called by the owning thread after start() has returned.
     std::string stopped_backtrace() const;
+    std::string stopped_trap_arguments() const; // x16 and x0..x6 of the outermost frame
     Cpu* current_cpu() { return depth_ >= 0 ? cpus_[size_t(depth_)].get() : nullptr; }
     void request_exit();
     // osfmk/kern/restartable.c act_set_ast_reset_pcs: halts this thread's
@@ -184,6 +207,9 @@ public:
     VectorState stopped_vectors(); // the thread is in the kernel, suspended or not started
     void prepare_pthread(const ArmThreadState64& initial, bool suspended);
     std::atomic<bool> in_kernel{false}, reset_pcs_pending{false};
+    // Counter ticks at the last kernel entry: the workqueue treats a worker that
+    // stays in the kernel past the stalled window as blocked, not active.
+    std::atomic<uint64_t> kernel_entered_at{0};
 
     Process& proc;
     const int processor_id;
@@ -215,7 +241,13 @@ public:
     unsigned bound_bucket = 0;
     uint64_t bound_event_thread = 0; // pthread address stored by the event request
     uint64_t thread_id = 0;   // thread_selfid(), assigned by the kernel on first use
+    uint32_t taskwatch_pid = 0; // proc_pidbind: the task whose app state this thread follows; under bsd_mutex
     std::array<char, 64> bsd_name{}; // xnu bsd/sys/bsdtask_info.h: MAXTHREADNAMESIZE
+    bool bsd_name_allocated = false;  // uthread pth_name is non-NULL once a name was set
+    std::shared_ptr<WorkInterval> work_interval; // osfmk/kern/work_interval.c th_work_interval
+    // thread_set_work_interval with THREAD_WI_EXPLICIT_JOIN_POLICY, called on
+    // the thread itself; null leaves. Returns a kern_return_t.
+    int set_work_interval(std::shared_ptr<WorkInterval> interval);
     uint32_t pthread_priority = 0; // requested QoS and relative priority
     struct QosOverride { uint32_t references = 0, tier = 0; };
     std::map<uint64_t, QosOverride> explicit_qos; // resource -> reference count and peak tier
@@ -227,7 +259,11 @@ public:
     std::optional<TimeConstraint> time_constraint;
     int set_time_constraint(GuestThread& caller, std::optional<TimeConstraint> policy);
     int importance = 0;   // THREAD_PRECEDENCE_POLICY relative to BASEPRI_DEFAULT
+    // THREAD_BACKGROUND_POLICY requests (thrp_int_darwinbg, set by the thread
+    // itself, and thrp_ext_darwinbg, by another thread of its task).
+    bool darwin_bg_internal = false, darwin_bg_external = false;
     uint32_t effective_priority() const; // used under the shared kernel lock
+    bool effective_darwin_bg() const;    // thep_darwinbg, under the same lock
     bool workqueue_overcommit = false;
     bool workqueue_cooperative = false;
     int dataless_policy = 0; // kern_resource.c: thread DEFAULT inherits the task's policy
@@ -247,7 +283,7 @@ private:
     int load_ = 0;
     std::vector<std::unique_ptr<Cpu>> cpus_;
     int depth_ = -1;
-    std::mutex cpus_mutex_;  // guards cpus_ vector growth against request_exit()
+    mutable std::mutex cpus_mutex_;  // guards cpus_ vector growth against request_exit()
     std::condition_variable suspension_changed_;
     unsigned user_stop_count_ = 0;
     bool parked_ = false;

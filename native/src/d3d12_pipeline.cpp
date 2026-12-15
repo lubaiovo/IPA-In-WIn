@@ -1,4 +1,5 @@
 #include "d3d12_metal.h"
+#include "air_to_dxil.h"
 #include <array>
 #include <cstdio>
 #include <d3d12sdklayers.h>
@@ -101,7 +102,7 @@ void MetalGraphics::open_pipeline_library(const std::filesystem::path& directory
 HRESULT MetalGraphics::create_graphics_state(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, std::span<const uint8_t> key,
                                              std::span<const uint8_t> variant, Ptr<ID3D12PipelineState>& state) {
     if (!library_) return device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&state));
-    static constexpr char layout[] = "graphics-root-2"; // bump together with initialize_graphics_root
+    static constexpr char layout[] = "graphics-root-3"; // bump together with initialize_graphics_root
     unsigned char digest[32];
     BCRYPT_HASH_HANDLE hash = nullptr;
     bool named = BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0) >= 0;
@@ -179,20 +180,25 @@ void MetalGraphics::initialize_graphics_root() {
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,8,0,4,318}};
     constexpr D3D12_DESCRIPTOR_RANGE samplers[] = {
         {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,16,0,0,0}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,16,0,2,16}};
-    D3D12_ROOT_PARAMETER tables[6]{};
+    D3D12_ROOT_PARAMETER tables[7]{};
     for (unsigned i = 0; i < 4; ++i) {
         tables[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         tables[i].DescriptorTable = i % 2 ? D3D12_ROOT_DESCRIPTOR_TABLE{2,samplers} :
                                              D3D12_ROOT_DESCRIPTOR_TABLE{5,views};
         tables[i].ShaderVisibility = i < 2 ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
     }
+    // Vertex: base vertex, base instance, depth flip (air_to_dxil.h
+    // Translation), then at words 8 and 9 the buffer offset bias (also pixel).
     tables[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    tables[4].Constants = {0,3,2};
+    tables[4].Constants = {0,3,air::kBufferBiasWord + 2};
     tables[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     tables[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     tables[5].Constants = {0,3,2}; // inverse viewport dimensions for point sprites
     tables[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_GEOMETRY;
-    D3D12_ROOT_SIGNATURE_DESC desc{6,tables,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    tables[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    tables[6].Constants = {0,3,air::kBufferBiasWord + 2};
+    tables[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC desc{7,tables,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     Ptr<ID3DBlob> bytes, error;
     if (FAILED(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&bytes,&error)))
         throw std::runtime_error(error ? static_cast<const char*>(error->GetBufferPointer()) : "Metal graphics root signature");
@@ -201,9 +207,29 @@ void MetalGraphics::initialize_graphics_root() {
 }
 
 uint64_t MetalGraphics::new_pipeline(const IPAMetalPipelineInfo& info) {
-    auto vertex = functions_.at(info.vertex);
-    auto fragment = info.fragment ? functions_.at(info.fragment) : nullptr;
+    auto vertex = live(functions_, "function", info.vertex);
+    auto fragment = info.fragment ? live(functions_, "function", info.fragment) : nullptr;
     if (!vertex->profile.starts_with("vs_") || (fragment && !fragment->profile.starts_with("ps_"))) return 0;
+    if (const char* v = std::getenv("IPA_METAL_TRACE"); v && v[0] == '2')
+        std::fprintf(stderr, "[metal-pipe] next=%llu vs=%s fs=%s color=%u mask=%x blend=%u %u/%u/%u depth=%u stencil=%u samples=%u dswd=%u\n",
+                     (unsigned long long)next_handle_, vertex->name.c_str(), fragment ? fragment->name.c_str() : "-",
+                     info.colors[0].format, info.colors[0].mask, info.colors[0].blend, info.colors[0].src_rgb, info.colors[0].dst_rgb,
+                     info.colors[0].rgb_op, info.depth_format, info.stencil_format, info.samples, info.depth_stencil_write_disabled);
+    if (const char* v = std::getenv("IPA_METAL_TRACE"); v && v[0] == '2')
+        for (unsigned i = 0; i < 31; ++i)
+            if (info.attributes[i].format)
+                std::fprintf(stderr, "[metal-pipe]   attr %u format=%u offset=%u slot=%u stride=%u step=%u\n", i, info.attributes[i].format,
+                             info.attributes[i].offset, info.attributes[i].slot, info.layouts[info.attributes[i].slot % 31].stride,
+                             info.layouts[info.attributes[i].slot % 31].step);
+    // SPI clipDistanceEnableMask: D3D12 clips with every SV_ClipDistance the
+    // vertex function writes, so each one it writes must be enabled.
+    if ((info.clip_distances & 0xff) != 0xff) {
+        if (!vertex->linkage.clip_distances)
+            throw std::invalid_argument("Metal clipDistanceEnableMask with a vertex function compiled from source");
+        const unsigned written = (1u << *vertex->linkage.clip_distances) - 1;
+        if ((info.clip_distances & written) != written)
+            throw std::invalid_argument("Metal clipDistanceEnableMask disables a clip distance of " + vertex->name);
+    }
     // Use executable digests instead of temporary MTLLibrary/MTLFunction IDs.
     // The bridge structure is zero initialized before filling descriptor fields.
     auto normalized = info;
@@ -251,10 +277,14 @@ uint64_t MetalGraphics::new_pipeline(const IPAMetalPipelineInfo& info) {
     desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     desc.DepthStencilState.FrontFace = desc.DepthStencilState.BackFace = {
         D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
-    if (info.depth_format && info.stencil_format && info.stencil_format != info.depth_format)
-        throw std::invalid_argument("separate Metal depth/stencil pipeline formats");
+    // Depth32Float with a separate Stencil8 attachment draws into the Stencil8
+    // storage, which keeps a depth plane (Metal.m, copy_depth_plane).
+    const bool split = info.depth_format == 252 && info.stencil_format == 253;
+    if (info.depth_format && info.stencil_format && info.stencil_format != info.depth_format && !split)
+        throw std::invalid_argument("separate Metal depth/stencil pipeline formats " + std::to_string(info.depth_format) + " and " +
+                                    std::to_string(info.stencil_format));
     if (info.depth_format || info.stencil_format)
-        desc.DSVFormat = texture_format(info.depth_format ? info.depth_format : info.stencil_format);
+        desc.DSVFormat = texture_format(info.stencil_format ? info.stencil_format : info.depth_format);
     desc.BlendState.AlphaToCoverageEnable = info.alpha_to_coverage;
     desc.BlendState.IndependentBlendEnable = TRUE;
     for (unsigned i = 0; i < std::size(info.colors); ++i) {
@@ -270,9 +300,10 @@ uint64_t MetalGraphics::new_pipeline(const IPAMetalPipelineInfo& info) {
         b.BlendOpAlpha = blend_operation(c.alpha_op);
         b.LogicOp = D3D12_LOGIC_OP_NOOP;
         b.RenderTargetWriteMask = UINT8(((c.mask & 8)>>3) | ((c.mask & 4)>>1) | ((c.mask & 2)<<1) | ((c.mask & 1)<<3));
-        if (c.format == metal_r8_srgb) {
-            b.RenderTargetWriteMask &= D3D12_COLOR_WRITE_ENABLE_RED;
-            // Metal's R-only destination supplies alpha 1 to the RGB blend.
+        if (c.format == metal_r8_srgb || c.format == metal_bgr10_xr) {
+            b.RenderTargetWriteMask &= c.format == metal_r8_srgb ? D3D12_COLOR_WRITE_ENABLE_RED :
+                (D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE);
+            // Metal's R-only and BGR10_XR destinations supply alpha 1 to the RGB blend.
             const auto red_factor = [](D3D12_BLEND f) {
                 if (f == D3D12_BLEND_DEST_ALPHA) return D3D12_BLEND_ONE;
                 if (f == D3D12_BLEND_INV_DEST_ALPHA || f == D3D12_BLEND_SRC_ALPHA_SAT) return D3D12_BLEND_ZERO;
@@ -328,28 +359,45 @@ ID3D12PipelineState* MetalGraphics::draw_state(Pipeline& p, const IPAMetalDraw& 
     if (p.info.topology && p.base.PrimitiveTopologyType != topology)
         throw std::invalid_argument("Metal primitive topology does not match the render pipeline");
     if (d.cull > 2 || d.winding > 1) throw std::invalid_argument("Metal cull mode or front-facing winding");
+    // A yInvert pass draws through a viewport flipped in y (IPAMetalDraw
+    // y_invert), which reverses the window-space winding of every triangle.
+    const uint32_t winding = d.winding ^ (d.y_invert ? 1u : 0u);
     if (d.clip_mode > 1 || d.fill_mode > 1) throw std::invalid_argument("Metal depth clip or triangle fill mode");
+    // D3D12 takes flat values from the first vertex of a primitive. The last
+    // vertex convention differs only for a fragment function with flat inputs.
+    if (d.provoking_vertex > 1) throw std::invalid_argument("Metal provoking vertex mode " + std::to_string(d.provoking_vertex));
+    if (d.provoking_vertex && p.fragment && topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT &&
+        p.fragment->linkage.flat_inputs.value_or(true))
+        throw std::invalid_argument("Metal last provoking vertex with fragment " + p.fragment->name +
+                                    (p.fragment->linkage.flat_inputs ? " reading flat inputs" : " compiled from source"));
     if (!std::isfinite(d.depth_bias) || !std::isfinite(d.slope_scale) || !std::isfinite(d.bias_clamp) ||
         double(d.depth_bias) < INT32_MIN || double(d.depth_bias) > INT32_MAX)
         throw std::invalid_argument("Metal depth bias requires finite parameters and a representable D3D12 constant bias");
-    if (topology == p.base.PrimitiveTopologyType && !d.cull && !d.winding && !d.depth_state && !d.fill_mode &&
-        !d.clip_mode && !d.depth_bias && !d.slope_scale && !d.bias_clamp) return p.state.Get();
+    // Metal restarts an indexed strip at the all-ones index (D3D12
+    // IBStripCutValue) unless primitive restart is turned off (SPI).
+    if (d.index_type > 1) throw std::invalid_argument("MTLIndexType");
+    const bool strip = d.primitive == 2 || d.primitive == 4;
+    const auto cut = !strip || !d.index_buffer || d.no_restart ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED
+                   : d.index_type ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+    if (topology == p.base.PrimitiveTopologyType && !d.cull && !winding && !d.depth_state && !d.fill_mode &&
+        !d.clip_mode && !d.depth_bias && !d.slope_scale && !d.bias_clamp && cut == p.base.IBStripCutValue) return p.state.Get();
     auto desc = p.base;
     desc.PrimitiveTopologyType = topology;
+    desc.IBStripCutValue = cut;
     const auto& geometry = p.vertex->linkage.point_geometry;
     const bool sprite = p.info.rasterization && topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT && !geometry.empty();
     if (p.fragment && p.fragment->linkage.point_coordinates && !sprite)
         throw std::invalid_argument("Metal point coordinates on non-point primitive");
     desc.GS = sprite ? D3D12_SHADER_BYTECODE{geometry.data(),geometry.size()} : D3D12_SHADER_BYTECODE{};
     desc.RasterizerState.CullMode = sprite ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE(D3D12_CULL_MODE_NONE + d.cull);
-    desc.RasterizerState.FrontCounterClockwise = d.winding;
+    desc.RasterizerState.FrontCounterClockwise = winding;
     desc.RasterizerState.FillMode = d.fill_mode && !sprite ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
     desc.RasterizerState.DepthClipEnable = !d.clip_mode;
     desc.RasterizerState.DepthBias = INT(std::lround(d.depth_bias)); // in units of the smallest depth step
     desc.RasterizerState.SlopeScaledDepthBias = d.slope_scale;
     desc.RasterizerState.DepthBiasClamp = d.bias_clamp;
     if (d.depth_state) {
-        const auto& s = depth_states_.at(d.depth_state);
+        const auto& s = live(depth_states_, "depth stencil state", d.depth_state);
         if (s.StencilEnable && (s.FrontFace.StencilReadMask != s.BackFace.StencilReadMask ||
                                s.FrontFace.StencilWriteMask != s.BackFace.StencilWriteMask))
             throw std::invalid_argument("Metal per-face stencil read/write masks");
@@ -358,8 +406,17 @@ ID3D12PipelineState* MetalGraphics::draw_state(Pipeline& p, const IPAMetalDraw& 
         };
         desc.DepthStencilState = {s.DepthEnable,s.DepthWriteMask,s.DepthFunc,s.StencilEnable,
             s.FrontFace.StencilReadMask,s.FrontFace.StencilWriteMask,copy_face(s.FrontFace),copy_face(s.BackFace)};
+        if (p.info.depth_stencil_write_disabled) {
+            desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            desc.DepthStencilState.StencilWriteMask = 0;
+        }
+        // A pass without a depth (or stencil) attachment skips that test in
+        // Metal. A stencil-only attachment is stored with a depth plane here
+        // (texture_format 253), which must not take part.
+        if (!p.info.depth_format) desc.DepthStencilState.DepthEnable = FALSE;
+        if (!p.info.stencil_format) desc.DepthStencilState.StencilEnable = FALSE;
     }
-    std::vector<uint8_t> key{uint8_t(topology)};
+    std::vector<uint8_t> key{uint8_t(topology), uint8_t(cut)};
     const auto* raster = reinterpret_cast<const uint8_t*>(&desc.RasterizerState);
     key.insert(key.end(), raster, raster + sizeof(desc.RasterizerState));
     const auto* state = reinterpret_cast<const uint8_t*>(&desc.DepthStencilState);

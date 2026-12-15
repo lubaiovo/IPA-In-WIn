@@ -1027,6 +1027,10 @@ struct TranslatorVisitor final {
     bool FCVTZU_float_int(bool sf, Imm<2> type, Vec Vn, Reg Rd);
     bool FJCVTZS(Vec Vn, Reg Rd);
 
+    // ipa-runner patch: FEAT_BF16 conversions (ipa_a64_ext.cpp)
+    bool BFCVT(Vec Vn, Vec Vd);
+    bool BFCVTN(bool Q, Vec Vn, Vec Vd);
+
     // Data Processing - FP and SIMD - Floating point data processing
     bool FMOV_float(Imm<2> type, Vec Vn, Vec Vd);
     bool FABS_float(Imm<2> type, Vec Vn, Vec Vd);

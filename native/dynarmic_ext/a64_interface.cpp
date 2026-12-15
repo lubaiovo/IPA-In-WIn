@@ -10,10 +10,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <mcl/assert.hpp>
@@ -123,7 +126,17 @@ u64 HashBytes(const void* data, size_t size, u64 seed = 0xcbf29ce484222325ULL) {
 // --- File format -------------------------------------------------------------
 // FileHeader, then any number of segments. A segment holds everything emitted
 // between two saves; an incomplete last segment is ignored.
-constexpr u64 kFileMagic = 0x3330434854414E49ULL;     // format 03 (guest dependency range)
+constexpr u64 kFileMagic = 0x3430434854414E49ULL;     // format 04 (host calls into the code buffer)
+// A stored host call is an offset in the host executable image, or, with this
+// bit, an offset in the code buffer (code generated before the first block,
+// such as the 128-bit memory accessors). Nothing else can be stored.
+constexpr u64 kCallInCodeBuffer = 1ULL << 63;
+
+u64 ExecutableImageSize(u64 base) {
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    return nt->OptionalHeader.SizeOfImage;
+}
 constexpr u64 kSegmentMagic = 0x3130474553435049ULL;
 struct FileHeader {
     u64 magic, identity, layout, reserved;
@@ -242,6 +255,15 @@ public:
     void Invalidate(u64 start, u64 length) {
         std::lock_guard lock{mutex};
         ++invalidation_epoch;
+        // Generated guest code is flushed one cache line at a time (IC IVAU):
+        // most such ranges hold no translated block, so skip the scan for them.
+        if (length && length <= kCodePageScan * kCodePage) {
+            bool any = false;
+            for (u64 page = start / kCodePage; page <= (start + length - 1) / kCodePage && !any; ++page)
+                any = code_pages.contains(page);
+            for (const auto& [low, high] : wide_ranges) any = any || (low < start + length && high > start);
+            if (!any) return;
+        }
         const auto overlaps = [&](const A64EmitX64::BlockRecord& block) {
             const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{block.location}}.PC() + block.guest_start_delta;
             return pc < start + length && pc + block.guest_bytes > start;
@@ -356,6 +378,7 @@ private:
         record.guest_bytes = complete ? guest_bytes : 0;
         record.guest_start_delta = s32(s64(guest_start) - s64(descriptor.PC()));
         record.guest_hash = complete ? guest_hash : 0;
+        NoteCodePages(record);
         translated.fetch_add(1, std::memory_order_relaxed);
         if (complete) directory.Set(location, offset);
         return offset;
@@ -391,6 +414,23 @@ private:
         emitter.RedirectRetiredBlock(block);
     }
 
+    /// Pages of guest code that some block was translated from; under `mutex`.
+    void NoteCodePages(const A64EmitX64::BlockRecord& block) {
+        if (!block.guest_bytes) return;
+        const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{block.location}}.PC() + block.guest_start_delta;
+        const u64 first = pc / kCodePage, last = (pc + block.guest_bytes - 1) / kCodePage;
+        if (last - first >= kCodePageScan) {
+            // A block with an inlined leaf far away: its endpoints, and the
+            // range itself for invalidations that fall between them.
+            wide_ranges.emplace_back(pc, pc + block.guest_bytes);
+            return;
+        }
+        for (u64 page = first; page <= last; ++page) code_pages.insert(page);
+    }
+    static constexpr u64 kCodePage = 4096, kCodePageScan = 64;
+    std::unordered_set<u64> code_pages;
+    std::vector<std::pair<u64, u64>> wide_ranges;
+
     Optimization::PolyfillOptions polyfill_options;
     Directory directory;
     std::atomic<u64> invalidation_epoch{0};
@@ -401,6 +441,7 @@ private:
     u64 prelude_end = 0, saved_code = 0, saved_cold = 0;
     size_t prelude_constants = 0, prelude_calls = 0;
     size_t saved_constants = 0, saved_calls = 0, saved_blocks = 0, saved_accesses = 0, saved_links = 0;
+    bool unsavable = false;  // a host call that cannot be stored was emitted
 
     u64 Layout() const {
         // Everything besides the host executable that shapes emitted code.
@@ -435,6 +476,7 @@ bool SharedCode::Load(const std::filesystem::path& path, u64 identity) {
     if (header.magic != kFileMagic || header.identity != identity || header.layout != Layout()) return false;
 
     const u64 executable = reinterpret_cast<u64>(GetModuleHandleW(nullptr));
+    const u64 image_size = ExecutableImageSize(executable);
     size_t at = sizeof header;
     const size_t end = size_t(size.QuadPart);
     while (end - at >= sizeof(SegmentHeader)) {
@@ -447,6 +489,14 @@ bool SharedCode::Load(const std::filesystem::path& path, u64 identity) {
         const u8* p = bytes + at + sizeof s;
         if (HashBytes(p, size_t(payload)) != s.checksum) break;
         if (std::max(s.code_size, s.cold_size) > block_of_code.SpaceRemaining() / 2) break;
+        bool calls_valid = true;
+        for (u64 i = 0; i < s.calls && calls_valid; ++i) {
+            u64 stored;
+            std::memcpy(&stored, p + s.code_size + s.cold_size + s.constants * 16 + i * 8, 8);
+            calls_valid = stored & kCallInCodeBuffer ? (stored & ~kCallInCodeBuffer) < block_of_code.GetTotalCodeSize()
+                                                     : stored < image_size;
+        }
+        if (!calls_valid) break;
 
         block_of_code.EnsureMemoryCommitted(size_t(s.code_size) + 1024 * 1024);
         u8* code = const_cast<u8*>(Base() + s.code_offset);
@@ -462,9 +512,9 @@ bool SharedCode::Load(const std::filesystem::path& path, u64 identity) {
         block_of_code.Constants().Append(p, size_t(s.constants));
         p += s.constants * 16;
         for (u64 i = 0; i < s.calls; ++i, p += 8) {
-            u64 rva;
-            std::memcpy(&rva, p, 8);
-            block_of_code.AddHostCall(executable + rva);
+            u64 stored;
+            std::memcpy(&stored, p, 8);
+            block_of_code.AddHostCall(stored & kCallInCodeBuffer ? u64(Base()) + (stored & ~kCallInCodeBuffer) : executable + stored);
         }
         const size_t first_block = emitter.blocks.size();
         const auto append = [&p](auto& vector, u64 count) {
@@ -476,9 +526,11 @@ bool SharedCode::Load(const std::filesystem::path& path, u64 identity) {
         append(emitter.blocks, s.blocks);
         append(emitter.accesses, s.accesses);
         append(emitter.link_sites, s.links);
-        for (size_t i = first_block; i < emitter.blocks.size(); ++i)
+        for (size_t i = first_block; i < emitter.blocks.size(); ++i) {
+            NoteCodePages(emitter.blocks[i]);
             if (!emitter.blocks[i].retired && emitter.blocks[i].guest_hash)
                 directory.Set(emitter.blocks[i].location, Directory::kUnverified | i);
+        }
         saved_code = CodeOffset(block_of_code.getCurr());
         saved_cold = block_of_code.ColdPosition();
         saved_constants = block_of_code.Constants().Count();
@@ -501,9 +553,20 @@ bool SharedCode::Save(const std::filesystem::path& path, u64 identity) {
     std::vector<u8> segment;
     SegmentHeader s{};
     const u64 executable = reinterpret_cast<u64>(GetModuleHandleW(nullptr));
+    const u64 image_size = ExecutableImageSize(executable);
     bool first;
     {
         std::lock_guard lock{mutex};
+        if (unsavable) return false;
+        // Every host call must be found again after a reload.
+        for (size_t i = saved_calls; i < block_of_code.HostCalls().size(); ++i) {
+            const u64 target = block_of_code.HostCalls()[i];
+            if (target - executable < image_size || target - u64(Base()) < block_of_code.GetTotalCodeSize()) continue;
+            std::fprintf(stderr, "[translations] not stored from now on: host call %#llx is outside the executable and the code buffer\n",
+                         (unsigned long long)target);
+            unsavable = true;
+            return false;
+        }
         s.code_offset = saved_code;
         s.code_size = CodeOffset(block_of_code.getCurr()) - saved_code;
         s.cold_offset = saved_cold;
@@ -530,8 +593,9 @@ bool SharedCode::Save(const std::filesystem::path& path, u64 identity) {
         block_of_code.Constants().Copy(p, saved_constants, size_t(s.constants));
         p += s.constants * 16;
         for (size_t i = saved_calls; i < block_of_code.HostCalls().size(); ++i, p += 8) {
-            const u64 rva = block_of_code.HostCalls()[i] - executable;
-            std::memcpy(p, &rva, 8);
+            const u64 target = block_of_code.HostCalls()[i];
+            const u64 stored = target - executable < image_size ? target - executable : (target - u64(Base())) | kCallInCodeBuffer;
+            std::memcpy(p, &stored, 8);
         }
         const auto store = [&p](const auto& vector, size_t from) {
             const size_t n = (vector.size() - from) * sizeof(vector[0]);

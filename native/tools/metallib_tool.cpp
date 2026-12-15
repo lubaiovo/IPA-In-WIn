@@ -1,7 +1,8 @@
 // Translates every function of a .metallib to DXIL and reports what is not
 // supported. Development check for the translator, see native/README.md.
-//   metallib-tool FILE [--dump DIRECTORY INDEX] [--step N] [--time]
+//   metallib-tool FILE [--dump DIRECTORY INDEX] [--step N] [--time] [--constants VALUES]
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
+#include "air_constants.h"
 #include "air_to_dxil.h"
 #include "dxil_assembler.h"
 #include "metallib.h"
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -21,14 +23,75 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: metallib-tool FILE [--dump DIRECTORY INDEX] [--step N]\n"); return 2; }
     std::string dump;
     size_t only = SIZE_MAX, step = 1;
+    // --constants FILE: function constant values (IPAMetalTranslation.constants
+    // format) that specialize every function that declares constants.
+    std::optional<std::vector<air::ConstantValue>> constants;
+    // --metadata INDEX: print the entry point metadata of one function.
+    size_t metadata = SIZE_MAX;
+    std::array<uint32_t, 31> threadgroup_memory{};
+    bool advanced = false;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--dump") && i + 2 < argc) { dump = argv[i + 1]; only = std::stoull(argv[i + 2]); i += 2; }
         else if (!std::strcmp(argv[i], "--step") && i + 1 < argc) step = std::stoull(argv[++i]);
+        else if (!std::strcmp(argv[i], "--metadata") && i + 1 < argc) metadata = std::stoull(argv[++i]);
+        else if (!std::strcmp(argv[i], "--advanced-texture-ops")) advanced = true; // a D3D12 adapter with SM 6.7 AdvancedTextureOps
+        else if (!std::strcmp(argv[i], "--threadgroup-memory") && i + 1 < argc) {
+            // INDEX=BYTES, as setThreadgroupMemoryLength:atIndex: would give.
+            const std::string item = argv[++i];
+            const auto eq = item.find('=');
+            threadgroup_memory.at(std::stoul(item.substr(0, eq))) = uint32_t(std::stoul(item.substr(eq + 1)));
+        }
+        // An empty MTLFunctionConstantValues: every function constant is undefined.
+        else if (!std::strcmp(argv[i], "--no-constants")) constants.emplace();
+        else if (!std::strcmp(argv[i], "--constants") && i + 1 < argc) {
+            std::ifstream in(std::filesystem::u8path(argv[++i]), std::ios::binary);
+            const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(in), {}};
+            constants = air::read_constant_values(bytes);
+        }
     }
     try {
         std::ifstream in(std::filesystem::u8path(argv[1]), std::ios::binary);
         const std::vector<uint8_t> file{std::istreambuf_iterator<char>(in), {}};
         const auto functions = read_metal_library(file);
+        if (metadata != SIZE_MAX) {
+            const auto module = air::parse_module(std::span(file).subspan(size_t(functions.at(metadata).offset),
+                                                                          size_t(functions[metadata].size)));
+            const std::function<void(uint32_t, int)> print = [&](uint32_t id, int depth) {
+                const auto& n = module.metadata.at(id);
+                std::string pad(size_t(depth) * 2, ' ');
+                if (n.kind == air::Metadata::String) { std::printf("%s\"%s\"\n", pad.c_str(), n.text.c_str()); return; }
+                if (n.kind == air::Metadata::Value) {
+                    const auto& t = module.types.at(n.type);
+                    std::printf("%svalue %u type kind %d bits %u", pad.c_str(), n.value, int(t.kind), t.bits);
+                    if (n.value < module.values.size() && module.values[n.value].kind == air::Constant::Integer)
+                        std::printf(" = %llu", (unsigned long long)module.values[n.value].bits);
+                    std::printf("\n");
+                    return;
+                }
+                if (n.kind == air::Metadata::Empty) { std::printf("%s-\n", pad.c_str()); return; }
+                std::printf("%snode %u\n", pad.c_str(), id);
+                if (depth < 9) for (auto item : n.items) {
+                    if (item == air::kNone) std::printf("%s  null\n", pad.c_str());
+                    else print(item, depth + 1);
+                }
+            };
+            for (const auto& [name, items] : module.named) {
+                if (name != "air.kernel" && name != "air.vertex" && name != "air.fragment") continue;
+                std::printf("!%s\n", name.c_str());
+                for (auto id : items) print(id, 1);
+            }
+            for (const auto& f : module.functions) {
+                if (f.declaration) { std::printf("declare %s\n", f.name.c_str()); continue; }
+                const auto& type = module.types.at(f.type);
+                std::printf("define %s, %zu parameters:", f.name.c_str(), type.members.size());
+                for (auto p : type.members) {
+                    const auto& t = module.types.at(p);
+                    std::printf(" [kind %d bits %u element %d]", int(t.kind), t.bits, t.element == air::kNone ? -1 : int(t.element));
+                }
+                std::printf("\n");
+            }
+            return 0;
+        }
         std::mutex mutex;
         std::map<std::string, std::pair<size_t, size_t>> failures; // message: count, first index
         std::atomic<size_t> next = 0, passed = 0, bytes = 0;
@@ -39,9 +102,15 @@ int main(int argc, char** argv) {
                 try {
                     const auto t0 = std::chrono::steady_clock::now();
                     auto module = air::parse_module(std::span(file).subspan(size_t(functions[i].offset), size_t(functions[i].size)));
+                    if (constants) {
+                        try { air::specialize(module, *constants); }
+                        catch (const std::exception& e) { throw std::runtime_error(std::string("specialization: ") + e.what()); }
+                    }
                     air::TranslateOptions options;
                     options.threadgroup = {8, 8, 1};
                     options.partial_groups = true;
+                    options.threadgroup_memory = threadgroup_memory;
+                    options.advanced_texture_ops = advanced;
                     // Without its vertex function, take the inputs of the fragment function itself.
                     std::vector<air::Varying> varyings;
                     if (functions[i].type == 2) varyings = air::fragment_inputs(module);

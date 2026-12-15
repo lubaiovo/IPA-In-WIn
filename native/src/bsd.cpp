@@ -27,7 +27,10 @@
 #include "guest_process.h"
 #include "network_interfaces.h"
 #include "kernel.h"
+#include "iosurface.h"
 #include "layout.h"
+#include "sandbox_user_state.h"
+#include "sysctl_oids.h"
 
 namespace ipa {
 
@@ -56,6 +59,11 @@ std::string mib_text(const std::vector<int32_t>& mib) {
 // Value of a sysctl: integer, 64-bit integer, string or raw bytes.
 struct SysctlValue {
     std::vector<uint8_t> bytes;
+    // kern_newsysctl.c sysctl_io_string(trunc != 0): a short, nonzero buffer
+    // receives a NUL-terminated prefix instead of ENOMEM.
+    bool truncate = false;
+    // Sizes of the SYSCTL_OUT records when a handler emits more than one.
+    std::vector<size_t> chunks;
     static SysctlValue i32(int32_t v) { return {std::vector<uint8_t>(reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 4)}; }
     static SysctlValue i64(int64_t v) { return {std::vector<uint8_t>(reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 8)}; }
 };
@@ -108,8 +116,7 @@ std::optional<std::string> kernel_build_uuid() {
 // commpage. The virtual device has one kind of cores.
 struct HardwareLeaf { const char* name; int64_t value; bool wide = false, cpus = false; };
 constexpr int64_t feature(uint64_t bit) { return (layout::kCpuCapabilities & bit) != 0; }
-constexpr int32_t kHardwareLeaf = 200;
-constexpr int64_t kPhysicalBytes = int64_t(6) << 30;
+constexpr int64_t kPhysicalBytes = socket_abi::physical_bytes;
 constexpr int32_t kArgMax = 256 * 1024; // xnu-10002.81.5 bsd/sys/syslimits.h, iOS
 constexpr HardwareLeaf hardware_leaves[] = {
     {"physicalcpu", 0, false, true}, {"logicalcpu", 0, false, true}, {"cpu64bit_capable", 1}, {"packages", 1},
@@ -142,7 +149,70 @@ constexpr HardwareLeaf hardware_leaves[] = {
     {"optional.arm.FEAT_CSV3", feature(0x0100000000000000)}, {"optional.arm.FEAT_DIT", feature(0x0200000000000000)},
     {"optional.arm.FEAT_BF16", 0}, {"optional.arm.FEAT_I8MM", 0}, {"optional.arm.FEAT_PAuth2", 0},
     {"optional.arm.FEAT_FPAC", 0}, {"optional.arm.FEAT_ECV", 0},
+    // kern_mib.c gUCNormalMem: commpage.c sets it with kHasUCNormalMemory,
+    // which kCpuCapabilities does not advertise.
+    {"optional.ucnormal_mem", 0},
+    // kern_mib.c sysctl_serialdebugmode: no "serial" in our empty kern.bootargs.
+    {"serialdebugmode", 0},
 };
+
+// sysctl_oids() arranged as kern_newsysctl.c sees sysctl__children: each
+// list in ascending oid_number order (SYSCTL_OID_FOREACH_NUM_ORDER).
+struct OidTreeNode {
+    const SysctlOid* oid = nullptr;
+    std::map<int32_t, OidTreeNode> children;
+    // A CTLTYPE_NODE without a handler; anything else ends a lookup.
+    bool plain_node() const { return oid && (oid->kind & 0xf) == 1 && !oid->handler; }
+};
+
+static const OidTreeNode& oid_tree() {
+    static const OidTreeNode root = [] {
+        OidTreeNode tree;
+        for (const auto& oid : sysctl_oids()) {
+            OidTreeNode* node = &tree;
+            for (const int32_t number : oid.mib) node = &node->children[number];
+            node->oid = &oid;
+        }
+        return tree;
+    }();
+    return root;
+}
+
+static const SysctlOid* registered_oid(const std::vector<int32_t>& mib) {
+    const OidTreeNode* node = &oid_tree();
+    for (const int32_t number : mib) {
+        const auto found = node->children.find(number);
+        if (found == node->children.end()) return nullptr;
+        node = &found->second;
+    }
+    return node->oid;
+}
+
+// kern_newsysctl.c sysctl_sysctl_next_ls. True when an OID follows `name`;
+// next[0..len) is filled, as with the XNU return value 0.
+static bool next_oid(const OidTreeNode& list, const int32_t* name, size_t namelen, int32_t* next, size_t& len,
+                     size_t level) {
+    len = level;
+    for (const auto& [number, oid] : list.children) {
+        *next = number;
+        if (!namelen) {
+            if (!oid.plain_node()) return true;
+            if (oid.children.empty()) continue; // "This node had no children - skip it!"
+            if (next_oid(oid, nullptr, 0, next + 1, len, level + 1)) return true;
+        } else if (number < *name) {
+            continue;
+        } else if (number > *name) {
+            if (!oid.plain_node()) return true;
+            if (next_oid(oid, name + 1, namelen - 1, next + 1, len, level + 1)) return true;
+        } else {
+            if (!oid.plain_node()) continue;
+            if (next_oid(oid, name + 1, namelen - 1, next + 1, len, level + 1)) return true;
+        }
+        namelen = name ? 1 : 0; // XNU would dereference a null name here; no registered node has only empty children
+        len = level;
+    }
+    return false;
+}
 
 // MIB lookup. Values describe the virtual device (see docs: not a hardware
 // emulation of a specific iPhone model).
@@ -156,8 +226,52 @@ static std::optional<SysctlValue> sysctl_value(Cpu& c, const std::vector<int32_t
         case 1: return str0("Darwin");                                     // KERN_OSTYPE
         case 2: return str0("23.3.0");                                     // KERN_OSRELEASE (iOS 17.3)
         case 3: return SysctlValue::i32(199506);                           // KERN_OSREV
-        case 4: return str0("Darwin Kernel Version 23.3.0: ipa-runner");   // KERN_VERSION
-        case 10: return str0("ipa-runner");                                // KERN_HOSTNAME
+        case 4: return str0(kKernelVersion);                              // KERN_VERSION
+        case 10: {                                                         // KERN_HOSTNAME
+            // kern_sysctl.c sysctl_hostname (!XNU_TARGET_OS_OSX): a task that
+            // is neither a platform binary nor entitled to the user-assigned
+            // device name reads "localhost"; sysctl_io_string truncates.
+            const auto& sig = p.executable_signature;
+            const auto entitled = sig ? signed_boolean_entitlement(*sig,
+                "com.apple.developer.device-information.user-assigned-device-name") : std::optional<bool>(false);
+            if (!entitled) return std::nullopt;
+            auto v = str0(*entitled ? "ipa-runner" : "localhost");
+            v.truncate = true;
+            return v;
+        }
+        // kern_sysctl.c SYSCTL_INT(_kern, KERN_HOSTID): the kernel's hostid,
+        // never set on iOS (initial value 0).
+        case 11: return SysctlValue::i32(0);                               // KERN_HOSTID
+        // param.c and unix_startup.c: the xsmall iPhoneOS configuration clips
+        // desiredvnodes to CONFIG_VNODES (1024). osfmk startup.c scales a
+        // 3..8 GB device by 2: maxproc NPROC (1000) * 2, maxprocperuid 2/3 of it.
+        case 5: return SysctlValue::i32(1024);                             // KERN_MAXVNODES
+        case 6: return SysctlValue::i32(2000);                             // KERN_MAXPROC
+        case 30: return SysctlValue::i32(1333);                            // KERN_MAXPROCPERUID
+        case 9: return SysctlValue::i32(0);      // KERN_SECURELVL: kern_sysctl.c, not INSECURE
+        case 12: {                               // KERN_CLOCKRATE: kern_clock.c sysctl_clockrate
+            const int32_t info[5] = {100, 10000, 0, 100, 100}; // hz, tick, tickadj, stathz, profhz
+            const auto bytes = reinterpret_cast<const uint8_t*>(info);
+            return SysctlValue{{bytes, bytes + sizeof info}};
+        }
+        case 22: return str0("");                // KERN_NISDOMAINNAME: domainname is never set
+        // sysctl_usrstack: the low 32 bits of p->user_stack.
+        case 35: return SysctlValue::i32(int32_t(c.thread.stack_low + c.thread.stack_size)); // KERN_USRSTACK32
+        // MASTER xsmall: CONFIG_AIO_MAX, CONFIG_AIO_PROCESS_MAX, CONFIG_AIO_THREAD_COUNT.
+        case 46: return SysctlValue::i32(20);                              // KERN_AIOMAX
+        case 47: return SysctlValue::i32(8);                               // KERN_AIOPROCMAX
+        case 48: return SysctlValue::i32(2);                               // KERN_AIOTHREADS
+        // Process and thread flags this kernel never sets: P_LDELAYTERM,
+        // P_LRAGE_VNODES / UT_RAGE_VNODES, P_CHECKOPENEVT; RB_SAFEBOOT.
+        case 53: case 68: case 70: case 66: return SysctlValue::i32(0);
+        case 54: return SysctlValue::i32(0);     // KERN_SHREG_PRIVATIZABLE: not implemented by XNU
+        case 64: return SysctlValue::i32(0);     // KERN_SPECULATIVE_READS: vfs_cluster.c default
+        case 62: {                               // KERN_PROCNAME: p_name, 2 * MAXCOMLEN, truncating
+            const auto& path = p.files.executable_path;
+            auto v = str0(path.substr(path.find_last_of('/') + 1).substr(0, 32));
+            v.truncate = true;
+            return v;
+        }
         case 14: break;                                                    // KERN_PROC: needs arguments
         case 7: return SysctlValue::i32(10240);                            // KERN_MAXFILES
         case 29: return SysctlValue::i32(KernelFiles::max_files_per_process); // KERN_MAXFILESPERPROC
@@ -194,8 +308,11 @@ static std::optional<SysctlValue> sysctl_value(Cpu& c, const std::vector<int32_t
         case 23: return SysctlValue::i32(24000000);                        // HW_TB_FREQ
         default: break;
         }
-        if (mib[1] >= kHardwareLeaf && size_t(mib[1] - kHardwareLeaf) < std::size(hardware_leaves)) {
-            const auto& leaf = hardware_leaves[mib[1] - kHardwareLeaf];
+    }
+    if (mib.size() >= 2 && mib[0] == 6) {
+        const auto* oid = registered_oid(mib);
+        if (oid && oid->hardware_leaf >= 0 && size_t(oid->hardware_leaf) < std::size(hardware_leaves)) {
+            const auto& leaf = hardware_leaves[oid->hardware_leaf];
             if (leaf.cpus) return SysctlValue::i32(ncpu);
             return leaf.wide ? SysctlValue::i64(leaf.value) : SysctlValue::i32(int32_t(leaf.value));
         }
@@ -232,8 +349,11 @@ static SysctlValue process_info(Cpu& c) {
     const auto& path = c.proc.files.executable_path;
     auto name = path.substr(path.find_last_of('/') + 1);
     std::memcpy(v.bytes.data() + 243, name.data(), std::min<size_t>(16, name.size()));
-    // One guest credential, mobile uid/gid with one group, no controlling tty.
-    for (auto at : {392, 396, 400, 404, 420, 428}) put(at, uint32_t(501));
+    // One guest credential with one group (sys/sysctl.h eproc: e_pcred
+    // p_ruid, p_svuid, p_rgid, p_svgid; e_ucred cr_uid, cr_groups[0]), no
+    // controlling tty.
+    for (auto at : {392, 396, 420}) put(at, c.proc.euid());
+    for (auto at : {400, 404, 428}) put(at, c.proc.egid());
     put(416, uint32_t(1));
     put(424, int16_t(1));
     put(560, kLaunchd); // e_ppid
@@ -277,10 +397,211 @@ static bool self_procargs(Cpu& c, IpcDomain& domain, const std::vector<int32_t>&
     return true;
 }
 
+// The fixed CTL_KERN numbers below OID_AUTO_START (100), as the iPhoneOS
+// RELEASE kernel registers them: xnu-10002.81.5 bsd/sys/sysctl.h numbers,
+// config/MASTER.arm64.iPhoneOS (xsmall; BSD_RELEASE has no netboot, coredump,
+// sysv or COUNT_SYSCALLS; kern.nx is DEVELOPMENT || DEBUG; kern.procargs is
+// XNU_TARGET_OS_OSX). kern_newsysctl.c sysctl_root: an unknown number or a
+// handlerless node is ENOENT, a leaf with extra components EISDIR, a write to
+// a read-only leaf EPERM, and a write by a non-root caller to a leaf without
+// CTLFLAG_ANYBODY EPERM before the handler runs. A value of nothing means the
+// leaf's read continues to the ordinary path (sysctl_value or a later branch).
+// Wall-clock microseconds at the virtual boot: the origin of the 24 MHz
+// counter, kern.boottime and the virtual PMU RTC. Fixed on first use.
+static int64_t virtual_boot_us(Cpu& c) {
+    static const int64_t boot_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() - int64_t(c.GetCNTPCT() / 24);
+    return boot_us;
+}
+
+// The virtual PMU RTC (32768 Hz) at a 24 MHz counter value; it never sleeps.
+static uint64_t virtual_rtc_ticks(uint64_t now) {
+    return now / 24000000 * 32768 + now % 24000000 * 32768 / 24000000;
+}
+
+static std::optional<bool> legacy_kern_sysctl(Cpu& c, const std::vector<int32_t>& mib) {
+    const uint64_t oldp = c.x(2), oldlenp = c.x(3), newp = c.x(4), newlen = c.x(5);
+    const int32_t n = mib[1];
+    switch (n) {
+    case 13: case 15: case 16: case 23: case 25: case 26: case 27: case 28: case 31: case 33:
+    case 34: case 36: case 38: case 39: case 40: case 41: case 42: case 43: case 44: case 45:
+    case 50: case 51: case 52: case 55: case 56: case 57: case 60: case 63: case 67:
+        return fail(c, kDarwinENOENT), true;
+    // Handlerless nodes: proc, ipc, posix, tfp, tty.
+    case 14: case 32: case 58: case 61: case 69:
+        if (mib.size() == 2) return fail(c, kDarwinENOENT), true;
+        return std::nullopt;
+    case 24: // kdebug.c: CTLTYPE_NODE | CTLFLAG_RD with kdebug_sysctl
+        if (newp) return fail(c, 1 /* EPERM */), true;
+        if (mib.size() == 2) return fail(c, 45 /* ENOTSUP: no operation */), true;
+        return std::nullopt;
+    case 49: return std::nullopt; // procargs2 is a node with a handler
+    default: break;
+    }
+    if (n >= 72) return fail(c, kDarwinENOENT), true; // below OID_AUTO_START, unregistered
+    if (mib.size() != 2) return fail(c, 21 /* EISDIR */), true;
+    if (n == 71) {
+        // kern_sysctl.c sysctl_handle_kern_threadname (CTLFLAG_ANYBODY). The
+        // length is strlen of the uthread's name, or MAXTHREADNAMESIZE - 1
+        // before one is allocated; the name is copied without its NUL.
+        auto& thread = c.thread;
+        uint64_t len = 0;
+        if (oldlenp) {
+            auto stored = c.proc.mem.load<uint64_t>(oldlenp);
+            if (!stored) return fail(c, kDarwinEFAULT), true;
+            len = *stored;
+        }
+        const size_t current = thread.bsd_name_allocated
+            ? std::find(thread.bsd_name.begin(), thread.bsd_name.end(), '\0') - thread.bsd_name.begin()
+            : thread.bsd_name.size() - 1;
+        if (oldp) {
+            if (len < current) {
+                if (oldlenp && !c.proc.mem.store<uint64_t>(oldlenp, 0)) return fail(c, kDarwinEFAULT), true;
+                return fail(c, kDarwinENOMEM), true;
+            }
+            if (thread.bsd_name_allocated && current && !c.proc.mem.write(oldp, thread.bsd_name.data(), current))
+                return fail(c, kDarwinEFAULT), true;
+        }
+        if (newp) {
+            if (newlen > thread.bsd_name.size() - 1) return fail(c, 63 /* ENAMETOOLONG */), true;
+            decltype(thread.bsd_name) name{};
+            if (newlen && !c.proc.mem.read(newp, name.data(), size_t(newlen))) return fail(c, kDarwinEFAULT), true;
+            thread.bsd_name = name;
+            thread.bsd_name_allocated = true;
+        }
+        if (oldlenp && !c.proc.mem.store<uint64_t>(oldlenp, current)) return fail(c, kDarwinEFAULT), true;
+        ok(c, 0);
+        return true;
+    }
+    if (newp) {
+        // procname, rage_vnode and check_openevt are CTLFLAG_ANYBODY; their
+        // handlers change process state this kernel does not keep yet.
+        if (n == 62 || n == 68 || n == 70) {
+            c.fault("sysctl write to " + mib_text(mib) + " is not implemented", c.pc() - 4, 0);
+            return true;
+        }
+        return fail(c, 1 /* EPERM */), true;
+    }
+    // kern_symfile.c get_kernel_symfile returns KERN_FAILURE (5), which
+    // sysctl_symfile passes on as the error: EIO.
+    if (n == 37) return fail(c, 5 /* EIO */), true;
+    return std::nullopt;
+}
+
 static bool do_sysctl(Cpu& c, IpcDomain& domain, std::vector<int32_t> mib) {
     const uint64_t oldp = c.x(2), oldlenp = c.x(3), newp = c.x(4);
     std::optional<SysctlValue> v;
+    // A handler's SYSCTL_IN, which follows its SYSCTL_OUT: run after the old
+    // value has been copied out without error. Returns an errno.
+    std::function<int()> commit;
+    static const std::vector<int32_t> sandbox_audio_active{100, 100, 101, 100};
+    // kern_newsysctl.c sysctl_root checks CTLFLAG_WR even for root.
+    if (newp && mib.size() >= 2 && mib[0] == 6) {
+        const auto* oid = registered_oid(mib);
+        if (oid && oid->hardware_leaf >= 0 && !(oid->kind & 0x40000000u)) return fail(c, 1 /* EPERM */), true;
+    }
+    // The write authorization below is the non-root caller's (EPERM before a
+    // handler without CTLFLAG_ANYBODY). A superuser's write reaches handlers
+    // this kernel does not have, except kern.threadname's and the sandbox's
+    // audio_active. CTL_UNSPEC queries (sysctl.name2oid and the like) take
+    // their input as "new".
+    // kern.grade_cputype takes its input as "new" and changes nothing.
+    if (newp && c.proc.euid() == 0 && !mib.empty() && mib[0] != 0 && !(mib.size() == 2 && mib[0] == 1 && mib[1] == 71) &&
+        mib != sandbox_audio_active && mib != std::vector<int32_t>{1, 119}) {
+        c.fault("sysctl write to " + mib_text(mib) + " by the superuser is not implemented", c.pc() - 4, 0);
+        return true;
+    }
     if (mib.size() >= 2 && mib[0] == 1 && mib[1] == 49) return self_procargs(c, domain, mib);
+    // kern_newsysctl.c sysctl_root over the registered tree: naming a node
+    // without a handler is ENOENT, components past a leaf are EISDIR. A
+    // number this tree lacks continues to the fixed-number handling below.
+    {
+        const OidTreeNode* node = &oid_tree();
+        size_t used = 0;
+        while (used < mib.size()) {
+            const auto found = node->children.find(mib[used]);
+            if (found == node->children.end()) break;
+            node = &found->second;
+            ++used;
+            if (!node->plain_node()) break;
+        }
+        if (node->oid && node->plain_node() && used == mib.size()) return fail(c, kDarwinENOENT), true;
+        if (node->oid && !node->plain_node() && (node->oid->kind & 0xf) != 1 && used < mib.size())
+            return fail(c, 21 /* EISDIR */), true;
+    }
+    if (mib.size() >= 2 && mib[0] == 0 && mib[1] <= 4 && mib[1] != 3) {
+        // sysctl.debug, sysctl.name, sysctl.next, sysctl.oidfmt: read-only.
+        if (newp) return fail(c, 1 /* EPERM */), true;
+        const int32_t* name = mib.data() + 2;
+        const size_t namelen = mib.size() - 2;
+        std::array<int32_t, 12> padded{}; // the rest of sysctl()'s name[CTL_MAXNAME]
+        std::copy(mib.begin() + 2, mib.end(), padded.begin());
+        if (mib[1] == 0) {
+            // sysctl_sysctl_debug dumps the tree to the kernel log and
+            // returns ENOENT.
+            return fail(c, kDarwinENOENT), true;
+        } else if (mib[1] == 1) {
+            // sysctl_sysctl_name: one SYSCTL_OUT per component (a dot before
+            // all but the first), numbers once the tree ends, then a NUL.
+            SysctlValue out;
+            const auto emit = [&](const std::string& text) {
+                out.bytes.insert(out.bytes.end(), text.begin(), text.end());
+                out.chunks.push_back(text.size());
+            };
+            const OidTreeNode* list = &oid_tree();
+            for (size_t i = 0; i < namelen;) {
+                if (!list) {
+                    if (!out.bytes.empty()) emit(".");
+                    emit(std::to_string(name[i]));
+                    ++i;
+                    continue;
+                }
+                const OidTreeNode* deeper = nullptr;
+                if (const auto found = list->children.find(name[i]); found != list->children.end()) {
+                    if (!out.bytes.empty()) emit(".");
+                    emit(found->second.oid->name + std::string(found->second.oid->name).rfind('.') + 1);
+                    ++i;
+                    if (found->second.plain_node()) deeper = &found->second;
+                }
+                list = deeper;
+            }
+            out.bytes.push_back(0);
+            out.chunks.push_back(1);
+            v = std::move(out);
+        } else if (mib[1] == 2) {
+            // sysctl_sysctl_next: ENOENT past the last registered leaf.
+            std::array<int32_t, 12> next{};
+            size_t len = 0;
+            if (!next_oid(oid_tree(), padded.data(), namelen, next.data(), len, 1)) return fail(c, kDarwinENOENT), true;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(next.data());
+            v = SysctlValue{{bytes, bytes + len * sizeof(int32_t)}};
+        } else {
+            // sysctl_sysctl_oidfmt: the oid_kind, then oid_fmt with its NUL;
+            // ENOENT for an unknown name or an OID without a format.
+            const OidTreeNode* node = &oid_tree();
+            size_t used = 0;
+            while (true) {
+                if (used >= padded.size()) return fail(c, kDarwinENOENT), true;
+                const auto found = node->children.find(padded[used]);
+                if (found == node->children.end()) return fail(c, kDarwinENOENT), true;
+                node = &found->second;
+                ++used;
+                if (!node->plain_node()) {
+                    if ((node->oid->kind & 0xf) != 1 && used != namelen) return fail(c, 21 /* EISDIR */), true;
+                    break;
+                }
+                if (used == namelen) break;
+            }
+            if (!node->oid->fmt) return fail(c, kDarwinENOENT), true;
+            SysctlValue out;
+            const auto* kind = reinterpret_cast<const uint8_t*>(&node->oid->kind);
+            out.bytes.assign(kind, kind + sizeof(uint32_t));
+            out.bytes.insert(out.bytes.end(), node->oid->fmt, node->oid->fmt + std::strlen(node->oid->fmt) + 1);
+            out.chunks = {sizeof(uint32_t), std::strlen(node->oid->fmt) + 1};
+            v = std::move(out);
+        }
+        (void)name;
+    }
     // kern_mib.c and the 21D61 CTL_HW OID table omit DISKNAMES, DISKSTATS,
     // FLOATINGPT and MACHINE_ARCH. Lookup fails before checking write access.
     if (mib.size() >= 2 && mib[0] == 6 && (mib[1] == 8 || mib[1] == 9 || mib[1] == 11 || mib[1] == 12))
@@ -297,8 +618,12 @@ static bool do_sysctl(Cpu& c, IpcDomain& domain, std::vector<int32_t> mib) {
         // sysctl_bus_frequency and sysctl_cpu_frequency on arm64 RELEASE.
         if (mib[1] == 14 || mib[1] == 15) return fail(c, kDarwinENOENT), true;
     }
+    if (mib.size() >= 2 && mib[0] == 1 && mib[1] >= 1 && mib[1] < 100)
+        if (auto handled = legacy_kern_sysctl(c, mib)) return *handled;
     if (mib == std::vector<int32_t>{1, 8} && newp) return fail(c, 1 /* EPERM */), true;
-    if (mib == std::vector<int32_t>{0, 3}) {
+    if (v) {
+        // Produced by the sysctl.* handlers above.
+    } else if (mib == std::vector<int32_t>{0, 3}) {
         // xnu-10002.81.5 kern_newsysctl.c sysctl_sysctl_name2oid(): input
         // is counted, need not be NUL terminated; one trailing dot is allowed.
         const auto length = c.x(5);
@@ -314,7 +639,37 @@ static bool do_sysctl(Cpu& c, IpcDomain& domain, std::vector<int32_t> mib) {
         if (oid->empty()) return fail(c, kDarwinENOENT), true;
         const auto* data = reinterpret_cast<const uint8_t*>(oid->data());
         v = SysctlValue{{data, data + oid->size() * sizeof(int32_t)}};
-    } else if (mib.size() >= 4 && mib[0] == 100 && mib[1] == 100 && mib[2] == 101 && mib[3] == 100) {
+    } else if (mib == sandbox_audio_active) {
+        // 21D61 com.apple.security.sandbox OID 0xfffffff02a769c18:
+        // CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY, registered before
+        // sentinel (0xfffffff02a160128). Its handler 0xfffffff028274b40 is
+        // sysctl_handle_int on the kext's int (initially 0): the old value
+        // out, then a 4-byte new value, or an 8-byte one that must fit an int
+        // (ERANGE). The CoreAudio HAL sets it while audio I/O runs; nothing
+        // in this kernel suspends tasks by it.
+        const uint64_t newlen = c.x(5);
+        {
+            std::lock_guard lock(domain.mutex);
+            v = SysctlValue::i32(domain.sandbox_audio_active);
+        }
+        if (newp) commit = [&c, &domain, newp, newlen]() -> int {
+            int32_t value;
+            if (newlen == 8) {
+                const auto wide = c.proc.mem.load<int64_t>(newp);
+                if (!wide) return kDarwinEFAULT;
+                if (*wide != int32_t(*wide)) return 34; // ERANGE
+                value = int32_t(*wide);
+            } else {
+                if (newlen < 4) return kDarwinEINVAL; // sysctl_new_user
+                const auto narrow = c.proc.mem.load<int32_t>(newp);
+                if (!narrow) return kDarwinEFAULT;
+                value = *narrow;
+            }
+            std::lock_guard lock(domain.mutex);
+            domain.sandbox_audio_active = value;
+            return 0;
+        };
+    } else if (mib.size() >= 4 && mib[0] == 100 && mib[1] == 100 && mib[2] == 101 && mib[3] == 101) {
         // 21D61 com.apple.security.sandbox: read-only CTLTYPE_STRING OID at
         // 0xfffffff02a769c80, arg1 0xfffffff027d933c0, arg2 13. Initialization
         // at 0xfffffff02a1605d4..608 fills the .sb-XXXXXXXX suffix with a
@@ -355,7 +710,7 @@ static bool do_sysctl(Cpu& c, IpcDomain& domain, std::vector<int32_t> mib) {
         if (command == 7) return fail(c, 45 /* ENOTSUP */), true; // LCID
         const int wanted = mib.size() == 4 ? mib[3] : 0;
         const bool listed = !command || (command == 1 && wanted == int(c.proc.pid)) || (command == 2 && !wanted) || // ALL, PID, PGRP
-                            ((command == 5 || command == 6) && wanted == 501); // UID, RUID
+                            (command == 5 && uint32_t(wanted) == c.proc.euid()) || (command == 6 && uint32_t(wanted) == c.proc.audit_token[3]); // UID, RUID
         v = listed ? process_info(c) : SysctlValue{}; // TTY (4): no controlling terminal
         if (!oldp) v->bytes.resize(v->bytes.size() + 5 * 648);
     } else if (mib == std::vector<int32_t>{7, 100, 100}) {
@@ -385,6 +740,14 @@ static bool do_sysctl(Cpu& c, IpcDomain& domain, std::vector<int32_t> mib) {
         // (LLVM TargetParser/Host.cpp: A15/M2) and CPUFAMILY_ARM_COLL (A17 Pro).
         if (newp) return fail(c, 1 /* EPERM */), true;
         v = SysctlValue::i32(ipa_device_is_m2_ipad(&c.proc.opts.display) ? int32_t(0xda33d83du) : 0x2876f5b5);
+    } else if (mib == std::vector<int32_t>{6, 121}) {
+        // xnu-10002.81.5 kern_mib.c HW_LOCAL_CPUSUBFAMILY: a read-only int from
+        // osfmk/arm/cpuid.c cpuid_get_cpusubfamily. Its list stops at A14/M1:
+        // the iPhone cores (Typhoon .. Firestorm) are CPUSUBFAMILY_ARM_HP and
+        // their iPad variants (Capri, Elba, Myst, Aruba, Tonga) CPUSUBFAMILY_ARM_HG
+        // (mach/machine.h). The A17 Pro iPhone and the M2 iPad follow the same split.
+        if (newp) return fail(c, 1 /* EPERM */), true;
+        v = SysctlValue::i32(ipa_device_is_m2_ipad(&c.proc.opts.display) ? 2 /* ARM_HG */ : 1 /* ARM_HP */);
     } else if (mib == std::vector<int32_t>{6, 103} || mib == std::vector<int32_t>{6, 104}) {
         // xnu-10002.81.5 kern_mib.c::sysctl_hw_generic reads logical_cpu_max
         // or physical_cpu_max from HOST_BASIC_INFO. Each virtual core has one thread.
@@ -456,11 +819,136 @@ static bool do_sysctl(Cpu& c, IpcDomain& domain, std::vector<int32_t> mib) {
         // bsd/sys/_types/_user64_timeval.h: seconds, useconds, zero padding.
         // Anchor the virtual 24 MHz uptime counter to the guest wall clock.
         if (newp) return fail(c, 1), true; // kern_newsysctl.c: CTLFLAG_RD -> EPERM
-        static const int64_t boot_us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count() - int64_t(c.GetCNTPCT() / 24);
+        const int64_t boot_us = virtual_boot_us(c);
         struct { int64_t sec; int32_t usec, pad; } tv{boot_us / 1000000, int32_t(boot_us % 1000000), 0};
         const auto bytes = reinterpret_cast<const uint8_t*>(&tv);
         v = SysctlValue{{bytes, bytes + sizeof tv}};
+    } else if (mib == std::vector<int32_t>{1, 32, 1}) {
+        // xnu-10002.81.5 uipc_socket2.c sysctl_sb_max (KIPC_MAXSOCKBUF,
+        // CTLTYPE_INT | CTLFLAG_RW, no CTLFLAG_ANYBODY): sb_max starts at
+        // SB_MAX (8 MB). uipc_mbuf.c mbinit lowers it to high_sb_max =
+        // nmbclusters << (MCLSHIFT - 4) when that is smaller and above 1 MB;
+        // unix_startup.c / mbuf_default_ncl size the pool from mem_actual
+        // (ncl_table: 96 MB for 4..8 GB), so nmbclusters = 96 MB >> MCLSHIFT.
+        if (newp) return fail(c, 1 /* EPERM: mobile, no CTLFLAG_ANYBODY */), true;
+        v = SysctlValue::i32(int32_t(socket_abi::sb_max));
+    } else if (mib == std::vector<int32_t>{1, 113}) {
+        // iokit/Kernel/IOPMrootDomain.cpp sysctl_sleepwaketime over
+        // gIOLastWakeTime, a static timeval set only on wake from sleep. This
+        // virtual device has never slept: user64_timeval {0, 0} (16 bytes).
+        if (newp) return fail(c, 1 /* EPERM */), true;
+        v = SysctlValue{std::vector<uint8_t>(16, 0)};
+    } else if (mib == std::vector<int32_t>{1, 118}) {
+        // xnu-10002.81.5 bsd/kern/stackshot.c sysctl_stackshot_stats: for
+        // root and for tasks with the stats entitlement. stackshot_get_timing
+        // reports {last start, last end, count, total duration}, which only a
+        // stackshot changes; this kernel has no stack_snapshot_with_config,
+        // so they keep their initial zeros. SYSCTL_OUT of MIN(32, oldlen).
+        if (c.proc.euid() != 0) {
+            const auto& sig = c.proc.executable_signature;
+            const auto entitled = sig ? signed_boolean_entitlement(*sig, "com.apple.private.stackshot.stats")
+                                      : std::optional<bool>(false);
+            if (!entitled.has_value()) {
+                c.fault("kern.stackshot_stats cannot decode the verified task entitlements", c.pc() - 4, 0);
+                return true;
+            }
+            if (!*entitled) return fail(c, 1 /* EPERM */), true;
+        }
+        if (newp) return fail(c, 1 /* EPERM */), true;
+        size_t size = 32;
+        if (oldp && oldlenp) {
+            const auto room = c.proc.mem.load<uint64_t>(oldlenp);
+            if (!room) return fail(c, kDarwinEFAULT), true;
+            size = size_t(std::min<uint64_t>(size, *room));
+        }
+        v = SysctlValue{std::vector<uint8_t>(size, 0)};
+    } else if (mib == std::vector<int32_t>{1, 119}) {
+        // xnu-10002.81.5 bsd/kern/kern_sysctl.c sysctl_grade_cputype
+        // (CTLFLAG_RW | CTLFLAG_ANYBODY; 21D61 OID 0xfffffff02792a280, kind
+        // 0xd4e00005 "S"): SYSCTL_IN of {cpu_type_t, cpu_subtype_t} first,
+        // then SYSCTL_OUT of the int grade. sysctl_new_user: no new pointer
+        // leaves the tuple zero; fewer than 8 bytes is EINVAL.
+        std::array<int32_t, 2> tuple{};
+        if (newp) {
+            if (c.x(5) < sizeof tuple) return fail(c, kDarwinEINVAL), true;
+            if (!c.proc.mem.read(newp, tuple.data(), sizeof tuple)) return fail(c, kDarwinEFAULT), true;
+        }
+        // bsd/dev/arm/kern_machdep.c grade_binary on this arm64e host
+        // (cpu_subtype() is CPU_SUBTYPE_ARM64E, as hw.cpusubtype reports).
+        // A 32-bit type maps through cpu_subtype32 to 0 and the CPU_TYPE_ARM
+        // table is not built for __arm64__: every non-ARM64 type grades 0.
+        const int32_t type = tuple[0];
+        const uint32_t subtype = uint32_t(tuple[1]) & ~0xff000000u; // ~CPU_SUBTYPE_MASK
+        const uint32_t features = uint32_t(tuple[1]) & 0xff000000u;
+        int32_t grade = 0;
+        if (type == 0x0100000c /* CPU_TYPE_ARM64 */) {
+            if (subtype == 2 /* CPU_SUBTYPE_ARM64E */) {
+                // grade_arm64e_binary (XNU_TARGET_OS_IOS): unversioned arm64e
+                // slices are not ABI compatible; the current ptrauth ABI
+                // version (0) is preferred over arm64, a future one is 11.
+                if (features & 0x80000000u /* CPU_SUBTYPE_PTRAUTH_ABI */)
+                    grade = ((features & 0x0f000000u) >> 24) == 0 ? 12 : 11;
+            } else if (subtype == 1 /* CPU_SUBTYPE_ARM64_V8 */) {
+                grade = 10;
+            } else if (subtype == 0 /* CPU_SUBTYPE_ARM64_ALL */) {
+                grade = 9;
+            }
+        }
+        v = SysctlValue::i32(grade);
+    } else if (mib == std::vector<int32_t>{1, 114}) {
+        // 21D61 AppleSPMIPMU kern.monotonicclock (handler 0xfffffff029337594):
+        // vtable +0x598 (0xfffffff029339340) returns the +0x5a8 RTC tick read
+        // >> 15, the 32768 Hz counter in seconds; SYSCTL_OUT of 4 bytes.
+        if (newp) return fail(c, 1 /* EPERM */), true;
+        v = SysctlValue::i32(int32_t(uint32_t(virtual_rtc_ticks(c.GetCNTPCT()) >> 15)));
+    } else if (mib == std::vector<int32_t>{1, 116}) {
+        // AppleSPMIPMU kern.monotonicclock_rate_usecs: SYSCTL_QUAD over a
+        // global initialised to 1000000 and shifted right by 15 at
+        // registration (0xfffffff029337284..290); sysctl_handle_quad ->
+        // sysctl_io_number, which returns an int to a 4-byte buffer.
+        if (newp) return fail(c, 1 /* EPERM */), true;
+        uint64_t capacity = 0;
+        if (oldlenp) {
+            const auto stored = c.proc.mem.load<uint64_t>(oldlenp);
+            if (!stored) return fail(c, kDarwinEFAULT), true;
+            capacity = *stored;
+        }
+        constexpr int64_t rate = 1000000 >> 15;
+        v = oldp && capacity == 4 ? SysctlValue::i32(int32_t(rate)) : SysctlValue::i64(rate);
+    } else if (mib == std::vector<int32_t>{1, 117}) {
+        // AppleSPMIPMU kern.monotoniclock_offset_usecs (handler
+        // 0xfffffff029337788): the PMU's signed 48-bit RTC offset, converted
+        // with trunc(t / 32768) * 1e6 + ((t % 32768) * 1e6 >> 15); RTC plus
+        // offset is calendar time. The virtual RTC starts at the virtual
+        // boot, so its offset is kern.boottime in 32768 Hz ticks.
+        if (newp) {
+            // The handler would SYSCTL_IN the value and reprogram the PMU.
+            c.fault("sysctl write to kern.monotoniclock_offset_usecs (PMU RTC offset) is not implemented", c.pc() - 4, 0);
+            return true;
+        }
+        const int64_t t = int64_t(uint64_t(virtual_boot_us(c)) * 32768 / 1000000);
+        const int64_t whole = t / 32768, rest = t - whole * 32768;
+        v = SysctlValue::i64(whole * 1000000 + int64_t(uint64_t(rest * 1000000) >> 15));
+    } else if (mib == std::vector<int32_t>{1, 115}) {
+        // 21D61 com.apple.driver.AppleSPMIPMU registers this read-only QUAD
+        // (handler 0xfffffff029337608). It latches the PMU RTC, a 32768 Hz
+        // counter, as microseconds, (ticks >> 15) * 1e6 + ((ticks & 0x7fff)
+        // * 1e6 >> 15); when req->oldlen >= 9 it also returns the mach time
+        // of the latch (struct latched_time, osfmk clock.c), else only the
+        // first 8 bytes. The virtual PMU counts from the virtual boot, the
+        // origin of the 24 MHz counter and of kern.boottime; it never sleeps.
+        if (newp) return fail(c, 1 /* EPERM */), true;
+        uint64_t capacity = 0;
+        if (oldlenp) {
+            const auto stored = c.proc.mem.load<uint64_t>(oldlenp);
+            if (!stored) return fail(c, kDarwinEFAULT), true;
+            capacity = *stored;
+        }
+        const uint64_t now = c.GetCNTPCT();
+        const uint64_t ticks = virtual_rtc_ticks(now);
+        const uint64_t latched[2] = {(ticks >> 15) * 1000000 + (((ticks & 0x7fff) * 1000000) >> 15), now};
+        const auto bytes = reinterpret_cast<const uint8_t*>(latched);
+        v = SysctlValue{{bytes, bytes + (capacity >= 9 ? 16 : 8)}};
     } else if (mib == std::vector<int32_t>{1, 100}) {
         // kern_sysctl.c sysctl_dyld_flags(): only pid 1 can write it.
         // This process is an App, never launchd. Initial value 0
@@ -537,6 +1025,94 @@ static bool do_sysctl(Cpu& c, IpcDomain& domain, std::vector<int32_t> mib) {
             return true;
         }
         v = str0(*uuid);
+    } else if (mib.size() >= 2 && mib[0] == 2 && mib[1] < 100) {
+        // CTL_VM fixed numbers: xnu-10002.81.5 kern_sysctl.c registers only
+        // VM_LOADAVG and VM_SWAPUSAGE (read-only structs); vmmeter and
+        // machfactor have no OID, so sysctl_root reports ENOENT.
+        if (mib[1] != 2 && mib[1] != 5) return fail(c, kDarwinENOENT), true;
+        if (mib.size() != 2) return fail(c, 21 /* EISDIR */), true;
+        if (newp) return fail(c, 1 /* EPERM */), true;
+        if (mib[1] == 5) {
+            // dp_backing_file.c macx_swapinfo without VM_CONFIG_SWAP_IS_PRESENT:
+            // zero total, available, page size and encryption (struct xsw_usage).
+            v = SysctlValue{std::vector<uint8_t>(32)};
+        } else {
+            // osfmk sched_average.c: when the 5 s deadline has passed,
+            // compute_averunnable runs 1 + overdue periods times (at most
+            // SCHED_TICK_MAX_DELTA) with sched_nrun, the runnable threads of
+            // the system; kern_synch.c applies exp(-1/12), exp(-1/60) and
+            // exp(-1/180) in FSCALE (2048) fixed point. Every task in this
+            // IpcDomain is the system; a thread waiting in the kernel is not runnable.
+            constexpr uint64_t period = 5ull * 24000000;
+            constexpr uint32_t cexp[3] = {1884, 2014, 2036};
+            std::array<uint32_t, 3> ldavg;
+            {
+                std::lock_guard lock(domain.mutex);
+                const uint64_t now = c.GetCNTPCT();
+                if (now >= domain.load_average_deadline) {
+                    uint32_t nrun = 0;
+                    for (const auto& [pid, task] : domain.live_tasks) {
+                        for (const auto& thread : task->threads()) {
+                            int suspended = 0;
+                            if (thread->run_state(suspended) == 1) ++nrun;
+                        }
+                    }
+                    const uint64_t invokes = std::min<uint64_t>(8, 1 + (now - domain.load_average_deadline) / period);
+                    for (uint64_t k = 0; k < invokes; ++k)
+                        for (int i = 0; i < 3; ++i)
+                            domain.load_average[i] = (cexp[i] * domain.load_average[i] + nrun * 2048u * (2048u - cexp[i])) >> 11;
+                    domain.load_average_deadline = now + period;
+                }
+                ldavg = domain.load_average;
+            }
+            // bsd/sys/sysctl.h user64_loadavg: fixpt_t ldavg[3], user64_long_t fscale.
+            struct { uint32_t ldavg[3], pad; int64_t fscale; } info{{ldavg[0], ldavg[1], ldavg[2]}, 0, 2048};
+            const auto bytes = reinterpret_cast<const uint8_t*>(&info);
+            v = SysctlValue{{bytes, bytes + sizeof info}};
+        }
+    } else if (mib.size() >= 3 && mib[0] == 3 && mib[1] == 0 && (mib[2] == 1 || mib[2] == 2)) {
+        // xnu-10002.81.5 vfs_subr.c vfs.generic: VFS_MAXTYPENUM (read-only
+        // int, one past the highest type number) and VFS_CONF
+        // (sysctl_vfs_generic_conf, struct vfsconf of sys/mount.h, 40 bytes).
+        // The registered types are the ones getfsstat reports as f_type:
+        // ipa-rofs (1, "/" and the cache files) and ipa-memfs (2, the data volume).
+        if (newp) return fail(c, 1 /* EPERM: read-only */), true;
+        if (mib[2] == 1) {
+            if (mib.size() != 3) return fail(c, 20 /* ENOTDIR */), true;
+            v = SysctlValue::i32(3);
+        } else {
+            if (mib.size() == 3) return fail(c, 21 /* EISDIR */), true;
+            if (mib.size() > 4) return fail(c, 20 /* ENOTDIR */), true;
+            if (mib[3] != 1 && mib[3] != 2) return fail(c, 45 /* ENOTSUP: no such type */), true;
+            const bool rofs = mib[3] == 1;
+            const int32_t mounted = rofs ? 1 + bool(c.proc.cache) : bool(c.proc.rootfs);
+            SysctlValue conf;
+            conf.bytes.assign(40, 0);
+            const char* name = rofs ? "ipa-rofs" : "ipa-memfs";
+            std::memcpy(conf.bytes.data() + 4, name, std::strlen(name));
+            const int32_t fields[3] = {mib[3], mounted, 0x1000 /* MNT_LOCAL */};
+            std::memcpy(conf.bytes.data() + 20, fields, sizeof fields);
+            v = conf;
+        }
+    } else if (mib.size() >= 2 && mib[0] == 5 && mib[1] < 100) {
+        // sys/sysctl.h CTL_DEBUG: XNU registers only OID_AUTO children under
+        // debug, numbered from OID_AUTO_START (100). kern_newsysctl.c
+        // sysctl_root finds no OID for a smaller number, read or write.
+        return fail(c, kDarwinENOENT), true;
+    } else if (mib.size() >= 2 && mib[0] == 4 && mib[1] == 17) {
+        // rtsock.c: net.routetable is a node with the sysctl_rtsock handler,
+        // which rejects writes with EPERM and anything but {0, af, op, arg}.
+        // The supported operations are handled above.
+        if (newp) return fail(c, 1 /* EPERM */), true;
+        if (mib.size() != 6) return fail(c, kDarwinEINVAL), true;
+        c.fault("sysctl " + mib_text(mib) + " (routing operation) is not implemented", c.pc() - 4, 0);
+        return true;
+    } else if ((mib.size() == 2 && mib[0] == 4 && mib[1] < 100) || (mib.size() >= 2 && mib[0] == 7 && mib[1] < 100)) {
+        // CTL_NET: the other fixed children are protocol-family nodes without
+        // a handler (uipc_proto.c, in_proto.c, if.c, keysock.c, in6_proto.c,
+        // sys_domain.c), so naming the node alone is ENOENT.
+        // CTL_MACHDEP: bsd/dev/arm64/sysctl.c registers only OID_AUTO children.
+        return fail(c, kDarwinENOENT), true;
     } else if (mib == std::vector<int32_t>{1, 107}) {
         // xnu-10002.81.5 libkern/c++/OSKext.cpp::sysctl_willuserspacereboot
         // passes a local int old_value = 0 to sysctl_io_number on every read.
@@ -588,18 +1164,31 @@ static bool do_sysctl(Cpu& c, IpcDomain& domain, std::vector<int32_t> mib) {
     if (oldlenp) {
         auto len = c.proc.mem.load<uint64_t>(oldlenp);
         if (!len) return fail(c, kDarwinEFAULT), true;
+        if (oldp && v->truncate && *len && *len < v->bytes.size()) {
+            v->bytes.resize(size_t(*len));
+            v->bytes.back() = 0;
+        }
         if (oldp) {
             if (*len < v->bytes.size()) {
                 // kern_newsysctl.c::sysctl_old_user rejects a short buffer
                 // before incrementing oldidx. __sysctl copies oldidx back on
-                // ENOMEM. These leaves emit a single SYSCTL_OUT record.
-                return fail(c, c.proc.mem.store<uint64_t>(oldlenp, 0) ? kDarwinENOMEM : kDarwinEFAULT), true;
+                // ENOMEM. A handler that emits several SYSCTL_OUT records
+                // keeps the ones that fit before the first that does not.
+                size_t written = 0;
+                for (const size_t chunk : v->chunks) {
+                    if (chunk > *len - written) break;
+                    written += chunk;
+                }
+                if (written && !c.proc.mem.write(oldp, v->bytes.data(), written)) return fail(c, kDarwinEFAULT), true;
+                return fail(c, c.proc.mem.store<uint64_t>(oldlenp, written) ? kDarwinENOMEM : kDarwinEFAULT), true;
             }
             if (!v->bytes.empty() && !c.proc.mem.write(oldp, v->bytes.data(), v->bytes.size()))
                 return fail(c, kDarwinEFAULT), true;
         }
         if (!c.proc.mem.store<uint64_t>(oldlenp, v->bytes.size())) return fail(c, kDarwinEFAULT), true;
     }
+    if (commit)
+        if (const int error = commit()) return fail(c, error), true;
     ok(c, 0);
     return true;
 }
@@ -608,46 +1197,12 @@ static bool do_sysctl(Cpu& c, IpcDomain& domain, std::vector<int32_t> mib) {
 static std::optional<std::vector<int32_t>> sysctl_oid(const std::string& name) {
     std::string key(name.c_str());
     if (!key.empty() && key.back() == '.') key.pop_back();
-    // Fixed MIBs: bsd/sys/sysctl.h. Dynamic OIDs start at OID_AUTO_START
-    // (100), assigned by sysctl_register_oid(): dyld_flags is our first
-    // dynamic kern node; pagesize is our first dynamic hw node.
-    // Names follow kern_sysctl.c/kern_mib.c registrations, not the
-    // numeric compatibility macro names in sysctl.h.
-    static const std::map<std::string, std::vector<int32_t>> names = {
-        {"kern.procargs2", {1,49}}, {"kern.argmax", {1,8}},
-        {"kern.proc.all", {1,14,0}}, {"kern.proc.pid", {1,14,1}}, {"kern.proc.pgrp", {1,14,2}}, {"kern.proc.tty", {1,14,4}},
-        {"kern.proc.uid", {1,14,5}}, {"kern.proc.ruid", {1,14,6}}, {"kern.ostype", {1,1}}, {"kern.osrelease", {1,2}}, {"kern.osrevision", {1,3}},
-        {"kern.boottime", {1,21}}, // xnu-10002.81.5 bsd/sys/sysctl.h KERN_BOOTTIME
-        {"kern.version", {1,4}}, {"kern.maxfiles", {1,7}}, {"kern.hostname", {1,10}},
-        {"kern.maxfilesperproc", {1,29}}, {"kern.usrstack64", {1,59}}, {"kern.osversion", {1,65}},
-        {"kern.dyld_flags", {1,100}}, {"kern.bootargs", {1,101}},
-        {"kern.osvariant_status", {1,102}},
-        {"kern.osbuildconfig", {1,103}}, {"kern.secure_kernel", {1,104}},
-        {"kern.osproductversion", {1,105}}, {"kern.willshutdown", {1,106}},
-        {"kern.willuserspacereboot", {1,107}},
-        {"kern.uuid", {1,108}},
-        {"kern.hv_vmm_present", {1,109}},
-        {"kern.iossupportversion", {1,110}},
-        {"kern.bootsessionuuid", {1,111}},
-        {"kern.memorystatus_level", {1,112}},
-        {"machdep.cpu.brand_string", {7,100,100}},
-        {"hw.machine", {6,1}}, {"hw.model", {6,2}}, {"hw.ncpu", {6,3}}, {"hw.machine_arch", {}},
-        {"hw.target", {6,26}}, {"hw.product", {6,27}},
-        {"hw.epoch", {6,10}}, {"hw.vectorunit", {6,13}}, {"hw.busfrequency_compat", {6,14}},
-        {"hw.cpufrequency_compat", {6,15}}, {"hw.l2settings", {6,19}},
-        {"hw.l3settings", {6,21}}, {"hw.l3cachesize_compat", {6,22}},
-        {"sysctl.proc_native", {0,100}}, {"sysctl.proc_cputype", {0,101}}, {"hw.byteorder", {6,4}}, {"hw.pagesize_compat", {6,7}}, {"hw.pagesize", {6,100}},
-        {"hw.ephemeral_storage", {6,101}}, {"hw.targettype", {6,102}},
-        {"hw.logicalcpu_max", {6,103}}, {"hw.physicalcpu_max", {6,104}},
-        {"hw.cpufamily", {6,105}},
-        {"hw.cputype", {6,106}}, {"hw.cpusubtype", {6,107}},
-        {"hw.physmem", {6,5}}, {"hw.usermem", {6,6}}, {"hw.memsize", {6,24}}, {"hw.activecpu", {6,25}},
-        // mac_base.c declares security and mac with OID_AUTO. This is
-        // the first dynamic child at each level in our registered tree.
-        {"security.mac.lockdown_mode_state", {100,100,100}},
-        {"security.mac.sandbox.sentinel", {100,100,101,100}}
-    };
-    if (const auto found = names.find(key); found != names.end()) return found->second;
+    // sysctl_oids.h is the registered tree: XNU's fixed numbers, and our own
+    // OID_AUTO numbers in registration order from OID_AUTO_START (100).
+    for (const auto& oid : sysctl_oids())
+        if (key == oid.name) return oid.mib;
+    // xnu-10002.81.5 kern_mib.c: hw.machine_arch has no OID on arm64.
+    if (key == "hw.machine_arch") return std::vector<int32_t>{};
     // xnu-10002.81.5 kern_mib.c:979 registers hw.features as an
     // extensible node. No hardware driver registers children in this
     // virtual kernel. kern_newsysctl.c name2oid returns ENOENT when
@@ -656,17 +1211,24 @@ static std::optional<std::vector<int32_t>> sysctl_oid(const std::string& name) {
     // xnu-10002.81.5 bsd/vm/vm_unix.c registers this OID only for
     // DEVELOPMENT/DEBUG kernels. Our 21D61 release has no such node.
     if (key == "vm.footprint_suspend") return std::vector<int32_t>{};
-    if (key.starts_with("hw."))
-        for (size_t i = 0; i < std::size(hardware_leaves); ++i)
-            if (key.substr(3) == hardware_leaves[i].name) return std::vector<int32_t>{6, kHardwareLeaf + int32_t(i)};
+    // xnu-10002.81.5 bsd/net/ntstat.c registers net.statistics only
+    // #if (DEBUG || DEVELOPMENT); kern_sysctl.c registers
+    // kern.system_version_compat only #if XNU_TARGET_OS_OSX.
+    if (key == "net.statistics" || key == "kern.system_version_compat") return std::vector<int32_t>{};
     // Names of other hardware and the frequencies, which sysctl_cpu_frequency hides on arm64.
     for (const char* absent : {"hw.cpufrequency", "hw.cpufrequency_min", "hw.cpufrequency_max", "hw.busfrequency", "hw.busfrequency_min",
                                "hw.busfrequency_max", "hw.optional.mmx", "hw.optional.sse", "hw.optional.sse2", "hw.optional.sse3",
                                "hw.optional.supplementalsse3", "hw.optional.sse4_1", "hw.optional.sse4_2", "hw.optional.x86_64",
                                "hw.optional.aes", "hw.optional.avx1_0", "hw.optional.avx2_0", "hw.optional.fma", "hw.optional.avx512f",
-                               "hw.perflevel1.physicalcpu", "hw.perflevel1.physicalcpu_max", "hw.perflevel1.logicalcpu",
-                               "hw.perflevel1.logicalcpu_max", "sysctl.proc_translated", "hw.cputhreadtype"})
+                               "sysctl.proc_translated", "hw.cputhreadtype"})
         if (key == absent) return std::vector<int32_t>{};
+    // xnu-10002.81.5 kern_mib.c has no SME leaves under hw.optional.arm
+    // (they come with later kernels); 21D61 audio code asks for this one.
+    if (key == "hw.optional.arm.FEAT_SME") return std::vector<int32_t>{};
+    // xnu-10002.81.5 kern_mib.c registers hw.perflevel<n> only for n below
+    // hw.nperflevels, which is 1 on this virtual device (one kind of cores).
+    if (key.starts_with("hw.perflevel") && !key.starts_with("hw.perflevel0.") && key != "hw.perflevel0")
+        return std::vector<int32_t>{};
     return std::nullopt;
 }
 
@@ -724,7 +1286,7 @@ static bool do_bsdthread_register(Cpu& c, Kernel::PthreadRegistration& reg) {
     return true;
 }
 
-static constexpr int kDarwinEBADF = 9, kDarwinEPERM = 1;
+static constexpr int kDarwinEPERM = 1;
 static constexpr uint64_t kRlimInfinity = 0x7FFFFFFFFFFFFFFFull;
 
 // how: SIG_BLOCK 1, SIG_UNBLOCK 2, SIG_SETMASK 3. SIGKILL(9)/SIGSTOP(17) cannot be blocked.
@@ -752,12 +1314,20 @@ static bool do_sigmask(Cpu& c) {
 // 64-character authenticator and a semicolon-delimited resource description.
 // The virtual kernel uses its own boot-scoped HMAC instead of Apple's
 // hardware-keyed digest (0xfffffff02a176538).
+// The process an extension is issued for (flag 0x10000), else none.
+struct ExtensionTarget { uint32_t pid = 0, version = 0; };
+
 static int issue_extension(IpcDomain& domain, Cpu& c, const std::string& extension_class,
-                           const std::string& resource, const KernelFiles::ExtensionFile* file, uint64_t output) {
+                           const std::string& resource, const KernelFiles::ExtensionFile* file, uint64_t output,
+                           const ExtensionTarget& target = {}) {
     char description[2048 - 64];
-    // No target process, policy constraint or vnode category on these mounts.
+    // 0xfffffff02a176128: ";%0*llx;%0*llx;%0*llx;%0*llx;%0*llx;%s" with the
+    // type, the extension flags, the target PID and its pidversion, the class
+    // length and the class. A target adds flags 0x30000 (0xfffffff02a175e10).
+    // No policy constraint (0x4000) or vnode category (0x2000) on these mounts.
+    const uint32_t flags = target.pid ? 0x30000u : 0u;
     const int header = std::snprintf(description, sizeof description,
-        ";%02x;00000000;00000000;00000000;%016llx;%s", file ? 0u : 1u,
+        ";%02x;%08x;%08x;%08x;%016llx;%s", file ? 0u : 1u, flags, target.pid, target.version,
         static_cast<unsigned long long>(extension_class.size()), extension_class.c_str());
     if (header < 0 || size_t(header) >= sizeof description) return kDarwinEINVAL;
     const size_t remaining = sizeof description - header;
@@ -816,8 +1386,15 @@ bool Kernel::sandbox_query(Cpu& c) {
         // It validates the full-width type before copying either string.
         uint64_t request[7];
         if (!mem.read(c.x(2), request, sizeof request)) return fail(c, kDarwinEFAULT), true;
-        const auto type = request[1], flags = request[3];
+        const auto type = request[1], given_flags = request[3];
         if (type > 6) return fail(c, kDarwinEINVAL), true;
+        // 0xfffffff02a175d08..5d20 takes bit 4 out of the flags. Its only
+        // use is the eighth argument of the issuer's policy check
+        // (0xfffffff02a175f80 -> 0xfffffff02a176238, where it selects 3
+        // instead of 1 for the 16-bit field at +4 of the evaluation
+        // request). This exec has no Seatbelt profile to evaluate, so the
+        // bit changes nothing here.
+        auto flags = given_flags & ~uint64_t(0x10);
         // 0xfffffff02a175c78..5d04: class string (256 bytes including NUL),
         // followed by the optional resource string (1024 bytes including NUL).
         auto copy_error = [&](uint64_t address, size_t limit, std::optional<std::string>& out) {
@@ -833,12 +1410,28 @@ bool Kernel::sandbox_query(Cpu& c) {
         // 0xfffffff02a175d38..5d70: these flag/type combinations have no
         // supported issue operation. Do not expose paths or token contents.
         if (((flags & 4) && !type) || ((flags & 8) && type)) return fail(c, kDarwinENOTSUP), true;
+        // 0xfffffff02a175de8..5e60: flag 0x10000 issues the extension for the
+        // process request[5] (an int, found by proc_find), and with 0x20000
+        // only if its pidversion equals request[6]; otherwise ESRCH.
+        ExtensionTarget target;
+        if (flags & 0x10000) {
+            if (int64_t(request[5]) != int64_t(int32_t(request[5]))) return fail(c, 3), true;
+            const auto version = resident_pid_version(uint32_t(request[5]));
+            if (!version) return fail(c, 3), true;
+            if ((flags & 0x20000) && int64_t(request[6]) != int64_t(int32_t(*version))) return fail(c, 3), true;
+            target = {uint32_t(request[5]), *version};
+            flags &= ~uint64_t(0x30000);
+        } else if (flags & 0x20000) {
+            // 0xfffffff02a175d74..5dd0: without a PID the version bit
+            // survives the mask and fails the residual flags check.
+            return fail(c, kDarwinEINVAL), true;
+        }
         if (type == 1 && !flags) {
             // 21D61 libsystem_sandbox 0x1f1e2b5ec (sandbox_extension_issue_mach).
             // 0xfffffff02a175dbc requires a resource for this type. Issuance
             // does not look up or register the service in the Mach namespace.
             if (!resource) return fail(c, kDarwinEINVAL), true;
-            if (const int error = issue_extension(*domain_, c, *extension_class, *resource, nullptr, request[4]))
+            if (const int error = issue_extension(*domain_, c, *extension_class, *resource, nullptr, request[4], target))
                 return fail(c, error), true;
             return ok(c, 0), true;
         }
@@ -851,12 +1444,12 @@ bool Kernel::sandbox_query(Cpu& c) {
             if (const int error = c.proc.files.canonical_extension_path(c, *resource, file))
                 return fail(c,error), true;
             if ((flags & 2) && *resource != file.path) return fail(c,kDarwinEPERM), true;
-            if (const int error = issue_extension(*domain_, c, *extension_class, file.path, &file, request[4]))
+            if (const int error = issue_extension(*domain_, c, *extension_class, file.path, &file, request[4], target))
                 return fail(c, error), true;
             return ok(c, 0), true;
         }
         c.fault("Sandbox extension issuance type " + std::to_string(type) +
-                " flags " + std::to_string(flags) + " is not implemented", c.pc() - 4, 0);
+                " flags " + std::to_string(given_flags) + " is not implemented", c.pc() - 4, 0);
         return true;
     }
     if (call == 6) {
@@ -946,8 +1539,99 @@ bool Kernel::sandbox_query(Cpu& c) {
         ok(c, 0);
         return true;
     }
-    c.fault("Sandbox policy call " + std::to_string(call) + " is not implemented", c.pc() - 4, 0);
+    if (call == 12) {
+        // 21D61 libsystem_sandbox sandbox_passthrough_access (0x1f1e2b11c)
+        // passes {sign-extended fd, flags}; the handler (switch at
+        // 0xfffffff02a15d9b4, body 0xfffffff02a15fa1c) copies in 16 bytes.
+        uint64_t request[2];
+        if (!mem.read(c.x(2), request, sizeof request)) return fail(c, kDarwinEFAULT), true;
+        if (const int error = c.proc.files.passthrough_access(c.proc, request[0], request[1]))
+            return fail(c, error), true;
+        return ok(c, 0), true;
+    }
+    if (call == 16) {
+        // 21D61 libsandbox sb_inspect_subsystem (0x1f4d271f4) passes
+        // {subsystem, argument, buffer, size, size out}; the handler at
+        // 0xfffffff02a15fb38 copies in 40 bytes and selects 4, 2 or 1,
+        // anything else ENOTSUP. Subsystem 2 is the per-user state that
+        // sandbox_user_state_iterate_items reads: the argument is a uid
+        // (wider values EINVAL), and the caller needs the
+        // com.apple.private.security.container-manager entitlement (EPERM).
+        uint64_t request[5];
+        if (!mem.read(c.x(2), request, sizeof request)) return fail(c, kDarwinEFAULT), true;
+        if (request[0] != 1 && request[0] != 2 && request[0] != 4) return fail(c, kDarwinENOTSUP), true;
+        if (request[0] != 2) {
+            c.fault("Sandbox inspection of subsystem " + std::to_string(request[0]) + " is not implemented", c.pc() - 4, 0);
+            return true;
+        }
+        if (request[1] >> 32) return fail(c, kDarwinEINVAL), true;
+        const auto& sig = c.proc.executable_signature;
+        const auto entitled = sig ? signed_boolean_entitlement(*sig, "com.apple.private.security.container-manager")
+                                  : std::optional<bool>(false);
+        if (!entitled.has_value()) {
+            c.fault("Sandbox user-state inspection cannot decode the verified task entitlements", c.pc() - 4, 0);
+            return true;
+        }
+        if (!*entitled) return fail(c, kDarwinEPERM), true;
+        // 0xfffffff02a1722f0 serializes the state of the uid, or of every
+        // uid for -1 (ESRCH when there is none, before anything is
+        // written); 0xfffffff02a15ffe8 then copies out the size (8 bytes)
+        // when request[4] is set, and the buffer when request[2] and [3]
+        // are nonzero: ENAMETOOLONG if it is smaller than the data.
+        std::vector<uint8_t> packed;
+        int error;
+        {
+            std::lock_guard lock(domain_->mutex);
+            if (!domain_->sandbox_user_states) domain_->sandbox_user_states = std::make_shared<SandboxUserStates>();
+            error = domain_->sandbox_user_states->serialize(uint32_t(request[1]), packed);
+        }
+        if (error) return fail(c, error), true;
+        const uint64_t used = packed.size();
+        if (request[4] && !mem.write(request[4], &used, sizeof used)) return fail(c, kDarwinEFAULT), true;
+        if (!request[2] || !request[3]) return ok(c, 0), true;
+        if (request[3] < used) return fail(c, 63 /* ENAMETOOLONG */), true;
+        if (!mem.write(request[2], packed.data(), packed.size())) return fail(c, kDarwinEFAULT), true;
+        return ok(c, 0), true;
+    }
+    if (call == 15) {
+        // 21D61 sandbox_user_state_item_buffer_send: the handler at
+        // 0xfffffff02a15e330 checks the container-manager entitlement
+        // (EPERM), copies in {buffer, size}, takes 1..0x80000 bytes
+        // (EINVAL otherwise) and applies the packed items (sandbox_user_state.cpp).
+        const auto& sig = c.proc.executable_signature;
+        const auto entitled = sig ? signed_boolean_entitlement(*sig, "com.apple.private.security.container-manager")
+                                  : std::optional<bool>(false);
+        if (!entitled.has_value()) {
+            c.fault("Sandbox user-state update cannot decode the verified task entitlements", c.pc() - 4, 0);
+            return true;
+        }
+        if (!*entitled) return fail(c, kDarwinEPERM), true;
+        uint64_t request[2];
+        if (!mem.read(c.x(2), request, sizeof request)) return fail(c, kDarwinEFAULT), true;
+        if (request[1] - 1 >= 0x80000) return fail(c, kDarwinEINVAL), true;
+        std::vector<uint8_t> bytes(static_cast<size_t>(request[1]));
+        if (!mem.read(request[0], bytes.data(), bytes.size())) return fail(c, kDarwinEFAULT), true;
+        int error;
+        {
+            std::lock_guard lock(domain_->mutex);
+            if (!domain_->sandbox_user_states) domain_->sandbox_user_states = std::make_shared<SandboxUserStates>();
+            error = domain_->sandbox_user_states->apply(bytes.data(), bytes.size());
+        }
+        if (c.proc.opts.trace_kernel)
+            std::fprintf(stderr, "[sandbox] user state update pid=%u size=%zu error=%d\n", c.proc.pid, bytes.size(), error);
+        return error ? (fail(c, error), true) : (ok(c, 0), true);
+    }
+    c.fault("Sandbox policy call "+ std::to_string(call) + " is not implemented", c.pc() - 4, 0);
     return true;
+}
+
+// xnu-10002.81.5 bsd/kern/kern_credential.c posix_cred_access: owner, then
+// group membership, then other bits must each hold every requested right
+// (mode_req in owner position, S_IRUSR/S_IWUSR/S_IXUSR).
+static bool posix_cred_access(const Process& proc, uint32_t uid, uint32_t gid, uint32_t mode, uint32_t request) {
+    if (proc.euid() == uid && ((mode & 0700) & request) == request) return true;
+    if (proc.group_member(gid) && (((mode & 0070) << 3) & request) == request) return true;
+    return (((mode & 0007) << 6) & request) == request;
 }
 
 bool Kernel::named_semaphore_call(Cpu& c, int64_t number) {
@@ -978,12 +1662,11 @@ bool Kernel::named_semaphore_call(Cpu& c, int64_t number) {
         if (it == names.end() && !create) return fail(c, 2), true;
         if (it != names.end()) {
             if (create && (c.x(1) & 0x800)) return fail(c, 17), true;
-            // psem_access and kern_credential.c::posix_cred_access. Every
-            // process in this virtual login uses the same mobile uid and gid.
+            // psem_access: the superuser passes, others posix_cred_access.
             const uint32_t mode = it->second.mode;
             const uint32_t fmode = number == 270 ? mode : uint32_t(c.x(1)) + 1;
             const uint32_t rights = ((fmode & 1) ? 0400 : 0) | ((fmode & 2) ? 0200 : 0);
-            if (((mode & 0700) & rights) != rights && (((mode & 0070) << 3) & rights) != rights)
+            if (c.proc.euid() != 0 && !posix_cred_access(c.proc, it->second.uid, it->second.gid, mode, rights))
                 return fail(c, 13), true;
             if (number == 270) {
                 names.erase(it);
@@ -997,7 +1680,8 @@ bool Kernel::named_semaphore_call(Cpu& c, int64_t number) {
             auto semaphore = std::make_shared<Port>();
             semaphore->kind = PortKind::Semaphore;
             semaphore->sem_count = value;
-            it = names.emplace(*name, IpcDomain::NamedSemaphore{uint32_t(c.x(2)) & 07777u, semaphore}).first;
+            it = names.emplace(*name, IpcDomain::NamedSemaphore{uint32_t(c.x(2)) & 07777u, c.proc.euid(), c.proc.egid(),
+                                                                 semaphore}).first;
         }
         const int fd = c.proc.files.open_semaphore(it->second.object, flags & 3u);
         if (fd < 0) {
@@ -1019,7 +1703,303 @@ bool Kernel::named_semaphore_call(Cpu& c, int64_t number) {
     return true;
 }
 
+// work_interval_ctl (syscall 499) as the 21D61 kernel implements it at
+// 0xfffffff0282a115c (operations 2..11 by jump table; others ENOTSUP), which
+// differs from xnu-10002.81.5 bsd/kern/sys_work_interval.c: CREATE2 skips
+// priv_check_cred(PRIV_WORK_INTERVAL) for WORK_INTERVAL_FLAG_UNRESTRICTED
+// (0x4, which then needs GROUP and type DEFAULT, COREAUDIO or CA_CLIENT) and
+// for CA_CLIENT, and operations 6/7/8 (instance start/update/finish) take
+// a 0x60-byte work_interval_instance. osfmk/kern/work_interval.c
+// kern_work_interval_create/notify/destroy/join/get_flags_from_port/
+// set_name/set_workload_id supply the rest. This virtual device has no CLPC:
+// the perfcontrol callouts stay the default stubs (0xfffffff027f692fc), so a
+// started instance keeps id 0 and libsystem_kernel skips update/finish for
+// it. Thread groups exist for CLPC only, so an interval records just whether
+// it has one. Auto-join (a realtime thread inheriting the interval of the
+// realtime thread that wakes it until it blocks) is a scheduler path that is
+// not modelled: such a thread has no interval here.
+static std::atomic<uint64_t> unique_work_interval_id{1}; // 0 is not a valid id
+
+namespace {
+constexpr uint32_t kWiJoinable = 0x1, kWiGroup = 0x2, kWiUnrestricted = 0x4, kWiAutoJoin = 0x8,
+                   kWiDeferredFinish = 0x10, kWiHasWorkloadId = 0x80, kWiTelemetry = 0x100;
+constexpr uint32_t kWiTypeMask = 0xf0000000u, kWiCoreAudio = 0x10000000u, kWiCaClient = 0x30000000u;
+constexpr uint32_t kWlidHasId = 1u << 0, kWlidRtAllowed = 1u << 1, kWlidComplexityAllowed = 1u << 30,
+                   kWlidAlreadyJoined = 1u << 31;
+
+} // namespace
+
+static void work_interval_ctl(Cpu& c) {
+    constexpr int kEALREADY = 37;
+    const uint32_t operation = uint32_t(c.x(0));
+    const uint64_t id = c.x(1), arg = c.x(2), len = c.x(3);
+    const uint32_t port = uint32_t(id);
+    const bool valid_port = port - 1 < 0xfffffffdu; // MACH_PORT_VALID
+    auto& thread = c.thread;
+    auto copyinstr = [&](uint64_t from, size_t room, std::string& text) -> int {
+        text.clear();
+        for (size_t i = 0; i < room; ++i) {
+            const auto byte = c.proc.mem.load<char>(from + i);
+            if (!byte) return kDarwinEFAULT;
+            if (!*byte) return 0;
+            text.push_back(*byte);
+        }
+        return 63; // ENAMETOOLONG
+    };
+    // th_work_interval with the given id, or nothing.
+    auto adopted = [&]() -> WorkInterval* {
+        auto* interval = thread.work_interval.get();
+        return interval && interval->id == id ? interval : nullptr;
+    };
+    switch (operation) {
+    case 2: // DESTROY -> kern_work_interval_destroy
+        if (arg || !id) return fail(c, kDarwinEINVAL);
+        if (!adopted()) return fail(c, kDarwinEINVAL);
+        thread.set_work_interval(nullptr);
+        return ok(c, 0);
+    case 3: { // NOTIFY: struct work_interval_notification (40 bytes)
+        if (!arg || !id || len < 40) return fail(c, kDarwinEINVAL);
+        uint8_t notification[40];
+        if (!c.proc.mem.read(arg, notification, sizeof notification)) return fail(c, kDarwinEFAULT);
+        // kern_work_interval_notify: the thread must have adopted it, and
+        // only the creating task notifies.
+        const auto* interval = adopted();
+        if (!interval) return fail(c, kDarwinEINVAL);
+        if (interval->creator_uniqueid != c.proc.unique_id || interval->creator_pidversion != c.proc.pid_version)
+            return fail(c, kDarwinEINVAL);
+        return ok(c, 0);
+    }
+    case 4: { // CREATE2: struct work_interval_create_params {id, port, flags}
+        if (!arg || id || len < 16) return fail(c, kDarwinEINVAL);
+        uint8_t params[16];
+        if (!c.proc.mem.read(arg, params, sizeof params)) return fail(c, kDarwinEFAULT);
+        uint32_t flags;
+        std::memcpy(&flags, params + 12, 4);
+        const uint32_t type = flags & kWiTypeMask;
+        if (flags & kWiUnrestricted) {
+            if (!(flags & kWiGroup) || ((flags >> 29) && type != kWiCaClient)) return fail(c, kDarwinEINVAL);
+        } else if (type != kWiCaClient) {
+            const auto& sig = c.proc.executable_signature;
+            const auto entitled = sig ? signed_boolean_entitlement(*sig, "com.apple.private.kernel.work-interval")
+                                      : std::optional<bool>(false);
+            if (!entitled.has_value()) {
+                c.fault("work_interval_ctl cannot decode the verified task entitlements", c.pc() - 4, 0);
+                return;
+            }
+            // priv_check_cred(PRIV_WORK_INTERVAL): root has every privilege.
+            if (!*entitled && c.proc.euid() != 0) return fail(c, 1 /* EPERM */);
+        }
+        // kern_work_interval_create
+        const bool joinable = flags & kWiJoinable;
+        if (!joinable && thread.work_interval) return fail(c, kEALREADY); // KERN_FAILURE
+        if (type == kWiCaClient) {
+            if (flags & kWiGroup) return fail(c, kEALREADY);
+            if (!c.proc.foreground_application) return fail(c, kDarwinEINVAL); // iOS: KERN_NOT_SUPPORTED
+        }
+        if ((flags & kWiAutoJoin) && (type != kWiCoreAudio || !(flags & kWiGroup))) return fail(c, kDarwinEINVAL);
+        if ((flags & kWiDeferredFinish) && !(flags & kWiAutoJoin)) return fail(c, kDarwinEINVAL);
+        if (type == kWiCaClient && c.proc.ca_client_work_interval.exchange(true)) return fail(c, kEALREADY);
+        auto interval = std::make_shared<WorkInterval>();
+        interval->id = unique_work_interval_id.fetch_add(1);
+        interval->create_flags = flags;
+        interval->creator_uniqueid = c.proc.unique_id;
+        interval->creator_pid = c.proc.pid;
+        interval->creator_pidversion = c.proc.pid_version;
+        // A new group waits for kern_work_interval_set_workload_id when the
+        // interval will have a workload id; otherwise the interval has its
+        // own or the thread's home group from the start.
+        interval->has_group = (flags & (kWiGroup | kWiHasWorkloadId)) != (kWiGroup | kWiHasWorkloadId);
+        uint32_t name = 0;
+        if (joinable) {
+            name = c.proc.kernel.work_interval_port(interval);
+            if (!name) return fail(c, 12 /* ENOMEM: KERN_RESOURCE_SHORTAGE */);
+        } else if (thread.set_work_interval(interval)) {
+            return fail(c, kDarwinEINVAL);
+        }
+        std::memcpy(params, &interval->id, 8);
+        std::memcpy(params + 8, &name, 4);
+        std::memcpy(params + 12, &flags, 4);
+        if (!c.proc.mem.write(arg, params, sizeof params)) {
+            // kern_work_interval_destroy: a joinable interval is not the
+            // thread's, so only a combined create-and-join is undone.
+            if (auto* mine = thread.work_interval.get(); mine && mine->id == interval->id)
+                thread.set_work_interval(nullptr);
+            // 0xfffffff0282a16a8: task_set_ca_client_wi(task, false).
+            if (type == kWiCaClient) c.proc.ca_client_work_interval = false;
+            return fail(c, kDarwinEFAULT);
+        }
+        return ok(c, 0);
+    }
+    case 5: { // JOIN -> kern_work_interval_join
+        if (arg) return fail(c, kDarwinEINVAL);
+        if (port == 0) {
+            thread.set_work_interval(nullptr);
+            return ok(c, 0);
+        }
+        std::shared_ptr<WorkInterval> interval;
+        if (c.proc.kernel.work_interval_from_port(port, interval)) return fail(c, kDarwinEINVAL);
+        if (thread.set_work_interval(std::move(interval))) return fail(c, kDarwinEINVAL);
+        return ok(c, 0);
+    }
+    case 6: case 7: case 8: { // instance start / update / finish
+        if (!arg || !id || len < 0x60) return fail(c, kDarwinEINVAL);
+        uint8_t instance[0x60];
+        if (!c.proc.mem.read(arg, instance, sizeof instance)) return fail(c, kDarwinEFAULT);
+        uint64_t instance_id, complexity;
+        uint32_t instance_flags;
+        std::memcpy(&instance_id, instance + 8, 8);
+        std::memcpy(&complexity, instance + 0x28, 8);
+        std::memcpy(&instance_flags, instance + 0x30, 4);
+        if (operation != 6) {
+            if (!instance_id) return ok(c, 0);
+            c.fault("work_interval_ctl update/finish of instance " + std::to_string(instance_id) +
+                    " (no CLPC issues instance ids) is not implemented", c.pc() - 4, 0);
+            return;
+        }
+        // 0xfffffff027e985c8: the thread's work interval must match.
+        // Complexity needs a workload id that allows it (wi_wlid_flags at
+        // +0x28), unless the interval has no workload id at all.
+        auto* interval = adopted();
+        if (!interval) return fail(c, kDarwinEINVAL);
+        if (!(instance_flags & 0x20)) {
+            if (complexity && (interval->wlid_flags.load() & (kWlidComplexityAllowed | kWlidHasId)) == kWlidHasId)
+                return fail(c, kDarwinEINVAL);
+        }
+        const uint64_t none = 0; // default perfcontrol callout: no instance id
+        std::memcpy(instance + 8, &none, 8);
+        if (!(instance_flags & 0x20) && (interval->create_flags & kWiTelemetry)) {
+            // 0xfffffff027e98720: the interval's telemetry goes to instance +
+            // 0x38 as {external wakeups, total wakeups (u32), user time,
+            // system time, cycles, instructions (u64)}. thread_unblock counts
+            // the wakeups (0xfffffff027e57754); this scheduler keeps no such
+            // count, and the virtual CPU has no cycle or instruction counter,
+            // as in proc_pid_rusage.
+            uint64_t telemetry[5] = {};
+            if (!interval->usage(telemetry[1], telemetry[2])) {
+                c.fault("work_interval_ctl cannot read the host CPU time of the interval's threads", c.pc() - 4, 0);
+                return;
+            }
+            std::memcpy(instance + 0x38, telemetry, sizeof telemetry);
+        }
+        if (!c.proc.mem.write(arg, instance, sizeof instance)) return fail(c, kDarwinEFAULT);
+        return ok(c, 0);
+    }
+    case 9: { // GET_FLAGS -> kern_work_interval_get_flags_from_port
+        if (!arg || len < 16 || !valid_port) return fail(c, kDarwinEINVAL);
+        std::shared_ptr<WorkInterval> interval;
+        if (c.proc.kernel.work_interval_from_port(port, interval)) return fail(c, kDarwinEINVAL);
+        uint8_t params[16] = {};
+        std::memcpy(params + 8, &port, 4);
+        std::memcpy(params + 12, &interval->create_flags, 4);
+        if (!c.proc.mem.write(arg, params, sizeof params)) return fail(c, kDarwinEFAULT);
+        return ok(c, 0);
+    }
+    case 10: { // SET_NAME: char[WORK_INTERVAL_NAME_MAX = 32]
+        if (!arg || len < 32 || !valid_port) return fail(c, kDarwinEINVAL);
+        std::string name;
+        if (int e = copyinstr(arg, 32, name)) return fail(c, e);
+        // kern_work_interval_set_name names the thread group, which nothing
+        // on this device reads back; only its conditions are visible.
+        std::shared_ptr<WorkInterval> interval;
+        if (c.proc.kernel.work_interval_from_port(port, interval)) return fail(c, kDarwinEINVAL);
+        if ((interval->group_flags.load() & 1) || !interval->has_group) return fail(c, kDarwinEINVAL);
+        return ok(c, 0);
+    }
+    case 11: { // SET_WORKLOAD_ID: struct work_interval_workload_id_params (32 bytes)
+        if (!arg || len < 32 || !valid_port) return fail(c, kDarwinEINVAL);
+        uint8_t params[32];
+        if (!c.proc.mem.read(arg, params, sizeof params)) return fail(c, kDarwinEFAULT);
+        uint32_t in_flags, in_create_flags;
+        uint64_t name_address;
+        std::memcpy(&in_flags, params, 4);
+        std::memcpy(&in_create_flags, params + 4, 4);
+        std::memcpy(&name_address, params + 8, 8);
+        std::string name;
+        if (name_address)
+            if (int e = copyinstr(name_address, 64, name)) return fail(c, e); // WORK_INTERVAL_WORKLOAD_ID_NAME_MAX
+        // kern_work_interval_set_workload_id
+        if (name.empty()) return fail(c, kDarwinEINVAL);
+        std::shared_ptr<WorkInterval> interval;
+        if (c.proc.kernel.work_interval_from_port(port, interval)) return fail(c, kDarwinEINVAL);
+        const uint32_t create_flags = interval->create_flags;
+        if (!(create_flags & kWiJoinable) || !(create_flags & kWiHasWorkloadId)) return fail(c, kDarwinEINVAL);
+        // launchd loads kern.workload_config from
+        // /System/Library/xpc/WorkloadProperties.plist, which the 21D61 root
+        // file system does not have: workload_config_lookup_default fails and
+        // workload_config_available() is false, so every id is RT_ALLOWED and
+        // a deferred group gets the default thread group flags.
+        if ((in_create_flags & kWiTypeMask) != (create_flags & kWiTypeMask)) return fail(c, kDarwinEINVAL);
+        uint32_t out_flags = in_flags, previous = 0;
+        if (interval->wlid_flags.compare_exchange_strong(previous, kWlidRtAllowed | kWlidHasId)) {
+            if (create_flags & kWiGroup) interval->has_group = true; // the deferred thread group
+        } else {
+            if (previous & kWlidAlreadyJoined) return fail(c, kDarwinEINVAL);
+            out_flags = previous; // a query for the id's flags
+        }
+        std::memset(params, 0, sizeof params); // wlidp_name and the syscall mask come back zero
+        std::memcpy(params, &out_flags, 4);
+        std::memcpy(params + 4, &create_flags, 4);
+        if (!c.proc.mem.write(arg, params, sizeof params)) return fail(c, kDarwinEFAULT);
+        return ok(c, 0);
+    }
+    default:
+        return fail(c, 45 /* ENOTSUP */);
+    }
+}
 bool Kernel::bsd(Cpu& c, int64_t number) {
+    if (number == 499) return work_interval_ctl(c), true;
+    if (number == 430) {
+        // xnu-10002.81.5 kern_descrip.c sys_fileport_makeport(fd, portnamep).
+        std::shared_ptr<void> file, space;
+        std::string what;
+        const int error = c.proc.files.fileport_reference(int32_t(c.x(0)), file, space, what);
+        if (error < 0) what = "EXC_GUARD FD FILEPORT fd=" + std::to_string(int32_t(c.x(0)));
+        if (!what.empty()) return c.fault(what, c.pc() - 4, 0), true;
+        if (error) return fail(c, error), true;
+        // A failed copyout leaves the send right with the task, as there.
+        const uint32_t name = fileport_port(file, space);
+        if (!name) return KernelFiles::fileport_release(std::move(file), space), fail(c, 22), true;
+        if (!c.proc.mem.store<uint32_t>(c.x(1), name)) return fail(c, kDarwinEFAULT), true;
+        return ok(c, 0), true;
+    }
+    if (number == 431) {
+        // sys_fileport_makefd(port): EINVAL unless the name is a send right
+        // to a fileport; the new descriptor is close-on-exec.
+        std::shared_ptr<void> file, space;
+        if (!fileport_from_port(uint32_t(c.x(0)), file, space)) return fail(c, kDarwinEINVAL), true;
+        int fd = -1;
+        std::string what;
+        const int error = c.proc.files.fileport_descriptor(file, space, fd, what);
+        KernelFiles::fileport_release(std::move(file), space);
+        if (!what.empty()) return c.fault(what, c.pc() - 4, 0), true;
+        if (error) return fail(c, error), true;
+        return ok(c, uint64_t(fd)), true;
+    }
+    if (number == 0) {
+        // xnu-10002.81.5 bsd/dev/arm/systemcalls.c: x16 == 0 is syscall(2).
+        // arm_get_syscall_number takes (unsigned short)x0 and
+        // arm_get_u64_syscall_args copies the arguments from x1 on. Only
+        // x0/x1 and the carry come back (arm_prepare_u64_syscall_return), so
+        // the other argument registers are put back after a plain return.
+        const uint16_t code = uint16_t(c.x(0));
+        if (code == 0) {
+            c.fault("indirect syscall of syscall 0 (nosys, SIGSYS) is not implemented", c.pc() - 4, 0);
+            return true;
+        }
+        std::array<uint64_t, 9> saved;
+        for (int i = 0; i < 9; ++i) saved[i] = c.x(i);
+        for (int i = 0; i < 8; ++i) c.set_x(i, saved[i + 1]);
+        const uint64_t resume = c.pc();
+        if (!bsd(c, code)) {
+            for (int i = 0; i < 9; ++i) c.set_x(i, saved[i]);
+            c.fault("unimplemented BSD syscall #" + std::to_string(code) + " via syscall(2) (x1=" +
+                    std::to_string(saved[1]) + " x2=" + std::to_string(saved[2]) + ")", c.pc() - 4, 0);
+            return true;
+        }
+        if (c.pc() == resume)
+            for (int i = 2; i < 9; ++i) c.set_x(i, saved[i]);
+        return true;
+    }
     // xnu-10002.81.5 bsd/kern/{sys_generic,kern_descrip,uipc_syscalls}.c
     // and bsd/vfs/vfs_syscalls.c: cancellable file entry points call
     // __pthread_testcancel(1) before examining their arguments.
@@ -1033,14 +2013,30 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
     if ((number >= 268 && number <= 273) || number == 420) return named_semaphore_call(c, number);
     if (number == 446) {
         // xnu-10002.81.5 bsd/kern/kern_resource.c::proc_rlimit_control
-        // resolves the task before flavor/argument validation. All resident
-        // jobs run as mobile. No interrupt-wakeups ledger limit has been
+        // resolves the task and checks credentials before flavor/argument
+        // validation. No interrupt-wakeups ledger limit has been
         // installed for these tasks. osfmk/kern/task.c::task_wakeups_monitor_ctl
         // returns DISABLE/-1 on GET and prioritizes GET over ENABLE/DISABLE.
         int32_t pid = int32_t(c.x(0));
         if (pid == -1) pid = int32_t(c.proc.pid);
-        if (!resident_pid_version(uint32_t(pid))) return fail(c, 3), true;
-        int32_t flavor = int32_t(c.x(1));
+        const int32_t flavor = int32_t(c.x(1));
+        {
+            std::lock_guard lock(mutex_);
+            const auto it = domain_->live_tasks.find(uint32_t(pid));
+            if (it == domain_->live_tasks.end()) return fail(c, 3), true;
+            auto& task = *it->second;
+            const auto uid = c.proc.euid(), ruid = c.proc.audit_token[3];
+            if (uid && ruid && uid != task.euid() && ruid != task.euid()) return fail(c, 13), true;
+            if (flavor == 4) { // RLIMIT_FOOTPRINT_INTERVAL: flags in arg itself
+                if (!(c.x(2) & 1)) return fail(c, 22), true;
+                // osfmk/kern/ledger.c ledger_get_interval_max(reset=TRUE)
+                // starts the new interval at the current balance, not zero.
+                SurfaceLedger surfaces;
+                if (!surface_ledger(*domain_, task.pid, surfaces)) return fail(c, 5), true;
+                task.observe_footprint(surfaces.task_footprint(task.mem.task_usage().internal), true);
+                return ok(c, 0), true;
+            }
+        }
         if (flavor < 1 || flavor > 4) return fail(c, 22), true;
         if (flavor != 1) {
             c.fault("proc_rlimit_control flavor " + std::to_string(flavor), c.pc() - 4, 0);
@@ -1070,7 +2066,7 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
         // Commands 18/19/24 (SET/GET_PROCESS_IS_FREEZABLE, GET_PROCESS_IS_FROZEN)
         // skip the authorization check; every other command needs root or the
         // com.apple.private.memorystatus entitlement, else EPERM before any
-        // argument is examined. Jobs here run as mobile (uid 501).
+        // argument is examined.
         if (command != 18 && command != 19 && command != 24) {
             const auto& sig = c.proc.executable_signature;
             const auto entitled = sig ? signed_boolean_entitlement(*sig, "com.apple.private.memorystatus")
@@ -1079,7 +2075,7 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
                 c.fault("memorystatus_control cannot decode the verified task entitlements", c.pc() - 4, 0);
                 return true;
             }
-            if (!*entitled) return fail(c, 1 /* EPERM */), true;
+            if (!*entitled && c.proc.euid() != 0) return fail(c, 1 /* EPERM */), true;
             if (command == 8) { // MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES
                 // kern_memorystatus.c memorystatus_cmd_get_memlimit_properties:
                 // authorization precedes validation, proc_find precedes copyout.
@@ -1099,6 +2095,20 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
                 // Release XNU leaves both optional v2 increase fields zero.
                 const std::array<uint32_t, 6> properties{UINT32_MAX, 0, UINT32_MAX, 0, 0, 0};
                 if (!c.proc.mem.write(buffer, properties.data(), size)) return fail(c, kDarwinEFAULT), true;
+                return ok(c, 0), true;
+            }
+            if (command == 14 || command == 15) {
+                // MEMORYSTATUS_CMD_ELEVATED_INACTIVEJETSAMPRIORITY_{ENABLE,DISABLE}:
+                // memorystatus_update_inactive_jetsam_priority_band(pid, command,
+                // JETSAM_PRIORITY_ELEVATED_INACTIVE, flags != 0) after the
+                // 64 KiB buffer-size check. proc_find failure is ESRCH; the
+                // band change itself cannot fail. The effective-now priority
+                // move has no counterpart: no jetsam bands run here.
+                if (c.x(4) > 65536) return fail(c, kDarwinEINVAL), true;
+                std::unique_lock lock(mutex_);
+                auto target = domain_->live_tasks.find(uint32_t(c.x(1)));
+                if (target == domain_->live_tasks.end()) return fail(c, 3 /* ESRCH */), true;
+                target->second->elevated_inactive_band = command == 14;
                 return ok(c, 0), true;
             }
             c.fault("memorystatus_control command " + std::to_string(command) + " for an entitled task is not implemented",
@@ -1178,7 +2188,8 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
         return true;
     }
     if (number == 374 || number == 375) return kevent(c, number == 375);
-    if (number == 363) return kevent(c, false, true);
+    if (number == 363) return kevent(c, false, EventABI::Legacy);
+    if (number == 369) return kevent(c, false, EventABI::Wide); // syscalls.master: kevent64
     if (number == 117) {
         // xnu-10002.81.5 bsd/kern/kern_resource.c getrusage: RUSAGE_SELF (0)
         // fills ru_utime/ru_stime from calcru (all threads of the task),
@@ -1292,6 +2303,10 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
                 if (name == "Sandbox") return sandbox_query(c);
                 if (name == "AMFI" && c.proc.native_exec) {
                     // xnu-10002.81.5 security/mac_base.c __mac_syscall.
+                    // 21D61 AMFI 0xfffffff02904b100 initializes w19 to ENOSYS;
+                    // bootarg query 96 (slot 6 at 0xfffffff02904ba28) jumps
+                    // straight to 0xfffffff02904b490, without reading the argument.
+                    if (int32_t(c.x(1)) == 96) return fail(c, 78), true;
                     // 21D61 AppleMobileFileIntegrity mpo_policy_syscall case 90
                     // (0xfffffff02904b138): copyin two words and copyout eight
                     // bytes via the second word. dyld-1122.1.2 DyldDelegates.cpp.
@@ -1396,9 +2411,10 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
         }
         if (start >= GuestMemory::kAddressLimit || size > GuestMemory::kAddressLimit - start ||
             (!start && size && advice == 7)) return fail(c, kDarwinEINVAL), true;
+        std::string why;
         const auto result = c.proc.mem.advise_reusable(GuestMemory::page_floor(start),
-                                                      GuestMemory::page_ceil(start + size), advice);
-        if (!result.has_value()) c.fault("madvise: reusable backing unsupported or discard failed", c.pc() - 4, start);
+                                                      GuestMemory::page_ceil(start + size), advice, &why);
+        if (!result.has_value()) c.fault("madvise: reusable backing unsupported or discard failed: " + why, c.pc() - 4, start);
         else if (*result) ok(c, 0);
         else fail(c, kDarwinEINVAL);
         return true;
@@ -1428,6 +2444,41 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
         ok(c, 0);
         return true;
     }
+    if (number == 49) {
+        // xnu-10002.81.5 bsd/kern/kern_prot.c getlogin: copy namelen bytes
+        // (capped at MAXLOGNAME 255) of the session's s_login. 21D61 launchd
+        // spawns each job with posix_spawnattr_set_login_np(UserName), and
+        // kern_exec.c applies POSIX_SPAWN_POSIX_CRED_LOGIN by setlogin_internal
+        // after setsid. Every job here runs as its passwd account (the guest's
+        // /private/etc/passwd entry for the task's uid), so that is s_login.
+        const uint32_t size = std::min<uint32_t>(uint32_t(c.x(1)), 255);
+        std::vector<uint8_t> login(size, 0);
+        const auto passwd = c.proc.rootfs ? c.proc.rootfs->find("/private/etc/passwd") : std::nullopt;
+        if (!passwd || passwd->type != RootVolume::Type::File) {
+            c.fault("getlogin: guest passwd database unavailable", c.pc() - 4, 0);
+            return true;
+        }
+        std::string_view database(reinterpret_cast<const char*>(c.proc.rootfs->data(*passwd)), size_t(passwd->size));
+        const std::string uid = std::to_string(c.proc.audit_token[1]);
+        std::string_view account;
+        while (!database.empty() && account.empty()) {
+            const auto newline = database.find('\n');
+            auto line = database.substr(0, newline);
+            database.remove_prefix(newline == database.npos ? database.size() : newline + 1);
+            if (line.empty() || line.front() == '#') continue;
+            const auto first = line.find(':'), second = line.find(':', first + 1), third = line.find(':', second + 1);
+            if (third == line.npos || line.substr(second + 1, third - second - 1) != uid) continue;
+            account = line.substr(0, first);
+        }
+        if (account.empty() || account.size() >= 255) {
+            c.fault("getlogin: no guest passwd account for uid " + uid, c.pc() - 4, 0);
+            return true;
+        }
+        std::memcpy(login.data(), account.data(), std::min<size_t>(account.size(), size));
+        if (size && !c.proc.mem.write(c.x(0), login.data(), size)) return fail(c, kDarwinEFAULT), true;
+        ok(c, 0);
+        return true;
+    }
     if (number == 294) {
         // xnu-10002.81.5 bsd/vm/vm_unix.c shared_region_check_np():
         // first mapping's base; EINVAL for no region, EFAULT on copyout.
@@ -1453,6 +2504,32 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
         ok(c, 0);
         return true;
     }
+    if (number == 545) {
+        // xnu-10002.81.5 proc_info.c proc_info_extended_id: both compare
+        // flags (proc_info_private.h PIF_COMPARE_IDVERSION 1, _UNIQUEID 2) at
+        // once is EINVAL; otherwise proc_info_internal with flags and ext_id,
+        // which only PROC_INFO_CALL_PIDINFO reads: after proc_find, a pid
+        // version or unique ID other than ext_id is ESRCH. The remaining
+        // arguments follow flags and ext_id, two registers later than in 336.
+        const uint32_t flags = uint32_t(c.x(3));
+        if ((flags & 3) == 3) return fail(c, kDarwinEINVAL), true;
+        if (int32_t(c.x(0)) != 2) {
+            c.fault("proc_info_extended_id call " + std::to_string(int32_t(c.x(0))) + " is not implemented", c.pc() - 4, 0);
+            return true;
+        }
+        if (flags & 3) {
+            std::lock_guard lock(mutex_);
+            const auto live = domain_->live_tasks.find(uint32_t(c.x(1)));
+            if (live != domain_->live_tasks.end() && !live->second->exiting) {
+                const uint64_t expected = (flags & 1) ? uint64_t(live->second->pid_version) : live->second->unique_id;
+                if (c.x(4) != expected) return fail(c, 3 /* ESRCH */), true;
+            }
+        }
+        c.set_x(3, c.x(5));
+        c.set_x(4, c.x(6));
+        c.set_x(5, c.x(7));
+        number = 336;
+    }
     if (number == 336) {
         if (int32_t(c.x(0)) == 8) {
             // xnu-10002.81.5 proc_info.c proc_dirtycontrol, proc_info.h and
@@ -1465,9 +2542,9 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
             auto& target = *entry->second;
             auto& state = target.kernel;
             if (flavor == 3) {
-                uint32_t flags = state.activity_tracked ? track : 0;
+                // DEFER is input only: its bit means IS_DIRTY in the result.
+                uint32_t flags = state.activity_control & (track | allow_idle_exit | launching);
                 if (state.activity_dirty) flags |= 4; // PROC_DIRTY_IS_DIRTY
-                if (state.launch_in_progress) flags |= launching;
                 return ok(c,flags), true;
             }
             if (flavor < 1 || flavor > 4) return ok(c,0), true; // no matching case in proc_dirtycontrol
@@ -1475,23 +2552,22 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
             if (flavor == 1) {
                 // In this process domain the common parent is launchd (PID 1).
                 if (pid != c.proc.pid) return fail(c,kDarwinEPERM), true;
+                if (state.activity_terminated) return fail(c,16 /* EBUSY */), true;
                 if (((control & (allow_idle_exit | launching)) && !(control & track)) ||
                     ((control & defer) && (control & defer_always)) ||
                     ((control & (defer | defer_always)) && !(control & allow_idle_exit)))
                     return fail(c,kDarwinEINVAL), true;
-                if (control & allow_idle_exit) {
-                    lock.unlock();
-                    c.fault("memorystatus idle-exit priority and deferral are not implemented",c.pc()-4,0);
-                    return true;
-                }
-                state.activity_tracked |= (control & track) != 0;
-                state.launch_in_progress |= (control & launching) != 0;
+                // memorystatus_dirty_track accumulates these bits. This domain
+                // has no Jetsam pressure or priority bands; deferral affects
+                // idle demotion there, not the process's clean/dirty state.
+                state.activity_control |= control & (track | allow_idle_exit | launching | defer | defer_always);
                 return ok(c,0), true;
             }
-            if (!state.activity_tracked) return fail(c,kDarwinEINVAL), true;
+            if (!(state.activity_control & track)) return fail(c,kDarwinEINVAL), true;
             if (flavor == 4) {
                 if (!(control & (launching | defer | defer_always))) return fail(c,kDarwinEINVAL), true;
-                if (control & launching) state.launch_in_progress = false;
+                if (control & launching) state.activity_control &= ~launching;
+                if (control & (defer | defer_always)) state.activity_control &= ~(defer | defer_always);
                 return ok(c,0), true;
             }
             if (pid != c.proc.pid) {
@@ -1499,8 +2575,17 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
                 c.fault("memorystatus external dirty shutdown signal is not implemented",c.pc()-4,0);
                 return true;
             }
+            // memorystatus_dirty_set: after proc_terminate no new dirty
+            // period is allowed. Ending the current one posts SIGKILL.
+            if (control && state.activity_terminated) return fail(c,16 /* EBUSY */), true;
             if (state.activity_dirty == bool(control)) return fail(c,37 /* EALREADY */), true;
             state.activity_dirty = bool(control);
+            if (state.activity_terminated) {
+                lock.unlock();
+                ok(c,0);
+                raise_signal(c,9); // SIGKILL cannot be blocked or caught
+                return true;
+            }
             return ok(c,0), true;
         }
         // xnu-10002.81.5 bsd/kern/proc_info.c proc_setcontrol,
@@ -1520,13 +2605,95 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
             // strncpy in bsd_setthreadname zero-fills after an embedded NUL.
             std::fill(std::find(name.begin(), name.end(), '\0'), name.end(), '\0');
             c.thread.bsd_name = name;
+            c.thread.bsd_name_allocated = true;
             ok(c, 0);
             return true;
         }
         // xnu-10002.81.5 bsd/sys/proc_info_private.h,
         // bsd/kern/proc_info.c proc_pidinfo and proc_piduniqidentifierinfo.
+        if (int32_t(c.x(0)) == 3) {
+            // xnu-10002.81.5 bsd/kern/proc_info.c::proc_pidfdinfo (lines
+            // 2757-2839): flavor size is checked before proc_find, same-user
+            // security before fp_get_ftype. arm64 clang against
+            // XNU 10002.81.5 bsd/sys/proc_info.h gives 24 + 768 = 792 bytes.
+            // socket_info has a 240-byte prefix before its protocol union;
+            // un_sockinfo is the largest arm at
+            // 16 + 2 * SOCK_MAXADDRLEN (255) = 526 bytes, rounded to 528
+            // for 8-byte alignment. Copy out only completed protocol arms.
+            constexpr uint32_t socket_fdinfo_size = sizeof(socket_abi::FdInfo);
+            constexpr int proc_pidfd_socketinfo = 3;
+            const auto flavor = int32_t(c.x(2));
+            if (flavor != proc_pidfd_socketinfo) {
+                return fail(c, kDarwinEINVAL), true;
+            }
+            if (uint32_t(c.x(5)) < socket_fdinfo_size) return fail(c, kDarwinENOMEM), true;
+
+            Process* target = &c.proc;
+            std::unique_lock other_lock(mutex_, std::defer_lock);
+            const auto pid = int32_t(c.x(1));
+            if (pid != c.proc.pid) {
+                other_lock.lock();
+                const auto live = domain_->live_tasks.find(uint32_t(pid));
+                if (live == domain_->live_tasks.end() || live->second->exiting)
+                    return fail(c, 3 /* ESRCH */), true;
+                target = live->second;
+                // proc_security_policy(CHECK_SAME_USER): root may inspect
+                // any live process; other callers must share the euid.
+                if (c.proc.euid() && c.proc.euid() != target->euid())
+                    return fail(c, kDarwinEPERM), true;
+            }
+
+            const int32_t fd = int32_t(c.x(3));
+            KernelFiles::ProcFdSocketInfoSnapshot snapshot;
+            if (int error = target->files.proc_fd_socketinfo_snapshot(fd, snapshot))
+                return fail(c, error), true;
+            if (c.proc.opts.trace_kernel)
+                std::fprintf(stderr, "[socketinfo] fd=%d family=%d type=%d bound=%d host=%d "
+                    "open=%#x fd_status=%#x guard=%#x snd_ticks=%d rcv_ticks=%d protocol=%d "
+                    "last_connected=%d last_connecting=%d last_rx_bytes=%lld last_error=%d\n",
+                    fd, snapshot.domain, snapshot.type, snapshot.bound, snapshot.host, snapshot.open_flags,
+                    snapshot.status, snapshot.guard_flags, snapshot.timeout_ticks[0], snapshot.timeout_ticks[1],
+                    snapshot.protocol, snapshot.transport ? int(snapshot.transport->connected) : -1,
+                    snapshot.transport ? int(snapshot.transport->connecting) : -1,
+                    snapshot.transport ? static_cast<long long>(snapshot.transport->bytes) : -1LL,
+                    snapshot.transport ? snapshot.transport->error : -1);
+            // pid_socketinfo copies out only after fill_socketinfo succeeds.
+            if (snapshot.output) {
+                if (other_lock.owns_lock()) other_lock.unlock();
+                if (!c.proc.mem.write(c.x(4), &*snapshot.output, socket_fdinfo_size))
+                    return fail(c, kDarwinEFAULT), true;
+                return ok(c, socket_fdinfo_size), true;
+            }
+            c.fault("PROC_PIDFDSOCKETINFO unsupported: guest socket/PCB identity, sockbuf accounting "
+                    "and protocol control block state are not modeled", c.pc() - 4, 0);
+            return true;
+        }
         if (int32_t(c.x(0)) == 2) {
             const auto flavor = int32_t(c.x(2));
+            if (flavor == 1) {
+                // proc_info.c proc_pidinfo / proc_pidfdlist: a null buffer
+                // asks for allocated capacity plus 20, not the active count.
+                constexpr auto stride = sizeof(KernelFiles::FdInfo);
+                const uint32_t size = uint32_t(c.x(5));
+                if (c.x(4) && size < stride) return fail(c, kDarwinENOMEM), true;
+                if (int32_t(c.x(1)) != c.proc.pid) {
+                    std::lock_guard lock(mutex_);
+                    const auto live = domain_->live_tasks.find(uint32_t(c.x(1)));
+                    if (live == domain_->live_tasks.end() || live->second->exiting) return fail(c, 3), true;
+                    if (c.proc.euid() && c.proc.euid() != live->second->euid()) return fail(c, kDarwinEPERM), true;
+                    c.fault("PROC_PIDLISTFDS of another process is not implemented", c.pc() - 4, 0);
+                    return true;
+                }
+                if (!c.x(4)) return ok(c, (c.proc.files.descriptor_capacity() + 20) * stride), true;
+                std::vector<KernelFiles::FdInfo> list;
+                if (!c.proc.files.descriptor_list(size / stride, list)) {
+                    c.fault("PROC_PIDLISTFDS unknown file type", c.pc() - 4, 0);
+                    return true;
+                }
+                const auto bytes = list.size() * stride;
+                if (bytes && !c.proc.mem.write(c.x(4), list.data(), bytes)) return fail(c, kDarwinEFAULT), true;
+                return ok(c, bytes), true;
+            }
             if (flavor == 11) {
                 // PROC_PIDPATHINFO: proc_info.c proc_pidinfo sizes it at
                 // MAXPATHLEN (smaller buffers get ENOMEM), caps it at
@@ -1555,6 +2722,7 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
             }
             if (flavor == 7 || flavor == 8 || flavor == 22 || flavor == 23 || flavor == 31) return region_information(c, uint32_t(flavor));
             if (flavor == 5 || flavor == 6 || flavor == 15 || flavor == 28) return thread_information(c, uint32_t(flavor));
+            if (flavor == 29) return rt_fault_information(c);
             if (flavor != 2 && flavor != 3 && flavor != 4 && flavor != 9 && flavor != 13 && flavor != 17 && flavor != 19 && flavor != 30) {
                 c.fault("proc_pidinfo flavor " + std::to_string(flavor) + " is not implemented", c.pc() - 4, 0);
                 return true;
@@ -1574,17 +2742,40 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
                 return copy_info(paths);
             }
             if (flavor == 2 || flavor == 3 || flavor == 4 || flavor == 13) {
+                // PROC_PIDTBSDINFO and PROC_PIDT_SHORTBSDINFO of another task:
+                // proc_info.c proc_pidinfo finds it (a task that is exiting
+                // is gone, ESRCH) and applies proc_security_policy
+                // CHECK_SAME_USER (same effective uid, or the caller is root)
+                // to the BSD info; the short info is NO_CHECK_SAME_USER.
+                Process* target = &c.proc;
+                std::unique_lock other_lock(mutex_, std::defer_lock);
+                if (int32_t(c.x(1)) != c.proc.pid && (flavor == 3 || flavor == 13)) {
+                    other_lock.lock();
+                    const auto live = domain_->live_tasks.find(uint32_t(c.x(1)));
+                    if (live == domain_->live_tasks.end() || live->second->exiting) return fail(c, 3 /* ESRCH */), true;
+                    if (flavor == 3 && c.proc.euid() && c.proc.euid() != live->second->euid()) return fail(c, kDarwinEPERM), true;
+                    target = live->second;
+                }
+                auto copy_info = [&](const auto& info) {
+                    if (uint32_t(c.x(5)) < sizeof info) return fail(c, kDarwinENOMEM), true;
+                    if (int32_t(c.x(1)) != target->pid) return fail(c, 3 /* ESRCH */), true;
+                    if (other_lock.owns_lock()) other_lock.unlock(); // the copy is complete
+                    if (!c.proc.mem.write(c.x(4), &info, sizeof info)) return fail(c, kDarwinEFAULT), true;
+                    ok(c, sizeof info);
+                    return true;
+                };
                 // bsd/sys/proc_info.h proc_bsdshortinfo, proc_info.c
                 // proc_pidshortbsdinfo: copy p_comm then NUL its last byte.
-                // Our foreground task inherits pgrp0, uses the mobile uid/gid,
+                // Every task here inherits pgrp0, uses its credential,
                 // is SRUN (proc.h), LP64 and has executed its main image.
                 struct {
                     uint32_t pid, ppid, pgid, status;
                     char comm[16];
                     uint32_t flags, uid, gid, ruid, rgid, svuid, svgid, reserved;
-                } info{c.proc.pid, kLaunchd, 0, 2, {}, 0x4010, 501, 501, 501, 501, 501, 501, 0};
+                } info{uint32_t(target->pid), kLaunchd, 0, 2, {}, 0x4010, target->euid(), target->egid(), target->audit_token[3],
+                       target->audit_token[4], target->euid(), target->egid(), 0};
                 static_assert(sizeof info == 64);
-                const auto& path = c.proc.files.executable_path;
+                const auto& path = target->files.executable_path;
                 auto name = path.substr(path.find_last_of('/') + 1);
                 std::memcpy(info.comm, name.data(), std::min(name.size(), sizeof info.comm - 1));
                 if (flavor == 13) return copy_info(info);
@@ -1602,11 +2793,11 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
                 static_assert(sizeof full == 136);
                 std::memcpy(full.comm, info.comm, sizeof full.comm);
                 std::memcpy(full.name, name.data(), std::min(name.size(), sizeof full.name - 1));
-                full.nfiles = c.proc.files.descriptor_capacity();
+                full.nfiles = target->files.descriptor_capacity();
                 full.pgid = info.pgid;
                 full.tdev = UINT32_MAX;
-                full.sec = c.proc.start_time_us / 1000000;
-                full.usec = c.proc.start_time_us % 1000000;
+                full.sec = target->start_time_us / 1000000;
+                full.usec = target->start_time_us % 1000000;
                 if (flavor == 2 || flavor == 4) {
                     // proc_info.c PROC_PIDTASKALLINFO: BSD info followed by
                     // the 96-byte proc_taskinfo from bsd_kern.c fill_taskprocinfo.
@@ -1645,16 +2836,109 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
                 }
                 return copy_info(full);
             }
+            // PROC_PIDUNIQIDENTIFIERINFO (proc_piduniqidentifierinfo), also of
+            // another live task: NO_CHECK_SAME_USER. libnetwork reads it for
+            // the process a daemon works for (network delegation).
+            // proc_pidinfo checks the buffer size before it finds the task.
+            if (uint32_t(c.x(5)) < 56) return fail(c, kDarwinENOMEM), true;
+            const Process* target = &c.proc;
+            std::unique_lock other_lock(mutex_, std::defer_lock);
+            if (int32_t(c.x(1)) != c.proc.pid) {
+                other_lock.lock();
+                const auto live = domain_->live_tasks.find(uint32_t(c.x(1)));
+                if (live == domain_->live_tasks.end() || live->second->exiting) return fail(c, 3 /* ESRCH */), true;
+                target = live->second;
+            }
             struct {
                 std::array<uint8_t, 16> uuid;
                 uint64_t unique_id, parent_id;
                 uint32_t version, reserved2;
                 uint64_t reserved3, reserved4;
-            } info{c.proc.executable_uuid, c.proc.unique_id, kLaunchd, c.proc.pid_version, 0, 0, 0};
+            } info{target->executable_uuid, target->unique_id, kLaunchd, target->pid_version, 0, 0, 0};
             static_assert(sizeof info == 56);
-            return copy_info(info);
+            if (other_lock.owns_lock()) other_lock.unlock();
+            if (!c.proc.mem.write(c.x(4), &info, sizeof info)) return fail(c, kDarwinEFAULT), true;
+            ok(c, sizeof info);
+            return true;
         }
-        // xnu-10002.81.5 syscalls.master; bsd/kern/proc_info.c
+        if (c.x(0) == 9) return pid_rusage(c), true;
+        if (c.x(0) == 12) {
+            // PROC_INFO_CALL_CANUSEFGHW: xnu-10002.81.5 proc_info.c
+            // proc_can_use_foreground_hw with CONFIG_COALITIONS. Every task
+            // here leads its own Jetsam coalition. Only the presented App task
+            // is an application (PROC_FLAG_APPLICATION), shown as the focal
+            // foreground scene: TASK_FOREGROUND_APPLICATION without DARWIN_BG. The reason code is copied out last, ignoring
+            // copyout errors (sys/proc_info_private.h PROC_FGHW_*).
+            const int32_t pid = int32_t(c.x(1));
+            const uint64_t reason_address = c.x(4);
+            const uint32_t reason_size = uint32_t(c.x(5));
+            auto finish = [&](int error, uint32_t reason, uint64_t value) {
+                if (reason_size >= sizeof reason && reason_address)
+                    c.proc.mem.write(reason_address, &reason, sizeof reason);
+                if (error) fail(c, error); else ok(c, value);
+                return true;
+            };
+            if (pid <= 0) return finish(kDarwinEINVAL, 99, 0);
+            bool application = false;
+            {
+                std::lock_guard lock(mutex_);
+                const auto it = domain_->live_tasks.find(uint32_t(pid));
+                if (it == domain_->live_tasks.end()) return finish(3 /* ESRCH */, 99, 0);
+                if (it->second != &c.proc && c.proc.audit_token[1] != 0) return finish(kDarwinEPERM, 99, 0);
+                application = it->second->foreground_application;
+            }
+            if (application) return finish(0, 0 /* PROC_FGHW_OK */, 1);
+            // A daemon leader (PROC_FGHW_DAEMON_LEADER) falls back to the
+            // voucher the calling thread adopted, only for the calling process.
+            if (uint32_t(pid) != c.proc.pid) return finish(kDarwinEINVAL, 10, 0);
+            uint32_t backgrounded = 1;
+            switch (originator_bgstate(c, backgrounded)) {
+            case 0: break;
+            case 3: return finish(0, 15 /* PROC_FGHW_NO_ORIGINATOR */, 0);
+            case 93: return finish(0, 14 /* PROC_FGHW_NO_VOUCHER_ATTR */, 0);
+            case kDarwinEINVAL: return finish(0, 13 /* PROC_FGHW_DAEMON_NO_VOUCHER */, 0);
+            default: return finish(kDarwinEINVAL, 98 /* PROC_FGHW_VOUCHER_ERROR */, 0);
+            }
+            if (backgrounded) return finish(0, 16 /* PROC_FGHW_ORIGINATOR_BACKGROUND */, 0);
+            return finish(0, 1 /* PROC_FGHW_DAEMON_OK */, 1);
+        }
+        if (c.x(0) == 10) {
+            // PROC_INFO_CALL_PIDORIGINATORINFO: xnu-10002.81.5 proc_info.c
+            // proc_pidoriginatorinfo. The originator is the holder of the bank
+            // value in the calling thread's voucher (bank.c BANK_ORIGINATOR_PID:
+            // a BANK_TASK itself, a BANK_ACCOUNT's ba_holder, the current task
+            // for BANK_DEFAULT_TASK_VALUE); mach_voucher_attr_command answers
+            // KERN_INVALID_ARGUMENT without a voucher and KERN_INVALID_VALUE
+            // without a bank value, which become EINVAL and ENOATTR.
+            const int32_t pid = int32_t(c.x(1));
+            const uint32_t flavor = uint32_t(c.x(2)), size = uint32_t(c.x(5));
+            const uint64_t buffer = c.x(4);
+            const uint32_t need = flavor == 1 ? 16 : flavor == 2 ? 4 : flavor == 3 ? 48 : 0;
+            if (!need) return fail(c, kDarwinEINVAL), true;
+            if (size < need) return fail(c, kDarwinENOMEM), true;
+            if (pid != 0 && uint32_t(pid) != c.proc.pid) return fail(c, kDarwinEINVAL), true;
+            constexpr int kDarwinESRCH = 3;
+            if (flavor == 2) {
+                uint32_t backgrounded = 0;
+                if (const int error = originator_bgstate(c, backgrounded)) return fail(c, error), true;
+                if (!c.proc.mem.write(buffer, &backgrounded, 4)) return fail(c, kDarwinEFAULT), true;
+                return ok(c, 4), true;
+            }
+            int32_t origin = 0;
+            if (const int error = voucher_originator(c, origin)) return fail(c, error), true;
+            struct { std::array<uint8_t, 16> uuid; int32_t pid; uint32_t pad; uint64_t reserved[3]; } info{};
+            static_assert(sizeof info == 48);
+            {
+                // proc_piduuidinfo: the executable UUID of the live task.
+                std::lock_guard lock(mutex_);
+                const auto it = domain_->live_tasks.find(uint32_t(origin));
+                if (it == domain_->live_tasks.end()) return fail(c, kDarwinESRCH), true;
+                info.uuid = it->second->executable_uuid;
+            }
+            info.pid = origin;
+            if (!c.proc.mem.write(buffer, &info, need)) return fail(c, kDarwinEFAULT), true;
+            return ok(c, need), true;
+        }        // xnu-10002.81.5 syscalls.master; bsd/kern/proc_info.c
         // proc_set_dyld_images(), osfmk/kern/task.c task_set_dyld_info().
         // bsd/sys/proc_info_private.h: PROC_INFO_CALL_SET_DYLD_IMAGES = 15.
         if (c.x(0) != 15) {
@@ -1686,25 +2970,56 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
         // four bytes when uaddr is non-null, regardless of usersize.
         if (number == 170 && !c.x(4)) return fail(c, kDarwinEINVAL), true;
         const auto op = int32_t(c.x(1));
-        if (op != 0 && op != 11 && op != 14 && op != 16) {
+        if (op != 0 && op != 5 && op != 11 && op != 14 && op != 16) {
             c.fault("csops operation " + std::to_string(int32_t(c.x(1))) + " is not implemented", c.pc() - 4, 0);
             return true;
         }
-        if (int32_t(c.x(0)) != 0 && int32_t(c.x(0)) != c.proc.pid) return fail(c, 3 /* ESRCH */), true;
+        // csops_internal: STATUS, CDHASH, IDENTITY, TEAMID and DER_ENTITLEMENTS_BLOB are
+        // "not restricted to root", so any caller reads another process found
+        // by proc_find (WebKit checks its helper processes' entitlements this
+        // way). The domain lock keeps the target's Process alive meanwhile.
+        std::unique_lock other_lock(mutex_, std::defer_lock);
+        Process* target_process = &c.proc;
+        if (int32_t(c.x(0)) != 0 && int32_t(c.x(0)) != c.proc.pid) {
+            other_lock.lock();
+            const auto found = domain_->live_tasks.find(uint32_t(c.x(0)));
+            if (int32_t(c.x(0)) < 0 || found == domain_->live_tasks.end() || found->second->exiting)
+                return fail(c, 3 /* ESRCH */), true;
+            target_process = found->second;
+        }
+        // Snapshot what the operations read, then copy out without the lock.
+        const struct {
+            uint32_t pid, pid_version;
+            bool unevaluated, invalid_pages, inherited, strict, get_task_allow;
+            std::optional<VerifiedCode> signature;
+        } target{uint32_t(target_process->pid), target_process->pid_version,
+                 target_process->executable_has_code_signature && !target_process->executable_signature,
+                 target_process->invalid_code_pages.load(), target_process->exec_signature_flags_inherited,
+                 target_process->opts.signature_policy == SignaturePolicy::Strict,
+                 target_process->opts.development_get_task_allow, target_process->executable_signature};
+        if (other_lock.owns_lock()) other_lock.unlock();
         // kern_proc.c csops_audittoken / csops_internal validate only the
         // token's pid and pidversion after proc_find and before the operation.
         if (number == 170) {
             std::array<uint32_t, 8> token;
             if (!c.proc.mem.read(c.x(4), token.data(), sizeof token)) return fail(c, kDarwinEFAULT), true;
-            if (token[5] != c.proc.audit_token[5] || token[7] != c.proc.pid_version)
+            if (token[5] != target.pid || token[7] != target.pid_version)
                 return fail(c, 3 /* ESRCH */), true;
         }
-        if (c.proc.executable_has_code_signature && !c.proc.executable_signature) {
+        if (target.unevaluated) {
             c.fault("csops for an unevaluated executable signature is not implemented", c.pc() - 4, 0);
             return true;
         }
-        const auto& sig = c.proc.executable_signature;
-        const bool valid = sig && !c.proc.invalid_code_pages;
+        const auto& sig = target.signature;
+        if (op == 5) {
+            // kern_proc.c CS_OPS_CDHASH -> ubc_subr.c ubc_cs_getcdhash:
+            // use the exec slice's blob regardless of later CS_VALID changes.
+            if (c.x(3) != 20) return fail(c, kDarwinEINVAL), true;
+            if (!sig || !sig->end_offset) return fail(c, 85 /* EBADEXEC */), true;
+            if (!c.proc.mem.write(c.x(2), sig->cdhash.data(), sig->cdhash.size())) return fail(c, kDarwinEFAULT), true;
+            return ok(c, 0), true;
+        }
+        const bool valid = sig && !target.invalid_pages;
         if (op == 11 || op == 14) {
             // xnu-10002.81.5 kern_proc.c csops_internal CS_OPS_IDENTITY/TEAMID.
             if (c.x(3) < 8) return fail(c, 34), true;
@@ -1754,15 +3069,15 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
         // osfmk/kern/cs_blobs.h: allow only the signed-image flags inherited
         // by exec, never team, entitlements or platform status from raw hashes.
         constexpr uint32_t inherited = 0x20000 | 0x10000 | 0x2000 | 0x1000 | 0x800 | 0x200 | 0x100;
-        const bool strict = c.proc.opts.signature_policy == SignaturePolicy::Strict;
+        const bool strict = target.strict;
         // Development job has no forced global enforcement/LV, CS_HARD or
         // CS_KILL. kern_cs.c cs_invalid_page clears validity, not the blob.
-        uint32_t status = c.proc.exec_signature_flags_inherited ? 0x20000000u | (valid ? 1u : 0u) |
+        uint32_t status = target.inherited ? 0x20000000u | (valid ? 1u : 0u) |
             (sig->flags & (strict ? inherited : 0x30800u)) : 0;
         if (strict && sig) status |= 0x1000u;
         // osfmk/kern/cs_blobs.h CS_GET_TASK_ALLOW: development (sideload) profile.
         // Only a validated image carries signing flags (kern_exec.c exec_mach_imgact).
-        if (!strict && sig && c.proc.exec_signature_flags_inherited && c.proc.opts.development_get_task_allow)
+        if (!strict && sig && target.inherited && target.get_task_allow)
             status |= 0x4u;
         if (c.x(2) && !c.proc.mem.store<uint32_t>(c.x(2), status)) return fail(c, kDarwinEFAULT), true;
         if (c.proc.opts.trace_kernel) std::fprintf(stderr, "[csops] status=%#x\n", status);
@@ -1858,19 +3173,56 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
         ok(c, 0);
         return true;
     }
-    case 266: {  // shm_open(name, oflag, mode)
-        // POSIX shm namespace of this process. Nothing creates system segments
-        // (e.g. com.apple.featureflags.shm comes from a daemon on a device), so an
-        // open without O_CREAT finds nothing, exactly as the kernel would answer.
-        auto name = c.proc.mem.cstring(c.x(0), 1024);
-        if (!name) return fail(c, kDarwinEFAULT), true;
-        constexpr uint64_t O_CREAT = 0x200;
-        if (c.x(1) & O_CREAT) {
-            c.fault("shm_open(O_CREAT) of " + *name + " needs file descriptors and mmap, not implemented yet", c.pc() - 4, 0);
-            return true;
+    case 266:    // shm_open(name, oflag, mode)
+    case 267: {  // shm_unlink(name)
+        // xnu-10002.81.5 bsd/kern/posix_shm.c shm_open / shm_unlink. One
+        // namespace for the virtual boot: every task of the domain sees it.
+        // pshm_get_name: copyinstr of at most PSHMNAMLEN (31) characters.
+        auto name = c.proc.mem.cstring(c.x(0), 32);
+        if (!name) {
+            uint8_t probe[32];
+            return fail(c, c.proc.mem.read(c.x(0), probe, sizeof probe) ? 63 : kDarwinEFAULT), true;
         }
-        fail(c, kDarwinENOENT);
-        return true;
+        if (name->empty()) return fail(c, 22), true;
+        auto& names = domain_->posix_shm;
+        if (number == 267) {
+            // shm_unlink: the name goes; descriptors and mappings keep the object.
+            std::lock_guard lock(domain_->named_semaphore_mutex);
+            if (!names.erase(*name)) return fail(c, kDarwinENOENT), true;
+            return ok(c, 0), true;
+        }
+        const uint32_t fmode = uint32_t(c.x(1)) + 1; // FFLAGS
+        constexpr uint32_t FREAD = 1, FWRITE = 2, O_CREAT = 0x200, O_TRUNC = 0x400, O_EXCL = 0x800;
+        if (!(fmode & (FREAD | FWRITE))) return fail(c, 22), true;
+        std::lock_guard lock(domain_->named_semaphore_mutex);
+        auto it = names.find(*name);
+        bool added = false;
+        if (it == names.end()) {
+            if (!(fmode & O_CREAT)) return fail(c, kDarwinENOENT), true;
+            auto object = std::make_shared<PosixShm>();
+            object->mode = uint32_t(c.x(2)) & 07777u; // ALLPERMS, no umask
+            object->uid = c.proc.euid();
+            object->gid = c.proc.egid();
+            it = names.emplace(*name, std::move(object)).first;
+            added = true;
+        } else {
+            if ((fmode & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return fail(c, 17), true;
+            {
+                std::lock_guard object_lock(it->second->mutex);
+                if (it->second->allocated && (fmode & O_TRUNC)) return fail(c, 22), true;
+            }
+            // pshm_access: the superuser always passes.
+            const uint32_t rights = ((fmode & FREAD) ? 0400u : 0) | ((fmode & FWRITE) ? 0200u : 0);
+            if (c.proc.euid() != 0 &&
+                !posix_cred_access(c.proc, it->second->uid, it->second->gid, it->second->mode, rights))
+                return fail(c, 13), true;
+        }
+        const int fd = c.proc.files.open_shm(it->second, (fmode - 1) & 3u);
+        if (fd < 0) {
+            if (added) names.erase(it);
+            return fail(c, 24), true;
+        }
+        return ok(c, fd), true;
     }
     case 20: ok(c, c.proc.pid); return true;                   // getpid
     case 39: ok(c, kLaunchd); return true;                     // getppid
@@ -1908,6 +3260,26 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
         if (uint32_t(pid) != c.proc.audit_token[5]) return fail(c, 3 /* ESRCH */), true;
         ok(c, 0);
         if (sig && !raise_signal(c, sig)) c.fault("signal " + std::to_string(sig) + " that is blocked or stops the process is not implemented", c.pc() - 4, 0);
+        return true;
+    }
+    case 521: { // xnu-10002.81.5 kern_exit.c abort_with_payload(namespace, code, payload, size, string, flags)
+        // abort_with_payload_internal builds the exit reason (the description
+        // is at most EXIT_REASON_USER_DESC_MAX_LEN = 1024 bytes) and posts
+        // SIGABRT to the calling thread with psignal_try_thread_with_reason;
+        // the syscall itself returns 0. The reason is only reported here.
+        std::string reason;
+        if (c.x(4)) {
+            char text[1024] = {};
+            for (size_t i = 0; i + 1 < sizeof text; ++i) {
+                if (!c.proc.mem.read(c.x(4) + i, text + i, 1) || !text[i]) break;
+            }
+            reason = text;
+        }
+        std::fprintf(stderr, "[exec] abort_with_payload namespace=%u code=0x%llx payload=%u bytes: %s\n",
+                     uint32_t(c.x(0)), (unsigned long long)c.x(1), uint32_t(c.x(3)),
+                     reason.empty() ? "(no reason string)" : reason.c_str());
+        ok(c, 0);
+        if (!raise_signal(c, 6)) c.fault("abort_with_payload with SIGABRT blocked is not implemented", c.pc() - 4, 0);
         return true;
     }
     case 328: { // kern_sig.c __pthread_kill(thread port, signal)
@@ -1975,7 +3347,10 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
         else fail(c, kDarwinEINVAL);
         return true;
     }
-    case 24: case 25: case 43: case 47: ok(c, 501); return true;  // getuid geteuid getegid getgid
+    case 24: ok(c, c.proc.audit_token[3]); return true;  // getuid (real)
+    case 25: ok(c, c.proc.euid()); return true;          // geteuid
+    case 43: ok(c, c.proc.egid()); return true;          // getegid
+    case 47: ok(c, c.proc.audit_token[4]); return true;  // getgid (real)
     case 327: ok(c, 0); return true;                      // issetugid
     case 331: { // xnu-10002.81.5 bsd/kern/kern_sig.c __disable_threadsignal ignores value.
         std::lock_guard lock(mutex_);
@@ -2078,6 +3453,18 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
             std::memcpy(&a.flags, n + 20, 4);
         }
         ok(c, 0);
+        return true;
+    }
+    case 482: {  // xnu-10002.81.5 bsd/kern/kern_resource.c: thread_selfusage
+        // osfmk/kern/thread.c thread_get_runtime_self returns this thread's
+        // user + kernel CPU time, in mach ticks (100 ns host units -> 24 MHz).
+        const auto used = c.thread.usage(true);
+        if (!used) {
+            c.fault("thread_selfusage could not read host thread CPU time", c.pc() - 4, 0);
+            return true;
+        }
+        const uint64_t t = used->user + used->system;
+        ok(c, (t / 5) * 12 + (t % 5) * 12 / 5);
         return true;
     }
     case 372: {  // thread_selfid
@@ -2226,6 +3613,37 @@ bool Kernel::bsd(Cpu& c, int64_t number) {
     }
     (void)kDarwinENOENT;
     (void)kDarwinENOTSUP;
+}
+
+int Kernel::voucher_originator(Cpu& c, int32_t& pid) {
+    // xnu-10002.81.5 thread.c thread_get_voucher_origin_pid and bank.c
+    // BANK_ORIGINATOR_PID: the holder of the bank value (a BANK_TASK itself, a
+    // BANK_ACCOUNT's ba_holder, the current task for BANK_DEFAULT_TASK_VALUE).
+    // mach_voucher_attr_command gives KERN_INVALID_ARGUMENT without a voucher
+    // and KERN_INVALID_VALUE without a bank value: EINVAL and ENOATTR.
+    std::lock_guard lock(mutex_);
+    const auto& voucher = c.thread.voucher;
+    if (!voucher) return 22;
+    if (!voucher->bank) return 93;
+    pid = voucher->bank->holder ? voucher->bank->holder->pid : int32_t(c.proc.pid);
+    return 0;
+}
+
+int Kernel::originator_bgstate(Cpu& c, uint32_t& backgrounded) {
+    // process_policy.c proc_get_originatorbgstate: the calling thread's
+    // DARWIN_BG, then an App task is foreground, then the originator task's
+    // DARWIN_BG (proc_pidbackgrounded), which no task here has.
+    {
+        std::lock_guard lock(mutex_);
+        if (c.thread.effective_darwin_bg()) return backgrounded = 1, 0;
+    }
+    if (c.proc.foreground_application) return backgrounded = 0, 0;
+    int32_t origin = 0;
+    if (const int error = voucher_originator(c, origin)) return error;
+    std::lock_guard lock(mutex_);
+    if (!domain_->live_tasks.contains(uint32_t(origin))) return 3; // ESRCH
+    backgrounded = 0;
+    return 0;
 }
 
 }  // namespace ipa

@@ -39,6 +39,23 @@ int main(void) {
         memset(expected, 0x4b, sizeof(expected));
         if (commands.status != MTLCommandBufferStatusCompleted || memcmp(output.contents, expected, 64)) return 2;
         puts("nested command and encoder groups, signpost and 64 GPU bytes across transfer lists verified");
+        // A copy between overlapping regions of one mip and slice: rows 0-1
+        // onto rows 1-2, read as a whole before the write.
+        uint8_t rows[64];
+        for (int i = 0; i < 64; ++i) rows[i] = (uint8_t)(i / 16 + 1);
+        [texture replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:rows bytesPerRow:16];
+        id<MTLCommandBuffer> again = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> inside = [again blitCommandEncoder];
+        [inside copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(4,2,1)
+                      toTexture:texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,1,0)];
+        [inside endEncoding];
+        [again commit];
+        [again waitUntilCompleted];
+        uint8_t moved[64];
+        [texture getBytes:moved bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+        const uint8_t row_values[4] = {1, 1, 2, 4};
+        for (int i = 0; i < 64; ++i) if (moved[i] != row_values[i / 16]) return 3;
+        puts("overlapping copy inside one mip and slice verified");
     }
     return 0;
 }

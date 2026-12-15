@@ -87,6 +87,13 @@ int main() {
     CHECK(memory.count_vm_pages(after) && after.active == before.active + 1);
     std::puts("private copies replace shared pages without changing their other mappings");
     CHECK(memory.unmap(start, shared_size) && memory.unmap(shared, second_view + page - shared));
+    // A wired page in the range keeps its contents; the others become reusable.
+    CHECK(memory.map(start, 3 * page, rw, "vm_map") && memory.store<uint8_t>(start + page, 44));
+    CHECK(memory.wire_pages(start + page, page, true) == 0);
+    const auto reusable = memory.advise_reusable(start, start + 3 * page, 7);
+    std::printf("reusable with a wired page: %d, wired byte %u\n", reusable ? int(*reusable) : -1, unsigned(memory.load<uint8_t>(start + page).value_or(0)));
+    CHECK(reusable == true && memory.load<uint8_t>(start + page) == 44);
+    CHECK(memory.wire_pages(start + page, page, false) == 0 && memory.unmap(start, 3 * page));
     uint64_t jit = 0, second = UINT64_MAX;
     CHECK(memory.map_jit(size, layout::kMainImage, layout::kAppMapEnd, 7, 64, jit) == 12);
     constexpr uint64_t jit_size = gib / 2 + 2 * page, span = jit_size - 3 * page;

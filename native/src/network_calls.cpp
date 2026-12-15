@@ -2,6 +2,7 @@
 // uipc_socket.c, sys_generic.c and bsd/sys/socket.h. No guest pointers or
 // Darwin structures are passed directly to Winsock.
 #include "kernel_files.h"
+#include "multipath.h"
 #include "guest_process.h"
 #include "network_interfaces.h"
 #include <algorithm>
@@ -29,19 +30,30 @@ void KernelFiles::ensure_network(Process& process) {
 // event handle alive until descriptors (declared after network_) are destroyed.
 void KernelFiles::stop_network() { if (dns_) dns_->stop(); if (network_) network_->stop(); }
 
-int KernelFiles::get_socket_token(uint64_t fd, std::shared_ptr<uint8_t>& token) {
+int KernelFiles::get_socket_token(const Process& process, uint64_t fd, std::shared_ptr<uint8_t>& token,
+                                  std::shared_ptr<uint8_t>* new_read_note) {
     std::lock_guard lock(mutex_);
     if (fd >= max_files_per_process) return 9;
     auto it = descriptors_.find(int(fd));
     if (it == descriptors_.end()) return 9;
     token = it->second.socket_token;
+    if (token) it->second.file->socket->update_owner(process); // soo_kqfilter
+    if (token && new_read_note && it->second.file->socket->control) {
+        // filt_srattach/filt_srdetach: the note and this fd must both be live.
+        *new_read_note = std::make_shared<uint8_t>();
+        it->second.file->socket->control->watch(1, token, *new_read_note);
+    }
+    if (token && it->second.file->socket->domain == 17) route_watch_ = true;
     return token ? 0 : -1;
 }
 std::optional<HostSocket::State> KernelFiles::socket_state(uint64_t fd, const std::shared_ptr<uint8_t>& token) {
     std::lock_guard lock(mutex_);
     auto it = descriptors_.find(int(fd));
-    if (!token || it == descriptors_.end() || it->second.socket_token != token || !it->second.file->socket->host) return {};
-    return it->second.file->socket->host->state();
+    if (!token || it == descriptors_.end() || it->second.socket_token != token) return {};
+    const auto& socket = *it->second.file->socket;
+    if (socket.mp) return socket.mp->state();
+    if (!socket.host) return {};
+    return socket.host->state();
 }
 std::optional<KernelFiles::SocketEvent> KernelFiles::socket_event(uint64_t fd,
         const std::shared_ptr<uint8_t>& token, bool writing, int64_t watermark) {
@@ -49,10 +61,20 @@ std::optional<KernelFiles::SocketEvent> KernelFiles::socket_event(uint64_t fd,
     auto it = descriptors_.find(int(fd));
     if (!token || it == descriptors_.end() || it->second.socket_token != token) return {};
     const auto& socket = *it->second.file->socket;
+    if (socket.domain == 17) {
+        // uipc_socket.c filt_soread_common excludes the source addresses;
+        // filt_sowrite_common sees the unused raw send buffer.
+        const int64_t bytes = writing ? socket.buffer_bytes[0] : socket.route_bytes;
+        const int64_t low = std::clamp<int64_t>(watermark, 1, socket.buffer_bytes[!writing]);
+        // Readiness includes MT_SONAME even though kevent.data excludes it.
+        const int64_t available = bytes + (writing ? 0 : int64_t(2 * socket.control_replies.size()));
+        return SocketEvent{bytes, false, available >= low, writing ? 0 : socket.control_sequence, 0};
+    }
     if (socket.domain == 32) {
         if (writing) return {};
-        const size_t bytes = socket.control_replies.empty() ? 0 : socket.control_replies.front().size();
-        return SocketEvent{int64_t(bytes),false,bytes!=0,socket.control_sequence,0};
+        const auto bytes = socket.control->queued_bytes;
+        const auto low = std::clamp<int64_t>(watermark, 1, std::max(1, socket.buffer_bytes[1]));
+        return SocketEvent{int64_t(bytes), false, bytes >= low, socket.control_sequence, 0};
     }
     if (socket.local) {
         auto s = socket.local->state();
@@ -61,13 +83,20 @@ std::optional<KernelFiles::SocketEvent> KernelFiles::socket_event(uint64_t fd,
         return SocketEvent{int64_t(writing ? s.space : s.bytes), writing ? s.broken : s.eof,
             ready, writing ? s.write_sequence : s.read_sequence, s.error};
     }
-    const auto state = socket.host->state();
+    // filt_soread_common: a NOTE_LOWAT can raise, never lower, sb_lowat.
+    if (!writing && socket.protocol == 6)
+        watermark = std::clamp<int64_t>(watermark, socket.tcp_low[1], socket.buffer_bytes[1]);
+    const auto state = socket.mp ? socket.mp->state() :
+        socket.host->state(!writing && socket.protocol == 6 ? int32_t(watermark) : 1);
     if (writing) {
+        if (socket.protocol == 6 && socket.tcp_low[0] != std::min(2048, socket.buffer_bytes[0]))
+            return {}; // caller reports explicit unsupported write-readiness
         // uipc_socket.c filt_sowrite_common reports the free send-buffer space.
         // Winsock only tells that there is some, so the event gives the size of
         // the buffer: an upper bound. A larger write is cut short or gets EAGAIN.
         int32_t capacity = 0;
-        if (socket.host->option(false, 0xffff, 0x1001, capacity)) return {};
+        if (socket.mp) capacity = socket.buffer_bytes[0];
+        else if (socket.host->option(false, 0xffff, 0x1001, capacity)) return {};
         return SocketEvent{state.writable ? capacity : 0, state.write_closed, state.writable, state.write_sequence, state.write_closed ? state.error : 0};
     }
     // uipc_socket.c filt_soread_common checks SO_ACCEPTCONN before low-water.
@@ -76,11 +105,12 @@ std::optional<KernelFiles::SocketEvent> KernelFiles::socket_event(uint64_t fd,
     // uipc_socket.c filt_soread_common: zero length UDP packets are readable;
     // EOF/error bypass the low-water threshold.
     int32_t capacity = 0;
-    if (socket.host->option(false, 0xffff, 0x1002, capacity)) return {};
+    if (socket.mp || socket.protocol == 6) capacity = socket.buffer_bytes[1];
+    else if (socket.host->option(false, 0xffff, 0x1002, capacity)) return {};
     watermark = std::clamp(watermark, int64_t(1), int64_t(std::max(1, capacity)));
     const int64_t bytes = state.bytes;
     const bool ready = state.readable &&
-        (state.eof || state.error || watermark <= 1 || state.bytes >= watermark);
+        (state.read_closed || state.error || watermark <= 1 || state.bytes >= watermark);
     return SocketEvent{bytes, state.eof, ready, state.read_sequence, state.error};
 }
 
@@ -115,12 +145,13 @@ static std::vector<uint8_t> tcp_information(HostSocket& host, bool full) {
 bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mutex>& lock,
                                std::optional<uint32_t> accept_capacity) {
     const auto found = descriptors_.find(int(c.x(0)));
-    if (found == descriptors_.end() || !found->second.file->socket || !found->second.file->socket->host) return false;
+    if (found == descriptors_.end() || !found->second.file->socket || (!found->second.file->socket->host && !found->second.file->socket->mp)) return false;
     // Keep the open-file description alive across a concurrent close, like
     // file_socket's retained fileproc. A reused descriptor cannot replace it.
     auto file = found->second.file;
     auto& socket = *file->socket;
-    const auto host = socket.host;
+    auto* mp = socket.mp.get();
+    auto host = mp ? mp->flow : socket.host;
     auto fail = [&](int error) { c.set_x(0, error); c.set_pstate(c.pstate() | (1u << 29)); return true; };
     auto done = [&](uint64_t value = 0) { c.set_x(0, value); c.set_pstate(c.pstate() & ~(1u << 29)); return true; };
     auto unsupported = [&](const std::string& detail) {
@@ -162,7 +193,43 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
             std::chrono::steady_clock::time_point::max() - now).count() - 1;
         return now + std::chrono::seconds(std::min(seconds, max_seconds)) + std::chrono::microseconds(micros);
     };
+    auto check_multipath_service = [&] {
+        // mptcp_entitlement_check, 21D61 0xfffffff028185908.
+        const auto& sig = c.proc.executable_signature;
+        const auto extended = sig ? signed_boolean_entitlement(*sig, "com.apple.developer.networking.multipath_extended")
+                                  : std::optional<bool>(false);
+        if (!extended || socket.delegate) return false;
+        mp->first_party = *extended;
+        return true;
+    };
+    if (mp) {
+        // mptcp_usrreqs has no bind, listen or plain connect (uipc_socket2.c
+        // pru_*_notsupp); these never address the internal TCP socket.
+        if (syscall == 104 || syscall == 98 || syscall == 409) {
+            if (syscall == 104 && !c.x(1)) return fail(39);
+            std::vector<uint8_t> ignored;
+            if (int e = address(c.x(1), uint32_t(c.x(2)), ignored)) return fail(e);
+            if (syscall != 104) { // connectit and soconnectlock (PR_CONNREQUIRED)
+                const auto s = mp->state();
+                if (s.connecting && (file->flags & 4)) return fail(37);
+                if (s.connecting || s.connected) return fail(56);
+            }
+            return fail(102);
+        }
+        if (syscall == 106) return fail(102);
+        if (syscall == 30 || syscall == 404) return fail(22);
+        if (!host) {
+            if (syscall == 31) return fail(57);
+            if (syscall == 32) { // mp_pcb.c mp_getsockaddr defaults to IPv4
+                std::vector<uint8_t> any(16); any[0] = 16; any[1] = 2;
+                int e = copy_address(c.x(1), c.x(2), any);
+                return e ? fail(e) : done();
+            }
+            if (syscall == 134) return fail(uint32_t(c.x(1)) > 2 ? 22 : 57);
+        }
+    }
     if (syscall == 106) {
+        socket.update_owner(c.proc);
         int error = host->listen(int32_t(c.x(1)));
         if (!error) socket.bound = true;
         return error ? fail(error) : done();
@@ -184,7 +251,19 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
         auto child = std::make_shared<OpenFile>();
         child->flags = file->flags;
         // uipc_socket2.c::sonewconn inherits the listening socket's credentials.
-        child->socket = Socket{socket.domain, socket.type, socket.uid, socket.gid};
+        // sonewconn copies the listener's persona and delegation. soacceptlock
+        // records the accepting process as the child's last owner.
+        child->socket.emplace(socket.domain, socket.type, c.proc);
+        child->socket->uid = socket.uid;
+        child->socket->gid = socket.gid;
+        child->socket->protocol = socket.protocol;
+        // sonewconn reserves the listener's high waters, then initializes
+        // the child's own low waters. Explicit thresholds are not inherited.
+        child->socket->buffer_bytes = socket.buffer_bytes;
+        child->socket->tcp_user_size = socket.tcp_user_size;
+        child->socket->tcp_low[0] = std::min(2048, socket.buffer_bytes[0]);
+        child->socket->persona = socket.persona;
+        child->socket->delegate = socket.delegate;
         child->socket->host = accepted;
         child->socket->bound = true;
         // uipc_socket2.c::sonewconn inherits SOF_NOSIGPIPE and SOF_NODEFUNCT.
@@ -201,6 +280,11 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
         // uipc_syscalls.c disconnectx: SAE_ASSOCID_ANY/ALL and SAE_CONNID_ANY/ALL
         // name the only connection of an ordinary socket.
         if (uint32_t(c.x(1)) + 1 > 1 || uint32_t(c.x(2)) + 1 > 1) return fail(22);
+        if (mp) {
+            const auto s = mp->state();
+            if (!s.connected && !s.connecting) return fail(57);
+            if (s.connecting) return unsupported("MPTCP disconnectx during connect");
+        }
         const int error = host->shutdown(2);
         ++readiness_generation_; file_locks_changed_.notify_all();
         lock.unlock(); c.proc.kernel.network_events_changed();
@@ -218,27 +302,107 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
             if (!c.x(1)) return fail(22);
             const auto endpoints = memory.load<Endpoints>(c.x(1));
             if (!endpoints) return fail(14);
-            if (!endpoints->target || uint32_t(c.x(2)) + 1 > 1) return fail(22);
+            if (mp && c.proc.opts.trace_network)
+                std::fprintf(stderr,"[mp] connectx fd=%llu if=%u src=%llx/%u dst=%llx/%u aid=%u flags=%x iov=%llx/%u len=%llx cid=%llx\n",
+                    c.x(0), endpoints->interface_index, endpoints->source, endpoints->source_size, endpoints->target,
+                    endpoints->target_size, unsigned(c.x(2)), unsigned(c.x(3)), c.x(4), unsigned(c.x(5)), c.x(6), c.x(7));
+            if (!endpoints->target || (!mp && uint32_t(c.x(2)) + 1 > 1)) return fail(22);
+            if (mp && c.x(4) && (!c.x(6) || uint32_t(c.x(5)) - 1 >= 1024)) return fail(22); // UIO_MAXIOV
+            if (mp && (c.x(3) & 1)) return unsupported("MPTCP CONNECT_RESUME_ON_READ_WRITE");
             if (c.x(4) || (c.x(3) & ~6ull)) return unsupported("connectx with data");
             target = endpoints->target, target_size = endpoints->target_size;
-            if (endpoints->source) {
+            if (mp) {
+                // connectitx, mptcp_usr_connectx, mptcp_subflow_add. On
+                // protocol errors connectx still copies SAE_CONNID_ANY out.
+                std::vector<uint8_t> source;
+                if (endpoints->source)
+                    if (int e = address(endpoints->source, endpoints->source_size, source)) return fail(e);
+                if (int e = address(target, target_size, bytes)) return fail(e);
+                auto reject = [&](int e) {
+                    if (c.x(6)) memory.store<uint64_t>(c.x(6), 0);
+                    if (c.x(7)) memory.store<uint32_t>(c.x(7), 0);
+                    return fail(e);
+                };
+                if (mp->state().connecting && (file->flags & 4)) return reject(37);
+                if (mp->flags & Multipath::fallback) return reject(22);
+                auto validate = [](const auto& a) {
+                    if (a[1] != 2 && a[1] != 30) return 47;
+                    return a.size() == (a[1] == 2 ? 16 : 28) ? 0 : 22;
+                };
+                if (int e = validate(bytes)) return reject(e);
+                bytes[0] = uint8_t(bytes.size()); // getsockaddr_s
+                if (!source.empty()) {
+                    if (int e = validate(source)) return reject(e);
+                    source[0] = uint8_t(source.size());
+                }
+                if (mp->phase >= Multipath::close_wait) return reject(57);
+                if (host) return unsupported("MPTCP additional subflow");
+                if (mp->service != 0 && mp->service != 4) return unsupported("MPTCP service " + std::to_string(mp->service));
+                if (!mp->checked) { // default handover: record first-party status even without setsockopt
+                    if (!check_multipath_service()) return unsupported("MPTCP delegated or undecodable entitlement");
+                    mp->checked = true;
+                }
+                // tcp_usr_connect_common, in_pcbladdr/in6_pcbladdr.
+                if ((bytes[1] == 30 && bytes[8] == 0xff) || (bytes[1] == 2 &&
+                    ((bytes[4] & 0xf0) == 0xe0 || std::all_of(bytes.begin()+4, bytes.begin()+8, [](auto b) { return b == 255; }))))
+                    return reject(47);
+                if (!bytes[2] && !bytes[3]) return reject(49);
+                if (!c.proc.opts.network) return reject(49); // in_pcbbind without an interface
+                const auto route = network_route(bytes);
+                if (endpoints->interface_index) {
+                    uint32_t last = 0;
+                    for (const auto& i : network_interfaces()) last = std::max(last, i.index);
+                    if (endpoints->interface_index > last) return reject(6);
+                    if (!route || route->index != endpoints->interface_index) return unsupported("MPTCP interface handover");
+                }
+                ensure_network(c.proc);
+                int error = 0;
+                host = network_->open(bytes[1], 1, error);
+                if (error) return reject(error);
+                if (int e = mp->replay(*host)) return e < 0 ? unsupported("MPTCP option replay") : reject(e);
+                if (!source.empty()) {
+                    if (source[1] != bytes[1]) return unsupported("MPTCP mixed-family source bind");
+                    if (int e = host->bind(source)) return e < 0 ? unsupported("MPTCP source bind") : reject(e);
+                    socket.bound = true;
+                }
+                if (mp->registration != NecpDescriptor::Id{}) {
+                    auto owner = mp->owner.lock();
+                    if (!owner || !owner->attach_socket(mp->registration, &socket)) return reject(2);
+                    socket.necp.reset(new NecpSocketFlow{owner, &socket, mp->registration});
+                }
+                const auto first = bytes.begin() + (bytes[1] == 2 ? 4 : 8);
+                auto& retry = namespace_->mp_retry[{first, first + (bytes[1] == 2 ? 4 : 16)}];
+                if (!retry) retry = std::make_shared<std::chrono::steady_clock::time_point>();
+                mp->retry = retry;
+                // in.c in_getconninfo: explicit interface, local IP and port are independent.
+                mp->bound_flags = endpoints->interface_index ? 0x10 : 0;
+                if (!source.empty()) {
+                    if (source[2] || source[3]) mp->bound_flags |= 0x40;
+                    if (std::any_of(source.begin() + (source[1] == 2 ? 4 : 8), source.begin() + (source[1] == 2 ? 8 : 24),
+                                    [](uint8_t b) { return b != 0; })) mp->bound_flags |= 0x20;
+                }
+                mp->start(host, route ? route->index : 0);
+            } else if (endpoints->source) {
                 std::vector<uint8_t> source;
                 if (int e = address(endpoints->source, endpoints->source_size, source)) return fail(e);
                 if (int e = host->bind(source))
                     return e < 0 ? unsupported("SO_REUSEPORT shared binding") : fail(e);
                 socket.bound = true;
             }
-            if (endpoints->interface_index) {
+            if (!mp && endpoints->interface_index) {
                 std::vector<uint8_t> probe;
                 if (int e = address(target, target_size, probe)) return fail(e);
                 const auto route = network_route(probe);
                 if (!route) return fail(65);
                 if (route->index != endpoints->interface_index) return unsupported("connectx through a secondary interface");
             }
-            if (c.x(6) && !memory.store<uint64_t>(c.x(6), 0)) return fail(14); // nothing written
-            if (c.x(7) && !memory.store<uint32_t>(c.x(7), 0)) return fail(14); // SAE_CONNID_ANY
+            if (!mp && c.x(6) && !memory.store<uint64_t>(c.x(6), 0)) return fail(14); // nothing written
+            if (!mp && c.x(7) && !memory.store<uint32_t>(c.x(7), 0)) return fail(14); // SAE_CONNID_ANY
         }
-        if (int e = address(target, target_size, bytes)) return fail(e);
+        if (!mp) {
+            if (int e = address(target, target_size, bytes)) return fail(e);
+        }
+        socket.update_owner(c.proc);
         int error = syscall == 104 ? host->bind(bytes) : host->connect(bytes);
         if (error < 0) return unsupported("SO_REUSEPORT shared binding");
         if (syscall == 104 && !error) socket.bound = true;
@@ -262,9 +426,15 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
             if (auto owner = socket.necp->owner.lock(); owner && owner->connect_socket(&socket, local, remote, route ? route->index : 0))
                 network_->wake();
         }
+        const auto cid = mp && (!error || error == 36) ? mp->connection : 0;
         if (error == 36 && !(file->flags & 4)) {
             error = wait([&] { return !host->state().connecting; }, deadline(true));
-            if (!error) error = host->take_error();
+            if (!error) error = mp ? mp->take_error() : host->take_error();
+        }
+        if (mp) {
+            if (!cid) { mp->connection = mp->subflags = 0; mp->flow.reset(); socket.necp.reset(); }
+            if (c.x(6) && !memory.store<uint64_t>(c.x(6), 0) && !error) error = 14;
+            if (c.x(7) && !memory.store<uint32_t>(c.x(7), cid) && !error) error = 14;
         }
         if (c.proc.opts.trace_network) std::fprintf(stderr,"[network] connect-result fd=%llu flags=%x error=%d\n",
             (unsigned long long)c.x(0),unsigned(file->flags),error);
@@ -277,14 +447,17 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
         return error ? fail(error) : done();
     }
     if (syscall == 134) {
+        if (mp && uint32_t(c.x(1)) <= 2 && mp->state().disconnected) return fail(57);
         int error = host->shutdown(int32_t(c.x(1)));
+        if (mp && !error && c.x(1)) // mptcp_close_fsm(MPCE_CLOSE)
+            mp->phase = mp->phase == Multipath::close_wait ? Multipath::last_ack : Multipath::fin_wait;
         // Local half-close also changes readiness (no network event required).
         ++readiness_generation_; file_locks_changed_.notify_all();
         lock.unlock(); c.proc.kernel.network_events_changed();
         return error ? fail(error) : done();
     }
     if (syscall == 54 && c.x(1) == 0x4004667f) { // sys/filio.h FIONREAD
-        return memory.store<int32_t>(c.x(2), int32_t(host->state().bytes)) ? done() : fail(14);
+        return memory.store<int32_t>(c.x(2), host ? int32_t(host->state().bytes) : 0) ? done() : fail(14);
     }
     if (syscall == 54 && (c.x(1) == 0xc0107396 || c.x(1) == 0xc0107397)) { // SIOCGASSOCIDS, SIOCGCONNIDS
         // in_getassocids, in_getconnids: one association and one connection once there is a peer.
@@ -292,6 +465,14 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
         auto request = memory.load<Request>(c.x(2));
         if (!request) return fail(14);
         const bool connections = c.x(1) == 0xc0107397;
+        if (mp) { // mptcp_getassocids / mptcp_getconnids copy even for input count zero
+            mp->state();
+            if (connections && request->association + 1 > 1 && request->association != mp->association) return fail(22);
+            const uint32_t id = connections ? mp->connection : mp->association;
+            (connections ? request->count : request->association) = id != 0;
+            if (request->identifiers && (!connections || id) && !memory.store(request->identifiers, id)) return fail(14);
+            return memory.store(c.x(2), *request) ? done() : fail(14);
+        }
         if (connections && request->association + 1 > 2) return fail(22);
         std::vector<uint8_t> remote;
         uint32_t& count = connections ? request->count : request->association;
@@ -308,18 +489,54 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
         static_assert(sizeof(Request) == 64);
         auto request = memory.load<Request>(c.x(2));
         if (!request) return fail(14);
-        if (request->connection + 1 > 2) return fail(22); // ANY, ALL or 1
-        const auto state = host->state();
+        if (!mp && request->connection + 1 > 2) return fail(22); // ANY, ALL or 1
+        const auto state = mp ? mp->state() : host->state();
+        if (mp) {
+            // mptcp_getconninfo: ALL is global. ANY names the first
+            // subflow, other values select an interface, NOT a connid.
+            const auto id = request->connection;
+            if (c.proc.opts.trace_network) std::fprintf(stderr,"[mp] conninfo cid=%u src=%u dst=%u aux=%u\n",
+                id, request->source_size, request->target_size, request->extra_size);
+            if (id == UINT32_MAX) {
+                auto out = mp->information(true);
+                if (request->extra_size && request->extra_size != out.size()) return fail(22);
+                request->flags = (state.connecting ? 1 : 0) | (state.connected ? 2 : 0) | (state.disconnected ? 8 : 0) |
+                    (mp->flags & Multipath::fallback ? 0x400 : 0x100) | (mp->version_one ? 0x1000 : 0);
+                request->source_size = request->target_size = request->interface_index = request->error = 0;
+                request->type = 2; request->extra_size = uint32_t(out.size());
+                if (request->extra && !memory.write(request->extra, out.data(), out.size())) return fail(14);
+                return memory.store(c.x(2), *request) ? done() : fail(14);
+            }
+            if (!id && !mp->connection) return fail(6);
+            if (id > UINT16_MAX) return fail(22);
+            if (id && (!mp->connection || id != mp->interface_index)) {
+                if (request->extra_size && request->extra) {
+                    if (id != mp->interface_index) return fail(22);
+                    // mptcp_getconninfo interface_info without a live flow:
+                    // retain only the counters accumulated on that interface.
+                    auto out = mp->information(false);
+                    std::fill_n(out.begin(), 60, 0);
+                    std::memcpy(&out[60], &id, 4);
+                    request->extra_size = std::min(request->extra_size, uint32_t(out.size()));
+                    if (!memory.write(request->extra, out.data(), request->extra_size)) return fail(14);
+                }
+                request->type = 1; request->flags = request->interface_index = request->error = 0;
+                if (!request->extra_size) request->extra_size = 352;
+                return memory.store(c.x(2), *request) ? done() : fail(14);
+            }
+        }
         std::vector<uint8_t> local, remote;
         if (const int e = host->name(false, local)) return fail(e);
         if (host->name(true, remote)) {
             remote.assign(local.size(), 0);
             remote[0] = local[0], remote[1] = local[1];
         }
-        const auto route = state.connected ? network_route(remote) : std::nullopt;
-        request->interface_index = route ? route->index : 0;
+        const auto route = !mp && state.connected ? network_route(remote) : std::nullopt;
+        request->interface_index = mp ? mp->interface_index : route ? route->index : 0;
         request->error = state.error;
         request->flags = (state.connected ? 0x82 : 0) | (socket.bound ? 0x60 : 0); // CONNECTED, PREFERRED; BOUND_IP, BOUND_PORT
+        if (mp) request->flags = (state.connected ? 0x82 : 0) | mp->bound_flags | (mp->subflags & Multipath::degraded ? 0x400 : 0) |
+            (mp->subflags & Multipath::active ? 0x800 : 0) | (mp->version_one ? 0x1000 : 0);
         request->type = socket.type == 1; // CIAUX_TCP
         const auto copy = [&](uint64_t pointer, uint32_t& size, const std::vector<uint8_t>& bytes) {
             if (!size) size = uint32_t(bytes.size());
@@ -337,12 +554,64 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
     if (syscall == 105 || syscall == 118) {
         const bool set = syscall == 105;
         const int level = int(c.x(1)), name = int(c.x(2));
+        if (socket.protocol == 6 && level == 0xffff && name >= 0x1001 && name <= 0x1004)
+            return false; // shared TCP sockbuf policy for online and offline sockets
+        if (mp) {
+            const auto size = set ? std::optional<uint32_t>(uint32_t(c.x(4))) : memory.load<uint32_t>(c.x(4));
+            if (!size || (set && !c.x(3) && *size)) return fail(14);
+            if (c.proc.opts.trace_network) std::fprintf(stderr,"[mp] fd=%llu %s level=%x name=%x len=%u value=%x\n",
+                c.x(0), set ? "set" : "get", level, name, *size, set && *size >= 4 ? memory.load<unsigned>(c.x(3)).value_or(0) : 0);
+            if (int e = mp->check_option(level, name, *size, set))
+                return e < 0 ? unsupported("MPTCP TCP option " + std::to_string(name)) : fail(e);
+            if (level == 0xffff && (name == 0x1001 || name == 0x1002)) {
+                // uipc_socket2.c sbreserve, socketvar.h SB_MAX_ADJUST,
+                // arm/param.h MCLBYTES. Use the guest default mbuf budget.
+                if (set && *size >= 4 && memory.load<int32_t>(c.x(3)).value_or(0) > (8192LL*1024*2048)/(256+2048)) return fail(55);
+                return false; // common parent buffer accounting
+            }
+            if (level == 0xffff && set && (name == 0x1008 || name == 0x1007 || name == 0x1020 || name == 0x1024))
+                return fail(42); // sosetoptlock default: get-only options
+            if (level == 0xffff && name == 0x1109 && set) {
+                // necp_client.c necp_set_socket_attributes ignores oversized input.
+                if (!*size || *size > (5 + 253) * 4) return done();
+                std::vector<uint8_t> bytes(*size);
+                // sosetoptlock: after the SOL_SOCKET handler the return of
+                // pr_ctloutput is discarded (also for CLIENTUUID below).
+                if (memory.read(c.x(3), bytes.data(), *size)) mp->set_attributes(bytes);
+                return done();
+            }
+            if (level == 0xffff && name == 0x1111 && !set) { // sogetoptlock SO_NECP_CLIENTUUID
+                const auto count = std::min(*size, 16u);
+                if (c.x(3) && count && !memory.write(c.x(3), mp->client_id.data(), count)) return fail(14);
+                return memory.store(c.x(4), count) ? done() : fail(14);
+            }
+            if (level == 0xffff && (name == 0x80 || name == 0x1080 || name == 0x1109))
+                return unsupported("MPTCP SOL_SOCKET option " + std::to_string(name));
+            if (level == 6 && name == 0x213 && set && !check_multipath_service())
+                return unsupported("MPTCP delegated or undecodable entitlement");
+        }
         if (level == 0xffff && (name == 0x1005 || name == 0x1006 || name == 0x1022 ||
                                name == 0x1100 || name == 0x1101 || name == 0x1008)) return false;
         if (level == 0xffff && name == 0x1111 && set) { // SO_NECP_CLIENTUUID
             NecpDescriptor::Id id;
-            if (uint32_t(c.x(4)) < id.size()) return fail(22);
-            if (!memory.read(c.x(3), id.data(), id.size())) return fail(14);
+            if (uint32_t(c.x(4)) < id.size()) return mp ? done() : fail(22);
+            if (!memory.read(c.x(3), id.data(), id.size())) return mp ? done() : fail(14);
+            if (mp) {
+                // mptcp_setopt rejects replacement; sosetoptlock ignores
+                // that inner error. A missing registration fails at socreate.
+                if (mp->registration != NecpDescriptor::Id{}) return done();
+                mp->client_id = mp->registration = id;
+                for (auto& [fd, descriptor] : descriptors_) {
+                    const auto& owner = descriptor.file->necp;
+                    if (!owner) continue;
+                    const int e = owner->register_multipath(mp->registration, socket.mp);
+                    if (e < 0) return unsupported("MPTCP sharing a NECP flow registration");
+                    if (e) continue;
+                    mp->owner = owner;
+                    break;
+                }
+                return done();
+            }
             socket.necp.reset();
             if (id == NecpDescriptor::Id{}) return fail(22);
             for (auto& [fd, descriptor] : descriptors_) {
@@ -377,7 +646,8 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
             return memory.store<uint32_t>(c.x(4), copied) ? done() : fail(14);
         }
         if (level == 6 && !set && (name == 0x200 || name == 0x106) && socket.type == 1) {
-            const auto out = tcp_information(*host, name == 0x200);
+            if (mp) mp->state();
+            const auto out = mp ? mp->information(false) : tcp_information(*host, name == 0x200);
             const auto size = memory.load<uint32_t>(c.x(4)); // sooptcopyout
             if (!size) return fail(14);
             const uint32_t copied = std::min<uint32_t>(*size, uint32_t(out.size()));
@@ -399,22 +669,26 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
         }
         int error = 0;
         if (!set && level == 0xffff && name == 0x1007) {
-            value = host->take_error();
+            value = mp ? mp->take_error() : host->take_error();
             if (c.proc.opts.trace_network) std::fprintf(stderr,"[network] SO_ERROR fd=%llu value=%d\n",
                 (unsigned long long)c.x(0),value);
         }
-        else if (!set && level == 0xffff && name == 0x1020) value = int32_t(host->state().bytes); // SO_NREAD
-        else if (!set && level == 0xffff && name == 0x1024) value = int32_t(host->tcp().in_flight); // SO_NWRITE
-        else error = host->option(set, level, name, value);
+        else if (!set && level == 0xffff && name == 0x1020) value = host ? int32_t(host->state().bytes) : 0; // SO_NREAD
+        else if (!set && level == 0xffff && name == 0x1024) value = host ? int32_t(host->tcp().in_flight) : 0; // SO_NWRITE
+        else if (mp) {
+            error = mp->option(level, name, value, set);
+            if (error < 0 && name == 0x213 && value == 2) return unsupported("MPTCP aggregate");
+            if (error < 0) return unsupported("MPTCP option " + std::to_string(level) + "/" + std::to_string(name));
+        } else error = host->option(set, level, name, value);
         // Traffic classes, radio and power hints, and tuning of TCP timers.
         // Windows has no counterpart. They do not change what is transferred.
         static const std::set<std::pair<int, int>> hints = {
             {0xffff, 0x1023}, {0xffff, 0x1082}, {0xffff, 0x1086}, {0xffff, 0x1087}, {0xffff, 0x1102}, {0xffff, 0x1104}, {0xffff, 0x1105},
             {0xffff, 0x1114}, {0xffff, 0x1116}, {0xffff, 0x1117}, {0xffff, 0x1118}, {0xffff, 0x1124}, {0xffff, 0x1125}, {0xffff, 0x1126},
             {0xffff, 0x1129}, {0xffff, 0x1130}, {0xffff, 0x10000}, {0xffff, 0x20000}, {0xffff, 0x1081}, {0xffff, 0x1115}, {0xffff, 0x1123},
-            {0xffff, 0x1127}, {0xffff, 0x1131}, {0xffff, 0x1132}, {0xffff, 0x1133}, {0xffff, 0x1003}, {0xffff, 0x1004}, {0xffff, 0x1025},
+            {0xffff, 0x1127}, {0xffff, 0x1131}, {0xffff, 0x1132}, {0xffff, 0x1003}, {0xffff, 0x1004}, {0xffff, 0x1025},
             {6, 0x20}, {6, 0x40}, {6, 0x80}, {6, 0x100}, {6, 0x103}, {6, 0x104}, {6, 0x201}, {6, 0x204}, {6, 0x213}, {6, 0x214}, {6, 0x215}, {6, 0x216},
-            {41, 36}, {0, 27}};
+            {41, 36}};
         if (error < 0 && hints.contains({level, name})) {
             auto& kept = socket.other_options[{level, name}];
             if (set) kept = value;
@@ -446,6 +720,8 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
     const bool read = syscall == 3 || syscall == 396 || readv;
     if (!(send || receive || write || read)) return false;
     const bool writing = send || write;
+    if (writing && socket.protocol == 6 && socket.tcp_low[0] != std::min(2048, socket.buffer_bytes[0]))
+        return unsupported("TCP send admission with a nondefault SO_SNDLOWAT");
     // sys_generic.c readv_uio/writev_uio, user64_iovec: copy the vector
     // descriptors once; one UDP vector list is still one datagram.
     struct IoVec { uint64_t address, size; };
@@ -464,6 +740,8 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
     }
     const int flags = message ? int(c.x(2)) : send || receive ? int(c.x(3)) : 0;
     const uint64_t name = message ? message->name : c.x(4);
+    if (mp && writing && ((flags & 8) || (sendmsg && message->control && message->control_size)))
+        return fail(22); // mptcp_usr_sosend: MSG_EOR or ancillary data
     if (sendmsg && message->control && message->control_size) {
         // Ancillary data that only marks the packets: SO_TRAFFIC_CLASS, SO_NET_SERVICE_TYPE, IP_TOS, IPV6_TCLASS.
         std::vector<uint8_t> control(std::min(message->control_size, 4096u));
@@ -481,6 +759,16 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
     // SIGPIPE policy. It is not a Winsock wire or transport flag.
     constexpr int no_signal = 0x80000;
     if (flags & ~(writing ? (0x85 | no_signal) : 0x83)) return unsupported("send/receive flags " + std::to_string(flags));
+    if (mp) {
+        if (writing && (flags & 5)) return fail(102); // mptcp_usr_sosend
+        if (!host) return fail(57);
+        const auto state = mp->state();
+        if (writing && state.write_closed) // sosendcheck: SS_CANTSENDMORE before so_error
+            return socket.no_sigpipe || (flags & no_signal) ? fail(32) : broken_pipe(c, lock);
+        if (state.error) return fail(mp->take_error());
+        if (writing && state.connecting) return fail(57); // mptcp_usr_send
+        if (!writing && state.disconnected && !state.bytes) return done();
+    }
     if (writing && (found->second.guard_flags & 16)) return unsupported("guarded socket write");
     std::vector<uint8_t> peer;
     if (send && name) {
@@ -495,19 +783,42 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
         if (v.size && !memory.read(v.address, data.data() + offset, v.size)) return fail(14);
         offset += v.size;
     }
+    socket.update_owner(c.proc);
     const auto until = deadline(writing);
     size_t transferred = 0;
     int error = 0;
     bool truncated = false;
+    std::vector<uint8_t> control;
+    auto read_target = [&]() -> int32_t {
+        // uipc_socket.c so_should_wait: MSG_DONTWAIT bypasses the low-water
+        // wait, O_NONBLOCK reports EWOULDBLOCK instead of sleeping.
+        if (writing || socket.protocol != 6 || (flags & 0x81) || !count) return 1;
+        return std::min(int32_t(count), socket.tcp_low[1]);
+    };
     for (;;) {
-        error = writing ? host->send(data, flags & ~no_signal, peer, transferred) : host->receive(data, flags, peer, transferred, &truncated);
+        const auto target = read_target();
+        if (target > 1) {
+            const auto state = host->state(target);
+            if (state.connected && !state.readable) {
+                if (file->flags & 4) return fail(35);
+                error = wait([&] { return host->state(read_target()).readable; }, until);
+                if (error) return fail(error);
+                continue;
+            }
+        }
+        error = writing ? host->send(data, flags & ~no_signal, peer, transferred)
+                        : host->receive(data, flags, peer, transferred, &truncated, recvmsg ? &control : nullptr);
         if (error != 35 || (file->flags & 4) || (flags & 0x80)) break;
-        error = wait([&] { auto state = host->state(); return writing ? state.writable : state.readable; }, until);
+        error = wait([&] { auto state = host->state(read_target()); return writing ? state.writable : state.readable; }, until);
         if (error) break;
     }
     if (error < 0) return unsupported("send/receive flags " + std::to_string(flags));
     if (c.proc.opts.trace_network) std::fprintf(stderr,"[network] %s fd=%llu requested=%llu bytes=%zu error=%d\n",
         writing?"send":"receive",(unsigned long long)c.x(0),(unsigned long long)count,transferred,error);
+    if (mp && !error) {
+        if (writing) { mp->send_sequence += uint32_t(transferred); mp->sent += transferred; }
+        else if (!(flags & 2)) mp->received += transferred; // exclude MSG_PEEK
+    }
     if (error == 32 && !socket.no_sigpipe && !(flags & no_signal)) return broken_pipe(c, lock);
     if (error) return fail(error);
     if (!writing) {
@@ -519,13 +830,17 @@ bool KernelFiles::network_call(Cpu& c, int64_t syscall, std::unique_lock<std::mu
         }
     }
     if (recvmsg) {
-        // recvit: the address is cut to the buffer. No ancillary data is requested from Windows.
+        // recvit: the address is cut to the buffer. copyout_control copies the
+        // control records that fit and sets MSG_CTRUNC (0x20) when one does not.
         if (message->name && message->name_size) {
             message->name_size = std::min<uint32_t>(message->name_size, uint32_t(peer.size()));
             if (!memory.write(message->name, peer.data(), message->name_size)) return fail(14);
         } else message->name_size = 0;
-        message->control_size = 0;
-        message->flags = truncated ? 0x10 : 0; // MSG_TRUNC
+        const uint32_t room = message->control ? message->control_size : 0;
+        const uint32_t copied = std::min<uint32_t>(room, uint32_t(control.size()));
+        if (copied && !memory.write(message->control, control.data(), copied)) return fail(14);
+        message->control_size = copied;
+        message->flags = (truncated ? 0x10 : 0) | (copied < control.size() ? 0x20 : 0); // MSG_TRUNC, MSG_CTRUNC
         if (!memory.store(c.x(1), *message)) return fail(14);
     } else if (receive && name) if (int e = copy_address(name, c.x(5), peer)) return fail(e);
     return done(transferred);

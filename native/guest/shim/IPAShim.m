@@ -11,9 +11,10 @@
 enum {
     kBridgeAttach = 0,  // (abi_version) -> host abi version, 0 if incompatible
     kBridgeProcessClock = 4,
+    kBridgeInserted = 12, // () -> 1 inserted at exec, 2 inserted in a render-slot daemon, 0 loaded as Metal's driver bundle
 };
 
-static const uint64_t kShimAbiVersion = 3;
+static const uint64_t kShimAbiVersion = 16; // bridge.h kBridgeAbiVersion
 
 uint64_t ipa_bridge(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2) {
     register uint64_t x0 __asm__("x0") = a0;
@@ -41,23 +42,37 @@ extern void ipa_install_metal_layer(void);
 extern void ipa_install_vendor_identifier(void);
 extern void ipa_install_context(void);
 extern void ipa_install_audio_session(void);
+extern void ipa_install_audio_output(void);
 extern void ipa_install_keychain(void);
 extern void ipa_install_trust(void);
 extern void ipa_install_name_service(void);
+extern void ipa_install_network_information(void);
 extern void ipa_install_device_class(void);
+extern void ipa_install_metal_driver(void);
+extern void ipa_install_render_slot_daemon(void);
 
 __attribute__((constructor)) static void ipa_shim_attach(void) {
     IPAShimAbiVersion = ipa_bridge(kBridgeAttach, kShimAbiVersion, 0, 0);
-    if (IPAShimAbiVersion == kShimAbiVersion) {
-        ipa_install_device_class();
+    if (IPAShimAbiVersion != kShimAbiVersion) return;
+    ipa_install_device_class();
+    ipa_install_metal_driver();
+    // Loaded by Metal as the GPU driver bundle (MTLRegisterDevices) in a
+    // process the runner did not insert the shim into: nothing else here.
+    const uint64_t role = ipa_bridge(kBridgeInserted, 0, 0, 0);
+    // A LaunchDaemon that shows pictures through render-server slots
+    // (RenderSlots.m): only that boundary.
+    if (role == 2) { ipa_install_render_slot_daemon(); return; }
+    if (role == 1) {
         ipa_install_display();
         ipa_install_display_link();
         ipa_install_metal_layer();
         ipa_install_vendor_identifier();
         ipa_install_context();
         ipa_install_audio_session();
+        ipa_install_audio_output();
         ipa_install_keychain();
         ipa_install_trust();
         ipa_install_name_service();
+        ipa_install_network_information();
     }
 }

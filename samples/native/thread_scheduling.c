@@ -4,6 +4,7 @@
 #include <mach/mach_time.h>
 #include <mach/thread_switch.h>
 #include <mach/thread_policy.h>
+#include <mach/task_policy.h>
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
@@ -117,6 +118,19 @@ static int run_pair(int change_policy) {
     return 0;
 }
 int main(void) {
+    // xnu-10002.81.5 task_policy.c: CountInOut, inout get_default, short buffer.
+    task_category_policy_data_t category;
+    for (int i = 0; i < 3; ++i) {
+        boolean_t defaults = i == 1;
+        mach_msg_type_number_t count = i == 2 ? 0 : TASK_CATEGORY_POLICY_COUNT;
+        kern_return_t kr = task_policy_get(mach_task_self(), TASK_CATEGORY_POLICY,
+                                           (task_policy_t)&category, &count, &defaults);
+        if (i == 2) {
+            if (kr != KERN_INVALID_ARGUMENT) return 36;
+        } else if (kr || count != TASK_CATEGORY_POLICY_COUNT || defaults != (i == 1) ||
+                   category.role != (i ? TASK_UNSPECIFIED : TASK_FOREGROUND_APPLICATION)) return 35;
+    }
+    puts("task category foreground, default and short buffer verified");
     if (!alternate_signal_stack()) return 32;
     if (!check_timed_switch(3, 20000) || !check_timed_switch(SWITCH_OPTION_WAIT, 20)) return 33;
     puts("alternate stack thread isolation and microsecond contention wait verified");
@@ -169,6 +183,15 @@ int main(void) {
     if (thread_policy_get(self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&actual, &words, &defaults) ||
         defaults || words != 4 || actual.period != rt.period || actual.computation != rt.constraint / 2 ||
         actual.constraint != rt.constraint || actual.preemptible) return 38;
+    // syscall_subr.c thread_depress_abstime also depresses a realtime
+    // thread; the policy itself is unchanged after the depression ends.
+    for (int i = 0; i < 8; ++i)
+        if (thread_switch(MACH_PORT_NULL, SWITCH_OPTION_DEPRESS, 1) ||
+            thread_switch(MACH_PORT_NULL, 4 /* SWITCH_OPTION_OSLOCK_DEPRESS */, 0)) return 41;
+    words = 4;
+    if (thread_policy_get(self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&actual, &words, &defaults) ||
+        defaults || actual.period != rt.period || actual.constraint != rt.constraint) return 42;
+    puts("real-time thread depressed by thread_switch and restored to its policy");
     thread_extended_policy_data_t ordinary = {TRUE};
     if (thread_policy_set(self, THREAD_EXTENDED_POLICY, (thread_policy_t)&ordinary, 1)) return 39;
     words = 4;

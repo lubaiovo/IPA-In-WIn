@@ -76,7 +76,11 @@ D3D12Surface::D3D12Surface(HWND window, UINT width, UINT height, ID3D12Device* d
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = width;
     desc.Height = height;
-    desc.Format = format;
+    // Flip-model swap chains take no sRGB format. An sRGB drawable already holds
+    // encoded bytes, which CopyResource moves unchanged into the UNORM buffer of
+    // the same type group; the display reads them as sRGB either way.
+    desc.Format = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_R8G8B8A8_UNORM :
+                  format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ? DXGI_FORMAT_B8G8R8A8_UNORM : format;
     desc.SampleDesc.Count = 1;
     desc.BufferCount = static_cast<UINT>(targets_.size());
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -85,9 +89,11 @@ D3D12Surface::D3D12Surface(HWND window, UINT width, UINT height, ID3D12Device* d
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     Ptr<IDXGISwapChain1> chain;
     if (window)
-        checked(factory->CreateSwapChainForHwnd(queue_.Get(), window, &desc, nullptr, nullptr, &chain), "CreateSwapChainForHwnd");
+        checked(factory->CreateSwapChainForHwnd(queue_.Get(), window, &desc, nullptr, nullptr, &chain),
+                ("CreateSwapChainForHwnd (DXGI format " + std::to_string(format) + ")").c_str());
     else
-        checked(factory->CreateSwapChainForComposition(queue_.Get(), &desc, nullptr, &chain), "CreateSwapChainForComposition");
+        checked(factory->CreateSwapChainForComposition(queue_.Get(), &desc, nullptr, &chain),
+                ("CreateSwapChainForComposition (DXGI format " + std::to_string(format) + ")").c_str());
     checked(chain.As(&swap_), "IDXGISwapChain3");
     D3D12_DESCRIPTOR_HEAP_DESC heap{};
     heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -289,5 +295,44 @@ void D3D12Surface::finish(std::vector<uint8_t>* pixels, double* changed) {
     }
     D3D12_RANGE no_writes{};
     readback_->Unmap(0, &no_writes);
+}
+D3D12_RESOURCE_DESC D3D12Surface::read_presented(std::vector<uint8_t>& pixels) {
+    pixels.clear();
+    D3D12_RESOURCE_DESC desc{};
+    if (recording_ || presented_time_ == 0) {
+        std::fprintf(stderr, "[capture] surface %s\n", recording_ ? "is recording a frame" : "has not presented");
+        return desc;
+    }
+    wait_for_gpu();
+    const UINT count = UINT(targets_.size());
+    ID3D12Resource* shown = targets_[(swap_->GetCurrentBackBufferIndex() + count - 1) % count].Get();
+    checked(allocator_->Reset(), "Reset command allocator");
+    checked(list_->Reset(allocator_.Get(), nullptr), "Reset command list");
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {shown, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list_->ResourceBarrier(1, &barrier);
+    auto src = texture(shown), dst = buffer(readback_.Get(), footprint_);
+    list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list_->ResourceBarrier(1, &barrier);
+    checked(list_->Close(), "Close presented-frame readback");
+    ID3D12CommandList* lists[] = {list_.Get()};
+    queue_->ExecuteCommandLists(1, lists);
+    checked(queue_->Signal(fence_.Get(), ++frame_), "Signal presented-frame readback");
+    wait_for_gpu();
+    const size_t row = size_t(width_) * 4, pitch = footprint_.Footprint.RowPitch;
+    pixels.resize(row * height_);
+    D3D12_RANGE range{0, static_cast<SIZE_T>(transfer_bytes_)};
+    void* mapped;
+    checked(readback_->Map(0, &range, &mapped), "Map readback");
+    for (UINT y = 0; y < height_; ++y)
+        std::memcpy(pixels.data() + y * row, static_cast<const uint8_t*>(mapped) + size_t(y) * pitch, row);
+    D3D12_RANGE no_writes{};
+    readback_->Unmap(0, &no_writes);
+    desc.Width = width_;
+    desc.Height = height_;
+    desc.Format = footprint_.Footprint.Format;
+    return desc;
 }
 } // namespace ipa

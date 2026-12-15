@@ -17,7 +17,12 @@ struct WindowOverlay {
     uint64_t bitmap_revision = 0;
     float x = 0, y = 0, span_x = 1, span_y = 1;
     bool backdrop = false;
+    bool masked = false; // the texture shown through the coverage alpha of the bitmap
     float sigma_x = 0, sigma_y = 0, saturation = 1;
+    float curve[4] = {0, 0, 1, 0}, curve_amount = 0, brightness = 0;
+    float crop[4] = {0, 0, 1, 1}; // shown part of the picture: origin and size in texture coordinates
+    float color_matrix[12] = {}; // three rows of RGB coefficients and an alpha-scaled bias
+    uint32_t color_matrix_mode = 0; // 0: legacy color path, 1: alpha-preserving RGB matrix
     std::vector<WindowOverlay> layers; // ordered planes, empty for the legacy single-plane form
 };
 
@@ -47,6 +52,9 @@ public:
     void finish(std::vector<uint8_t>* readback, double* changed);
     void wait_for_gpu() { wait_for_gpu(frame_); }
     double presented_time() const { return presented_time_; }
+    // The picture of the last Present (FLIP_SEQUENTIAL keeps it), or an empty
+    // vector when nothing was presented. Between frames only.
+    D3D12_RESOURCE_DESC read_presented(std::vector<uint8_t>& pixels);
 private:
     template <typename T> using Ptr = Microsoft::WRL::ComPtr<T>;
     void begin(D3D12_RESOURCE_STATES state);
@@ -58,7 +66,7 @@ private:
     Ptr<ID3D12RootSignature> overlay_root_;
     Ptr<ID3D12PipelineState> overlay_pipeline_;
     static constexpr UINT kOverlayViews = 12; // descriptors of one plane
-    Ptr<ID3D12PipelineState> backdrop_reduce_, backdrop_blur_, backdrop_pipeline_;
+    Ptr<ID3D12PipelineState> backdrop_reduce_, backdrop_blur_, backdrop_pipeline_, masked_pipeline_;
     Ptr<ID3D12Resource> backdrop_source_;
     std::array<Ptr<ID3D12Resource>, 2> backdrop_small_;
     std::vector<Ptr<ID3D12Resource>> backdrop_retired_;

@@ -5,6 +5,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -84,7 +85,7 @@ struct Symbol {
 
 // One arm64 slice of a Mach-O file.
 struct Image {
-    std::vector<uint8_t> const* file = nullptr;  // backing bytes (owned by caller)
+    std::span<const uint8_t> file;  // backing bytes (owned by caller)
     uint64_t slice_off = 0, slice_size = 0;
     uint32_t cpusubtype = 0, filetype = 0, flags = 0;
     std::vector<Segment> segments;
@@ -101,7 +102,7 @@ struct Image {
     Range code_signature;
     uint32_t platform = 0, minos = 0, sdk = 0;
 
-    const uint8_t* data(uint32_t off) const { return file->data() + slice_off + off; }
+    const uint8_t* data(uint32_t off) const { return file.data() + slice_off + off; }
     const Segment* segment(std::string_view name) const;
     const Section* section(std::string_view seg, std::string_view sect) const;
     // Preferred base: vmaddr of the segment that maps file offset 0.
@@ -116,7 +117,10 @@ struct ParseResult {
 
 // Diagnostic loader selects plain arm64. The kernel exec path opts into
 // arm64e, whose PAC instructions are handled by the native JIT extension.
-ParseResult parse(const std::vector<uint8_t>& file, bool allow_arm64e = false);
+// `slice` names the fat slice by its file offset (fsignatures_t.fs_file_start
+// of F_ADDFILESIGS); a thin file must then start at offset 0.
+ParseResult parse(std::span<const uint8_t> file, bool allow_arm64e = false,
+                  std::optional<uint64_t> slice = std::nullopt);
 
 // Export trie lookup and enumeration.
 struct ExportInfo {

@@ -52,14 +52,17 @@ struct AudioOutput::Stream {
     HANDLE event = nullptr;
     std::vector<Packet> packets;
     std::vector<float> input;
+    Packet* filling = nullptr; // submit(): the buffer being filled
+    uint32_t filled = 0;       // its frames
     std::chrono::steady_clock::time_point sample_start{};
     uint64_t sample_frames = 0;
 
-    Stream(uint32_t hz, uint32_t count, uint32_t frames, bool mute)
+    Stream(uint32_t hz, uint32_t count, uint32_t frames, bool mute, uint32_t queue_ms)
         : rate(hz), channels(count), capacity(frames), muted(mute),
           // WinMM can return completed headers in batches. Keep about 80 ms
-          // available so returning a header need not delay the next sample.
-          packets(std::clamp((hz * 80 + frames * 1000 - 1) / (frames * 1000), 3u, 64u)),
+          // (the default) available so returning a header need not delay
+          // the next sample.
+          packets(std::clamp((hz * queue_ms + frames * 1000 - 1) / (frames * 1000), 3u, 64u)),
           input(size_t(count) * frames) {}
     ~Stream() {
         if (device) {
@@ -80,10 +83,10 @@ struct AudioOutput::Stream {
     }
 };
 
-uint64_t AudioOutput::open(uint64_t rate, uint64_t channels, uint64_t block_frames, bool muted) {
+uint64_t AudioOutput::open(uint64_t rate, uint64_t channels, uint64_t block_frames, bool muted, uint32_t queue_ms) {
     if (rate < 8000 || rate > 192000 || (channels != 1 && channels != 2) ||
         !block_frames || block_frames > 65536) return 0;
-    auto s = std::make_shared<Stream>(uint32_t(rate), uint32_t(channels), uint32_t(block_frames), muted);
+    auto s = std::make_shared<Stream>(uint32_t(rate), uint32_t(channels), uint32_t(block_frames), muted, queue_ms);
     s->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!s->event) return 0;
     WAVEFORMATEX fmt{WAVE_FORMAT_PCM, WORD(channels), DWORD(rate), DWORD(rate * channels * 2),
@@ -162,6 +165,64 @@ bool AudioOutput::write(uint64_t id, GuestMemory& memory, uint64_t address, uint
         return true;
     }
     return false;
+}
+
+uint64_t AudioOutput::submit(uint64_t id, const float* samples, uint64_t frames) {
+    std::shared_ptr<Stream> s;
+    {
+        std::lock_guard lock(mutex_);
+        auto it = streams_.find(id);
+        if (it == streams_.end()) return 0;
+        s = it->second;
+    }
+    std::lock_guard lock(s->writer);
+    if (s->closing) return 0;
+    s->collect(played_frames);
+    auto queue = [&](Stream::Packet& p, uint32_t count) {
+        p.header.dwBufferLength = DWORD(size_t(count) * s->channels * sizeof(int16_t));
+        if (waveOutWrite(s->device, &p.header, sizeof p.header) != MMSYSERR_NOERROR) return false;
+        p.queued = true;
+        return true;
+    };
+    uint64_t done = 0, audible = 0;
+    while (done < frames) {
+        if (!s->filling) {
+            auto unqueued = [](const auto& p) { return !p.queued; };
+            if (std::all_of(s->packets.begin(), s->packets.end(), unqueued)) {
+                if (s->started) ++empty_queue_refills;
+                for (size_t i = 0; i < s->packets.size() / 2; ++i) {
+                    std::fill(s->packets[i].pcm.begin(), s->packets[i].pcm.end(), int16_t(0));
+                    if (!queue(s->packets[i], s->capacity)) return done;
+                }
+            }
+            const auto it = std::find_if(s->packets.begin(), s->packets.end(), unqueued);
+            if (it == s->packets.end()) break;
+            s->filling = &*it;
+            s->filled = 0;
+        }
+        const auto count = uint32_t(std::min<uint64_t>(frames - done, s->capacity - s->filled));
+        for (uint32_t f = 0; f < count; ++f) {
+            bool nonzero = false;
+            for (uint32_t ch = 0; ch < s->channels; ++ch) {
+                const float v = samples[(done + f) * s->channels + ch];
+                const auto sample = std::isfinite(v) ? int16_t(std::clamp(v * 32768.0f, -32768.0f, 32767.0f)) : int16_t(0);
+                nonzero |= sample != 0;
+                s->filling->pcm[size_t(s->filled + f) * s->channels + ch] = s->muted ? int16_t(0) : sample;
+            }
+            audible += nonzero;
+        }
+        s->filled += count;
+        done += count;
+        if (s->filled == s->capacity) {
+            if (!queue(*s->filling, s->capacity)) break;
+            s->filling = nullptr;
+            s->started = true;
+        }
+    }
+    submitted_frames += done;
+    non_silent_frames += audible;
+    dropped_frames += frames - done;
+    return done;
 }
 
 bool AudioOutput::close(uint64_t id) {

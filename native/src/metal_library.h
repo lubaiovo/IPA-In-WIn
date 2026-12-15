@@ -20,4 +20,7 @@ uint64_t stitch_metal_library(MetalGraphics&, GuestMemory&, uint64_t address, ui
 uint64_t find_metal_function(MetalGraphics&, GuestMemory&, uint64_t library, uint64_t name); // MTLFunctionType << 32 | index + 1
 uint64_t metal_function_name(MetalGraphics&, GuestMemory&, uint64_t library, uint64_t index, uint64_t buffer); // length, 0 at the end
 uint64_t translate_metal_function(MetalGraphics&, GuestMemory&, uint64_t request, std::unique_lock<std::mutex>& metal_lock);
+uint64_t metal_argument_layout(MetalGraphics&, GuestMemory&, uint64_t query); // IPAMetalArgumentQuery -> 1, or 0 for no argument buffer
+uint64_t metal_function_arguments(MetalGraphics&, GuestMemory&, uint64_t request); // IPAMetalArgumentsRequest -> JSON length
+uint64_t metal_function_constants(MetalGraphics&, GuestMemory&, uint64_t request); // IPAMetalArgumentsRequest -> JSON length
 }

@@ -2,6 +2,7 @@
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 
 static mach_port_t port, control;
 
@@ -82,6 +83,36 @@ int main(void) {
         set_limit(port, 1, 1) || pthread_join(t, &status) || status) return 8;
     if (pthread_create(&t, NULL, producer, (void*)15) || read_id(control) != 15 ||
         read_id(port) != 14 || pthread_join(t, &status) || status || read_id(port) != 15) return 9;
-    puts("qlimit default=5 construct=2 reduced=1 send-once=13 delivered=14,15");
+    // mach_msg.c mach_msg_trap_send: a complex message that times out on a
+    // full queue comes back through ipc_kmsg_copyout_pseudo. The made send
+    // right gets the receive right's name, the memory a new mapping.
+    m = message(port, 16);
+    if (send(&m, 0)) return 12;
+    static char text[] = "pseudo copyout";
+    struct {
+        mach_msg_header_t h;
+        mach_msg_body_t body;
+        mach_msg_port_descriptor_t right;
+        mach_msg_ool_descriptor_t memory;
+    } complex = {
+        .h = {.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_MAKE_SEND, 0),
+              .msgh_size = sizeof(complex), .msgh_remote_port = port, .msgh_id = 17},
+        .body = {.msgh_descriptor_count = 2},
+        .right = {.name = control, .disposition = MACH_MSG_TYPE_MAKE_SEND, .type = MACH_MSG_PORT_DESCRIPTOR},
+        .memory = {.address = text, .size = sizeof(text), .copy = MACH_MSG_VIRTUAL_COPY, .type = MACH_MSG_OOL_DESCRIPTOR},
+    };
+    mach_port_urefs_t refs = 0;
+    if (mach_msg(&complex.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(complex), 0, 0, 0, 0) != MACH_SEND_TIMED_OUT ||
+        !(complex.h.msgh_bits & MACH_MSGH_BITS_COMPLEX) || complex.h.msgh_remote_port != port ||
+        complex.right.name != control || complex.right.disposition != MACH_MSG_TYPE_PORT_SEND ||
+        !complex.memory.address || complex.memory.address == text || complex.memory.size != sizeof(text) ||
+        strcmp(complex.memory.address, text) ||
+        mach_port_get_refs(task, control, MACH_PORT_RIGHT_SEND, &refs) || refs != 1) {
+        printf("pseudo copyout: bits %#x right %#x/%u memory %p refs %u\n", complex.h.msgh_bits, complex.right.name,
+               complex.right.disposition, complex.memory.address, refs);
+        return 13;
+    }
+    if (read_id(port) != 16 || vm_deallocate(task, (vm_address_t)complex.memory.address, sizeof(text))) return 14;
+    puts("qlimit default=5 construct=2 reduced=1 send-once=13 delivered=14,15 pseudo-copyout=17");
     return 0;
 }

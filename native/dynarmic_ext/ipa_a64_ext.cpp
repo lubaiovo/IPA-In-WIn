@@ -48,6 +48,301 @@ IR::U32 IPAHalfComparisonOperand(TranslatorVisitor& v, Vec reg) {
     return ir.And(encoded, nonzero_mask);
 }
 
+// --- FEAT_FP16 data processing (ARMv8.2) ------------------------------------
+// Every operation runs on the host (IpaFPHalf / IpaFPVectorHalf in
+// emit_x64_floating_point.cpp); the numbering below is the host's.
+namespace {
+enum : u8 {
+    kHalfAdd, kHalfSub, kHalfMul, kHalfDiv, kHalfMax, kHalfMin, kHalfMaxNum, kHalfMinNum,
+    kHalfMulX, kHalfAbd, kHalfNMul, kHalfSqrt, kHalfCmEq, kHalfCmGe, kHalfCmGt, kHalfAcGe, kHalfAcGt,
+    kHalfFromS16, kHalfFromU16,
+    kHalfToS16N, kHalfToS16P, kHalfToS16M, kHalfToS16Z, kHalfToS16A,
+    kHalfToU16N, kHalfToU16P, kHalfToU16M, kHalfToU16Z, kHalfToU16A,
+    kHalfMlal, kHalfMlsl, kBFloatConvert,
+};
+constexpr u8 kHalfPairwise = 0x20, kHalfReduce = 0x40, kHalfEightLanes = 0x80;
+
+IR::U16 HalfScalar(TranslatorVisitor& v, Vec reg) { return IR::U16{v.V_scalar(16, reg)}; }
+
+bool HalfVector(TranslatorVisitor& v, bool Q, u8 op, const IR::U128& a, const IR::U128& b, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    v.V(datasize, Vd, v.ir.IpaFPVectorHalf(a, b, static_cast<u8>(op | (Q ? kHalfEightLanes : 0))));
+    return true;
+}
+
+bool HalfVector(TranslatorVisitor& v, bool Q, u8 op, Vec Vm, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    return HalfVector(v, Q, op, v.V(datasize, Vn), v.V(datasize, Vm), Vd);
+}
+
+// Scalar compare with zero: op(Vn, 0), or op(0, Vn) for LE and LT.
+bool HalfScalarZero(TranslatorVisitor& v, u8 op, bool swap, Vec Vn, Vec Vd) {
+    const IR::U16 a = HalfScalar(v, Vn), zero = v.ir.Imm16(0);
+    v.V_scalar(16, Vd, swap ? v.ir.IpaFPHalf(zero, a, op) : v.ir.IpaFPHalf(a, zero, op));
+    return true;
+}
+
+bool HalfVectorZero(TranslatorVisitor& v, bool Q, u8 op, bool swap, Vec Vn, Vec Vd) {
+    const IR::U128 a = v.V(Q ? 128 : 64, Vn), zero = v.ir.ZeroVector();
+    return swap ? HalfVector(v, Q, op, zero, a, Vd) : HalfVector(v, Q, op, a, zero, Vd);
+}
+
+bool HalfPair(TranslatorVisitor& v, u8 op, Vec Vn, Vec Vd) {
+    const IR::U128 n = v.V(128, Vn);
+    const IR::U16 a{v.ir.VectorGetElement(16, n, 0)}, b{v.ir.VectorGetElement(16, n, 1)};
+    v.V_scalar(16, Vd, v.ir.IpaFPHalf(a, b, op));
+    return true;
+}
+
+bool HalfReduce(TranslatorVisitor& v, bool Q, u8 op, Vec Vn, Vec Vd) {
+    const IR::U128 result = v.ir.IpaFPVectorHalf(v.V(Q ? 128 : 64, Vn), v.ir.ZeroVector(),
+                                                 static_cast<u8>(op | kHalfReduce | (Q ? kHalfEightLanes : 0)));
+    v.V_scalar(16, Vd, IR::U16{v.ir.VectorGetElement(16, result, 0)});
+    return true;
+}
+
+// By element: index H:L:M of V0-V15 (Vmlo).
+bool HalfElementScalar(TranslatorVisitor& v, u8 op, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    const size_t index = concatenate(H, L, M).ZeroExtend();
+    const IR::U16 element{v.ir.VectorGetElement(16, v.V(128, Vmlo.ZeroExtend<Vec>()), index)};
+    v.V_scalar(16, Vd, v.ir.IpaFPHalf(HalfScalar(v, Vn), element, op));
+    return true;
+}
+
+bool HalfElementVector(TranslatorVisitor& v, bool Q, u8 op, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    const size_t index = concatenate(H, L, M).ZeroExtend();
+    const IR::U128 m = v.V(H == 1 ? 128 : 64, Vmlo.ZeroExtend<Vec>());
+    const IR::U128 operand2 = Q ? v.ir.VectorBroadcastElement(16, m, index) : v.ir.VectorBroadcastElementLower(16, m, index);
+    return HalfVector(v, Q, op, v.V(Q ? 128 : 64, Vn), operand2, Vd);
+}
+
+// Vpart[reg, part] of width 32 (Q = 0) or 64 (Q = 1), in the low bits.
+IR::U128 HalfPart(TranslatorVisitor& v, bool Q, bool upper, Vec reg) {
+    const size_t width = Q ? 64 : 32;
+    return v.ir.ZeroExtendToQuad(v.ir.VectorGetElement(width, v.V(128, reg), upper ? 1 : 0));
+}
+
+// FMLAL{2} / FMLSL{2} (FEAT_FHM): Vd.2S/4S + Vpart[n, part] * (Vpart[m,
+// part] or Vm.H[index]), each single lane FPMulAddH on the host. The host
+// takes the first factors in lanes 0-3 of its second operand and the second
+// factors in lanes 4-7.
+bool HalfWidening(TranslatorVisitor& v, bool Q, bool sz, u8 op, bool upper, const IR::U128& factors2, Vec Vn, Vec Vd) {
+    if (sz) return v.UnallocatedEncoding();
+    const size_t datasize = Q ? 128 : 64;
+    const IR::U128 factors = v.ir.VectorInterleaveLower(64, HalfPart(v, Q, upper, Vn), factors2);
+    v.V(datasize, Vd, v.ir.IpaFPVectorHalf(v.V(datasize, Vd), factors, static_cast<u8>(op | (Q ? kHalfEightLanes : 0))));
+    return true;
+}
+
+bool HalfWideningVector(TranslatorVisitor& v, bool Q, bool sz, u8 op, bool upper, Vec Vm, Vec Vn, Vec Vd) {
+    return HalfWidening(v, Q, sz, op, upper, HalfPart(v, Q, upper, Vm), Vn, Vd);
+}
+
+bool HalfWideningElement(TranslatorVisitor& v, bool Q, bool sz, u8 op, bool upper, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    const size_t index = concatenate(H, L, M).ZeroExtend();
+    return HalfWidening(v, Q, sz, op, upper, v.ir.VectorBroadcastElement(16, v.V(128, Vmlo.ZeroExtend<Vec>()), index), Vn, Vd);
+}
+
+// SQRSHL / UQRSHL: a shift by SInt(Vm<7:0>) per element. Left shifts do not
+// round and right shifts cannot saturate, so lanes with a negative shift take
+// SRSHL / URSHL and the others SQSHL / UQSHL (which also sets FPSR.QC).
+IR::U128 SaturatingRoundingShift(TranslatorVisitor& v, size_t esize, const IR::U128& a, const IR::U128& b, bool is_signed) {
+    auto& ir = v.ir;
+    const IR::U128 left = is_signed ? ir.VectorSignedSaturatedShiftLeft(esize, a, b) : ir.VectorUnsignedSaturatedShiftLeft(esize, a, b);
+    const IR::U128 right = is_signed ? ir.VectorRoundingShiftLeftSigned(esize, a, b) : ir.VectorRoundingShiftLeftUnsigned(esize, a, b);
+    const IR::U128 low_byte = esize == 8 ? b : ir.VectorLogicalShiftLeft(esize, b, static_cast<u8>(esize - 8));
+    const IR::U128 negative = ir.VectorArithmeticShiftRight(esize, low_byte, static_cast<u8>(esize - 1));
+    return ir.VectorOr(ir.VectorAnd(negative, right), ir.VectorAndNot(left, negative));
+}
+
+bool SaturatingRoundingShiftVector(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, bool is_signed) {
+    if (size == 0b11 && !Q) return v.ReservedValue();
+    const size_t esize = 8 << size.ZeroExtend();
+    const size_t datasize = Q ? 128 : 64;
+    v.V(datasize, Vd, SaturatingRoundingShift(v, esize, v.V(datasize, Vn), v.V(datasize, Vm), is_signed));
+    return true;
+}
+
+bool SaturatingRoundingShiftScalar(TranslatorVisitor& v, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, bool is_signed) {
+    const size_t esize = 8 << size.ZeroExtend();
+    const IR::U128 a = v.ir.ZeroExtendToQuad(v.ir.VectorGetElement(esize, v.V(128, Vn), 0));
+    const IR::U128 b = v.ir.ZeroExtendToQuad(v.ir.VectorGetElement(esize, v.V(128, Vm), 0));
+    const IR::U128 result = SaturatingRoundingShift(v, esize, a, b, is_signed);
+    v.V(128, Vd, v.ir.ZeroExtendToQuad(v.ir.VectorGetElement(esize, result, 0)));
+    return true;
+}
+}  // namespace
+
+// Entry points for the scalar forms dynarmic decodes itself (patched in by
+// scripts/patch_dynarmic.py where those translators refuse 16-bit data).
+bool IPAHalfScalar(TranslatorVisitor& v, u8 op, Vec Vm, Vec Vn, Vec Vd) {
+    v.V_scalar(16, Vd, v.ir.IpaFPHalf(HalfScalar(v, Vn), HalfScalar(v, Vm), op));
+    return true;
+}
+
+bool IPAHalfSelect(TranslatorVisitor& v, Cond cond, Vec Vm, Vec Vn, Vec Vd) {
+    const IR::U32 a = v.ir.ZeroExtendHalfToWord(HalfScalar(v, Vn));
+    const IR::U32 b = v.ir.ZeroExtendHalfToWord(HalfScalar(v, Vm));
+    v.V_scalar(16, Vd, v.ir.LeastSignificantHalf(v.ir.ConditionalSelect(cond, a, b)));
+    return true;
+}
+
+bool IPAFixedToHalf(TranslatorVisitor& v, size_t intsize, bool is_unsigned, size_t fbits, Reg Rn, Vec Vd) {
+    const IR::U32U64 intval = v.X(intsize, Rn);
+    const IR::U64 wide = intsize == 64 ? IR::U64{intval}
+                         : is_unsigned ? v.ir.ZeroExtendWordToLong(IR::U32{intval})
+                                       : v.ir.SignExtendWordToLong(IR::U32{intval});
+    v.V_scalar(16, Vd, v.ir.IpaFPFixedToHalf(wide, static_cast<u8>(fbits), is_unsigned));
+    return true;
+}
+
+// Scalar three same FP16.
+bool TranslatorVisitor::FMULX_vec_1(Vec Vm, Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfMulX, Vm, Vn, Vd); }
+bool TranslatorVisitor::FCMGE_reg_1(Vec Vm, Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfCmGe, Vm, Vn, Vd); }
+bool TranslatorVisitor::FCMGT_reg_1(Vec Vm, Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfCmGt, Vm, Vn, Vd); }
+bool TranslatorVisitor::FACGE_1(Vec Vm, Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfAcGe, Vm, Vn, Vd); }
+bool TranslatorVisitor::FACGT_1(Vec Vm, Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfAcGt, Vm, Vn, Vd); }
+bool TranslatorVisitor::FABD_1(Vec Vm, Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfAbd, Vm, Vn, Vd); }
+
+// Scalar pairwise FP16: the two halves of Vn.
+bool TranslatorVisitor::FADDP_pair_1(Vec Vn, Vec Vd) { return HalfPair(*this, kHalfAdd, Vn, Vd); }
+bool TranslatorVisitor::FMAXP_pair_1(Vec Vn, Vec Vd) { return HalfPair(*this, kHalfMax, Vn, Vd); }
+bool TranslatorVisitor::FMINP_pair_1(Vec Vn, Vec Vd) { return HalfPair(*this, kHalfMin, Vn, Vd); }
+bool TranslatorVisitor::FMAXNMP_pair_1(Vec Vn, Vec Vd) { return HalfPair(*this, kHalfMaxNum, Vn, Vd); }
+bool TranslatorVisitor::FMINNMP_pair_1(Vec Vn, Vec Vd) { return HalfPair(*this, kHalfMinNum, Vn, Vd); }
+
+// Scalar by element FP16.
+bool TranslatorVisitor::FMUL_elt_1(Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return HalfElementScalar(*this, kHalfMul, L, M, Vmlo, H, Vn, Vd);
+}
+bool TranslatorVisitor::FMULX_elt_1(Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return HalfElementScalar(*this, kHalfMulX, L, M, Vmlo, H, Vn, Vd);
+}
+
+// Scalar two register misc FP16: compares with zero.
+bool TranslatorVisitor::FCMGT_zero_1(Vec Vn, Vec Vd) { return HalfScalarZero(*this, kHalfCmGt, false, Vn, Vd); }
+bool TranslatorVisitor::FCMGE_zero_1(Vec Vn, Vec Vd) { return HalfScalarZero(*this, kHalfCmGe, false, Vn, Vd); }
+bool TranslatorVisitor::FCMLE_1(Vec Vn, Vec Vd) { return HalfScalarZero(*this, kHalfCmGe, true, Vn, Vd); }
+bool TranslatorVisitor::FCMLT_1(Vec Vn, Vec Vd) { return HalfScalarZero(*this, kHalfCmGt, true, Vn, Vd); }
+
+// Vector three same FP16.
+bool TranslatorVisitor::FADD_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfAdd, Vm, Vn, Vd); }
+bool TranslatorVisitor::FSUB_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfSub, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMUL_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfMul, Vm, Vn, Vd); }
+bool TranslatorVisitor::FDIV_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfDiv, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMAX_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfMax, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMIN_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfMin, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMAXNM_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfMaxNum, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMINNM_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfMinNum, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMULX_vec_3(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfMulX, Vm, Vn, Vd); }
+bool TranslatorVisitor::FABD_3(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfAbd, Vm, Vn, Vd); }
+bool TranslatorVisitor::FCMGE_reg_3(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfCmGe, Vm, Vn, Vd); }
+bool TranslatorVisitor::FCMGT_reg_3(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfCmGt, Vm, Vn, Vd); }
+bool TranslatorVisitor::FACGE_3(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfAcGe, Vm, Vn, Vd); }
+bool TranslatorVisitor::FACGT_3(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfAcGt, Vm, Vn, Vd); }
+bool TranslatorVisitor::FADDP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfAdd | kHalfPairwise, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMAXP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfMax | kHalfPairwise, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMINP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfMin | kHalfPairwise, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMAXNMP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfMaxNum | kHalfPairwise, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMINNMP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfMinNum | kHalfPairwise, Vm, Vn, Vd); }
+
+// Vector by element FP16.
+bool TranslatorVisitor::FMUL_elt_3(bool Q, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return HalfElementVector(*this, Q, kHalfMul, L, M, Vmlo, H, Vn, Vd);
+}
+bool TranslatorVisitor::FMULX_elt_3(bool Q, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return HalfElementVector(*this, Q, kHalfMulX, L, M, Vmlo, H, Vn, Vd);
+}
+
+// Vector two register misc FP16.
+bool TranslatorVisitor::FSQRT_1(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfSqrt, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCMGT_zero_3(bool Q, Vec Vn, Vec Vd) { return HalfVectorZero(*this, Q, kHalfCmGt, false, Vn, Vd); }
+bool TranslatorVisitor::FCMGE_zero_3(bool Q, Vec Vn, Vec Vd) { return HalfVectorZero(*this, Q, kHalfCmGe, false, Vn, Vd); }
+bool TranslatorVisitor::FCMLE_3(bool Q, Vec Vn, Vec Vd) { return HalfVectorZero(*this, Q, kHalfCmGe, true, Vn, Vd); }
+bool TranslatorVisitor::FCMLT_3(bool Q, Vec Vn, Vec Vd) { return HalfVectorZero(*this, Q, kHalfCmGt, true, Vn, Vd); }
+
+// Same-size conversions FP16: scalar (Hd) and vector.
+bool TranslatorVisitor::SCVTF_int_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfFromS16, Vn, Vn, Vd); }
+bool TranslatorVisitor::UCVTF_int_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfFromU16, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTNS_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfToS16N, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTPS_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfToS16P, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTMS_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfToS16M, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTZS_int_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfToS16Z, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTAS_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfToS16A, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTNU_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfToU16N, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTPU_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfToU16P, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTMU_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfToU16M, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTZU_int_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfToU16Z, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTAU_1(Vec Vn, Vec Vd) { return IPAHalfScalar(*this, kHalfToU16A, Vn, Vn, Vd); }
+bool TranslatorVisitor::SCVTF_int_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfFromS16, Vn, Vn, Vd); }
+bool TranslatorVisitor::UCVTF_int_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfFromU16, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTNS_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfToS16N, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTPS_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfToS16P, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTMS_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfToS16M, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTZS_int_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfToS16Z, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTAS_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfToS16A, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTNU_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfToU16N, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTPU_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfToU16P, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTMU_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfToU16M, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTZU_int_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfToU16Z, Vn, Vn, Vd); }
+bool TranslatorVisitor::FCVTAU_3(bool Q, Vec Vn, Vec Vd) { return HalfVector(*this, Q, kHalfToU16A, Vn, Vn, Vd); }
+
+// Across lanes FP16.
+bool TranslatorVisitor::FMAXV_1(bool Q, Vec Vn, Vec Vd) { return HalfReduce(*this, Q, kHalfMax, Vn, Vd); }
+bool TranslatorVisitor::FMINV_1(bool Q, Vec Vn, Vec Vd) { return HalfReduce(*this, Q, kHalfMin, Vn, Vd); }
+bool TranslatorVisitor::FMAXNMV_1(bool Q, Vec Vn, Vec Vd) { return HalfReduce(*this, Q, kHalfMaxNum, Vn, Vd); }
+bool TranslatorVisitor::FMINNMV_1(bool Q, Vec Vn, Vec Vd) { return HalfReduce(*this, Q, kHalfMinNum, Vn, Vd); }
+
+// --- FEAT_FHM: FMLAL, FMLAL2, FMLSL, FMLSL2 --------------------------------------
+bool TranslatorVisitor::FMLAL_vec_1(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) { return HalfWideningVector(*this, Q, sz, kHalfMlal, false, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMLSL_vec_1(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) { return HalfWideningVector(*this, Q, sz, kHalfMlsl, false, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMLAL_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) { return HalfWideningVector(*this, Q, sz, kHalfMlal, true, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMLSL_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) { return HalfWideningVector(*this, Q, sz, kHalfMlsl, true, Vm, Vn, Vd); }
+bool TranslatorVisitor::FMLAL_elt_1(bool Q, bool sz, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return HalfWideningElement(*this, Q, sz, kHalfMlal, false, L, M, Vmlo, H, Vn, Vd);
+}
+bool TranslatorVisitor::FMLAL_elt_2(bool Q, bool sz, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return HalfWideningElement(*this, Q, sz, kHalfMlal, true, L, M, Vmlo, H, Vn, Vd);
+}
+bool TranslatorVisitor::FMLSL_elt_1(bool Q, bool sz, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return HalfWideningElement(*this, Q, sz, kHalfMlsl, false, L, M, Vmlo, H, Vn, Vd);
+}
+bool TranslatorVisitor::FMLSL_elt_2(bool Q, bool sz, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return HalfWideningElement(*this, Q, sz, kHalfMlsl, true, L, M, Vmlo, H, Vn, Vd);
+}
+
+// --- FEAT_BF16: BFCVT Hd, Sn and BFCVTN{2} Vd.4H/8H, Vn.4S --------------------------
+bool TranslatorVisitor::BFCVT(Vec Vn, Vec Vd) {
+    const IR::U128 result = ir.IpaFPVectorHalf(ir.ZeroExtendToQuad(V_scalar(32, Vn)), ir.ZeroVector(), kBFloatConvert);
+    V_scalar(16, Vd, IR::U16{ir.VectorGetElement(16, result, 0)});
+    return true;
+}
+
+bool TranslatorVisitor::BFCVTN(bool Q, Vec Vn, Vec Vd) {
+    const IR::U128 result = ir.IpaFPVectorHalf(V(128, Vn), ir.ZeroVector(), static_cast<u8>(kBFloatConvert | kHalfEightLanes));
+    if (Q) V(128, Vd, ir.VectorInterleaveLower(64, V(128, Vd), result));  // BFCVTN2: upper half, lower kept
+    else V(64, Vd, result);
+    return true;
+}
+
+// --- SQRSHL / UQRSHL (scalar and vector) ----------------------------------------
+bool TranslatorVisitor::SQRSHL_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) { return SaturatingRoundingShiftScalar(*this, size, Vm, Vn, Vd, true); }
+bool TranslatorVisitor::UQRSHL_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) { return SaturatingRoundingShiftScalar(*this, size, Vm, Vn, Vd, false); }
+bool TranslatorVisitor::SQRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) { return SaturatingRoundingShiftVector(*this, Q, size, Vm, Vn, Vd, true); }
+bool TranslatorVisitor::UQRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) { return SaturatingRoundingShiftVector(*this, Q, size, Vm, Vn, Vd, false); }
+
+// --- FJCVTZS Wd, Dn (ARMv8.3 FEAT_JSCVT) ----------------------------------------
+// Arm ARM: (result, Z) = FPToFixedJS(Dn, FPCR); PSTATE.NZCV = '0':Z:'00';
+// Wd = result. The conversion and its FPSR exceptions run on the host
+// (IpaFPDoubleToJSInt32 in emit_x64_floating_point.cpp).
+bool TranslatorVisitor::FJCVTZS(Vec Vn, Reg Rd) {
+    const IR::U64 packed = ir.IpaFPDoubleToJSInt32(IR::U64{V_scalar(64, Vn)});
+    X(32, Rd, ir.LeastSignificantWord(packed));
+    const IR::U32 z = ir.LeastSignificantWord(IR::U64{ir.LogicalShiftRight(packed, ir.Imm8(32))});
+    ir.SetNZCVRaw(IR::U32{ir.LogicalShiftLeft(z, ir.Imm8(30))});
+    return true;
+}
+
 // --- PAC, data-processing forms: no-ops with PAC disabled -------------------
 bool TranslatorVisitor::PACIA_1(bool, Reg, Reg) { return true; }
 bool TranslatorVisitor::PACIB_1(bool, Reg, Reg) { return true; }

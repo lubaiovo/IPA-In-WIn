@@ -82,6 +82,24 @@ bool Kernel::memory_exception(Cpu& c, uint64_t address, uint32_t code, uint32_t 
     return raise_signal(c, signal, &exception);
 }
 
+std::pair<unsigned, Kernel::HostSignal> Kernel::terminate_job() {
+    // XNU proc_info.c proc_terminate -> kern_memorystatus.c memorystatus_on_terminate.
+    // No suspended processes here. Serialize the test and P_DIRTY_TERMINATED
+    // with proc_set_dirty, not with launchd's snapshot of the job list.
+    std::scoped_lock lock(mutex_, bsd_mutex);
+    activity_terminated = true;
+    const unsigned signal = (activity_control & 1 /* PROC_DIRTY_TRACK */) && !activity_dirty ? 9 : 15;
+    // kern_sig.c psignal_internal from outside the task (launchd stopping a
+    // job): NOTE_SIGNAL is posted before p_sigignore is consulted, so an
+    // ignoring task's signal sources still fire. Delivery to a handler from
+    // another thread is left to the caller to refuse.
+    ++signal_posts_[signal];
+    if (!notify_event_queues() && !process_.exiting) return {signal, HostSignal::unscheduled};
+    const auto handler = sigactions[signal].handler;
+    if (signal_ignored(signal, handler)) return {signal, HostSignal::ignored};
+    return {signal, handler ? HostSignal::handler : HostSignal::terminates};
+}
+
 bool Kernel::raise_signal(Cpu& c, unsigned signal, const MemoryException* exception) {
     SigAction action;
     {
@@ -138,7 +156,7 @@ bool Kernel::raise_signal(Cpu& c, unsigned signal, const MemoryException* except
     frame.info.signal = int32_t(signal);
     frame.info.address = frame.machine.registers.pc;
     frame.info.pid = int32_t(c.proc.pid);
-    frame.info.uid = 501;
+    frame.info.uid = c.proc.audit_token[3]; // the sender (this task): its real uid
     if (exception) {
         frame.info.code = signal == 10 ? 1 : 2; // BUS_ADRALN / SEGV_ACCERR
         frame.info.address = exception->address;

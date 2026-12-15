@@ -6,16 +6,36 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/attr.h>
 #include <sys/event.h>
+#include <sys/mount.h>
+#include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 extern int getiopolicy_np(int type, int scope);
 extern int setiopolicy_np(int type, int scope, int policy);
 extern int guarded_open_np(const char *, const uint64_t *, unsigned, int, ...);
 extern int guarded_close_np(int, const uint64_t *);
+extern int change_fdguard_np(int, const uint64_t *, unsigned, const uint64_t *, unsigned, int *);
 extern ssize_t guarded_pwrite_np(int, const uint64_t *, const void *, size_t, off_t);
 extern ssize_t guarded_write_np(int, const uint64_t *, const void *, size_t);
+
+// kern_event.c kqueue_select: a kqueue is readable while events are queued.
+static int queue_readable(int queue, int use_select) {
+    if (use_select) {
+        fd_set reads, writes;
+        FD_ZERO(&reads); FD_ZERO(&writes);
+        FD_SET(queue, &reads); FD_SET(queue, &writes);
+        const struct timespec brief = {0, 1000};
+        int n = pselect(queue + 1, &reads, &writes, NULL, &brief, NULL);
+        return n == 1 && FD_ISSET(queue, &reads) && !FD_ISSET(queue, &writes);
+    }
+    struct pollfd p = {queue, POLLIN | POLLOUT, 0};
+    return poll(&p, 1, 0) == 1 && p.revents == (POLLIN);
+}
 
 static void *read_policy(void *result) {
     int *error = result;
@@ -109,9 +129,97 @@ int main(int argc, char **argv) {
         pread(fd, out, 3, 0) != 3 || out[0] != 'a' || out[1] != 'z' || out[2] != 'c' ||
         lseek(fd, 0, SEEK_CUR) != 3 || guarded_close_np(fd, &key) || unlink(path)) return 8;
     puts("guarded file: matched write/pwrite/close, mismatch preserved bytes and descriptor");
+    // kern_guarded.c::change_fdguard_np: adding a guard sets FP_CLOEXEC, the
+    // old fdflags come back through fdflagsp, a replacement or removal must
+    // name the current guard and attributes, removal restores the fdflags given.
+    fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    int flags = -1, none = 0;
+    uint64_t zero = 0;
+    if (fd < 0 || change_fdguard_np(fd, NULL, 0, NULL, 0, NULL) != -1 || errno != EINVAL ||
+        change_fdguard_np(fd, &key, 2, &other, 2, NULL) != -1 || errno != EINVAL ||
+        change_fdguard_np(fd, NULL, 0, &other, 1, NULL) != -1 || errno != EINVAL ||
+        change_fdguard_np(fd, NULL, 0, &zero, 2, NULL) != -1 || errno != EINVAL ||
+        change_fdguard_np(fd, NULL, 0, &key, 2, &flags) || flags != 0 || fcntl(fd, F_GETFD) != FD_CLOEXEC ||
+        change_fdguard_np(fd, NULL, 0, &other, 2, NULL) != -1 || errno != EINVAL ||
+        change_fdguard_np(fd, &other, 2, &other, 3, NULL) != -1 || errno != EPERM ||
+        change_fdguard_np(fd, &key, 3, &other, 3, NULL) != -1 || errno != EPERM ||
+        change_fdguard_np(fd, &key, 2, &other, 3, &flags) || flags != FD_CLOEXEC ||
+        guarded_close_np(fd, &key) != -1 || errno != EPERM ||
+        // The old fdflags are copied out before the attributes are checked:
+        // FD_CLOEXEC | FD_CLOFORK (GUARD_CLOSE sets FP_CLOFORK).
+        change_fdguard_np(fd, &other, 3, NULL, 1, &none) != -1 || errno != EINVAL || none != 3 ||
+        (none = 0, change_fdguard_np(fd, &other, 3, NULL, 0, &none)) || none != 3 || fcntl(fd, F_GETFD) != 0 ||
+        close(fd) || unlink(path)) return 9;
+    puts("change_fdguard_np: add, replace, remove and their errors verified");
+    // vfs_attrlist.c::setattrlist_internal unpacks ATTR_CMN_DATA_PROTECT_FLAGS;
+    // on a volume without file protection the class stays unsupported and the
+    // call succeeds, a short buffer is EINVAL and a read-only mount EROFS.
+    struct attrlist protect = {ATTR_BIT_MAP_COUNT, 0, ATTR_CMN_DATA_PROTECT_FLAGS, 0, 0, 0, 0};
+    uint32_t class_value = 3;
+    fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 || setattrlist(path, &protect, &class_value, sizeof class_value, 0) ||
+        fsetattrlist(fd, &protect, &class_value, sizeof class_value, 0) ||
+        setattrlist(path, &protect, &class_value, 2, 0) != -1 || errno != EINVAL ||
+        setattrlist("/System/Library/CoreServices/SystemVersion.plist", &protect, &class_value, sizeof class_value, 0) != -1 ||
+        errno != EROFS || close(fd) || unlink(path)) return 10;
+    puts("setattrlist data protection class: accepted without file protection, short buffer and read-only errors");
+    // kpi_vfs.c VNOP_WRITE posts NOTE_WRITE for write, pwrite and writev;
+    // EV_CLEAR resets the accumulated hint after each delivery.
+    fd = open("/var/tmp/vnode-write-sample", O_RDWR | O_CREAT | O_EXCL, 0600);
+    int queue = kqueue();
+    struct kevent watch, event;
+    const struct timespec now = {0, 0};
+    struct iovec parts[2] = {{"ab", 2}, {"cd", 2}};
+    EV_SET(&watch, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_ATTRIB, 0, NULL);
+    struct stat queued;
+    if (fd < 0 || queue < 0 || kevent(queue, &watch, 1, NULL, 0, NULL) ||
+        kevent(queue, NULL, 0, &event, 1, &now) != 0 || write(fd, "x", 1) != 1 ||
+        fstat(queue, &queued) || queued.st_mode != S_IFIFO || queued.st_size != 1 || queued.st_blksize != 32 ||
+        !queue_readable(queue, 1) || !queue_readable(queue, 0) ||
+        kevent(queue, NULL, 0, &event, 1, &now) != 1 || event.fflags != NOTE_WRITE ||
+        fstat(queue, &queued) || queued.st_size != 0 || queue_readable(queue, 1) || queue_readable(queue, 0) ||
+        kevent(queue, NULL, 0, &event, 1, &now) != 0 || pwrite(fd, "y", 1, 9) != 1 ||
+        kevent(queue, NULL, 0, &event, 1, &now) != 1 || event.fflags != NOTE_WRITE ||
+        writev(fd, parts, 2) != 4 || fchmod(fd, 0640) ||
+        kevent(queue, NULL, 0, &event, 1, &now) != 1 || event.fflags != (NOTE_WRITE | NOTE_ATTRIB) ||
+        write(fd, "", 0) != 0 || kevent(queue, NULL, 0, &event, 1, &now) != 0 ||
+        close(queue) || close(fd) || unlink("/var/tmp/vnode-write-sample")) return 11;
+    puts("vnode NOTE_WRITE: write, pwrite and writev posted, cleared and merged with NOTE_ATTRIB");
+    // kern_event.c kqueue_kqfilter/filt_kqueue: EVFILT_READ on a kqueue fd
+    // is level triggered on kq_count and reports it in data; no self watch,
+    // no other filter. Closing the watched kqueue drops the parent's note.
+    fd = open("/var/tmp/nested-kqueue-sample", O_RDWR | O_CREAT | O_EXCL, 0600);
+    int inner = kqueue(), parent = kqueue();
+    struct kevent nested;
+    EV_SET(&watch, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE, 0, NULL);
+    EV_SET(&nested, inner, EVFILT_READ, EV_ADD, 0, 0, (void *)0x55);
+    if (fd < 0 || inner < 0 || parent < 0 || kevent(inner, &watch, 1, NULL, 0, NULL) ||
+        kevent(parent, &nested, 1, NULL, 0, NULL) ||
+        kevent(parent, NULL, 0, &event, 1, &now) != 0 || write(fd, "n", 1) != 1 ||
+        kevent(parent, NULL, 0, &event, 1, &now) != 1 || event.ident != (uintptr_t)inner ||
+        event.filter != EVFILT_READ || event.data != 1 || event.udata != (void *)0x55 ||
+        kevent(parent, NULL, 0, &event, 1, &now) != 1 ||
+        kevent(inner, NULL, 0, &event, 1, &now) != 1 || event.fflags != NOTE_WRITE ||
+        kevent(parent, NULL, 0, &event, 1, &now) != 0) return 12;
+    EV_SET(&nested, parent, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (kevent(parent, &nested, 1, NULL, 0, NULL) != -1 || errno != EINVAL) return 13;
+    EV_SET(&nested, inner, EVFILT_WRITE, EV_ADD, 0, 0, NULL);
+    if (kevent(parent, &nested, 1, NULL, 0, NULL) != -1 || errno != EINVAL) return 14;
+    if (write(fd, "m", 1) != 1 || kevent(parent, NULL, 0, &event, 1, &now) != 1 || close(inner) ||
+        kevent(parent, NULL, 0, &event, 1, &now) != 0 || close(parent) || close(fd) || unlink("/var/tmp/nested-kqueue-sample")) return 15;
+    puts("nested kqueue: EVFILT_READ data=kq_count, level triggered, self/write EINVAL, dropped on close");
     fd = open("/var/tmp", O_RDONLY);
     if (fd < 0 || fcntl(fd, 95, 1) != -1 || errno != EBADF) return 9;
     int alias = dup(fd);
     if (alias < 0 || fcntl(fd, 95, 1) != -1 || errno != EAGAIN || close(alias) || close(fd)) return 10;
+    // vfs.generic: getvfsbyname walks VFS_MAXTYPENUM / VFS_CONF. The data
+    // volume's type is the f_type statfs reports for it.
+    struct vfsconf found, missing;
+    struct statfs data;
+    if (statfs("/var/tmp", &data) || getvfsbyname(data.f_fstypename, &found) ||
+        found.vfc_typenum != (int)data.f_type || found.vfc_refcount < 1) return 16;
+    errno = 0;
+    if (getvfsbyname("no-such-fs", &missing) != -1 || errno != ENOENT) return 17;
+    printf("vfs.generic: %s typenum=%d refcount=%d, unknown ENOENT\n", found.vfc_name, found.vfc_typenum, found.vfc_refcount);
     return 0;
 }

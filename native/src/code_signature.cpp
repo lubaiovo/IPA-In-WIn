@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <map>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -25,6 +26,10 @@ using Bytes = std::span<const uint8_t>;
 // xnu-10002.81.5 osfmk/kern/cs_blobs.h: all blob fields are big endian.
 uint32_t be32(Bytes b, size_t at) {
     return uint32_t(b[at]) << 24 | uint32_t(b[at+1]) << 16 | uint32_t(b[at+2]) << 8 | b[at+3];
+}
+// Mach-O headers and load commands are little endian.
+uint32_t le32(Bytes b, size_t at) {
+    return uint32_t(b[at+3]) << 24 | uint32_t(b[at+2]) << 16 | uint32_t(b[at+1]) << 8 | b[at];
 }
 constexpr uint32_t directory_magic = 0xfade0c02, signature_magic = 0xfade0cc0;
 
@@ -185,7 +190,8 @@ private:
 };
 
 std::optional<VerifiedCode> validate_directory(Bytes cd, Bytes code, const std::map<uint32_t, Bytes>& blobs,
-                                               uint32_t directory, SignaturePolicy policy, std::string& error) {
+                                               uint32_t directory, SignaturePolicy policy, std::string& error,
+                                               const DecryptedCopy* decrypted) {
     auto reject = [&](std::string why) -> std::optional<VerifiedCode> { error = std::move(why); return {}; };
     // bsd/kern/ubc_subr.c cs_validate_codedirectory, cs_validate_hash.
     if (cd.size() < 44 || be32(cd, 0) != directory_magic) return reject("invalid CodeDirectory header");
@@ -220,18 +226,68 @@ std::optional<VerifiedCode> validate_directory(Bytes cd, Bytes code, const std::
         return reject("invalid CodeDirectory identifier");
 
     PageHash hash(type);
-    std::vector<PageMismatch> mismatches;
+    std::vector<PageMismatch> mismatches, decrypted_pages;
     std::array<uint8_t, 48> digest{};
-    for (uint32_t i = 0; i < pages; ++i) {
-        const size_t start = size_t(i) * page_size;
-        const size_t size = std::min<size_t>(page_size, code.size() - start);
-        if (!hash.digest(code.subspan(start, size), digest)) return reject("page digest calculation failed");
-        if (std::memcmp(digest.data(), cd.data() + hashes + size_t(i) * slot_size, slot_size) != 0) {
-            if (policy == SignaturePolicy::Strict)
-                return reject("CodeDirectory page hash mismatch at slot " + std::to_string(i));
+    // The pages are independent: large executables (hundreds of MiB) hash
+    // them on several threads. Each range keeps its mismatching pages in
+    // order, and the ranges are merged in order, so the result and the first
+    // rejected slot are those of a single pass.
+    const uint32_t workers = pages < 4096 ? 1u : std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+    std::vector<std::vector<uint32_t>> bad(workers), plaintext(workers);
+    std::vector<char> failed(workers, 0);
+    auto check_range = [&](uint32_t worker) {
+        PageHash own(type);
+        std::array<uint8_t, 48> out{};
+        const uint32_t first = uint32_t(uint64_t(pages) * worker / workers), end = uint32_t(uint64_t(pages) * (worker + 1) / workers);
+        for (uint32_t i = first; i < end; ++i) {
+            const size_t start = size_t(i) * page_size;
+            const size_t size = std::min<size_t>(page_size, code.size() - start);
+            const uint8_t* expected = cd.data() + hashes + size_t(i) * slot_size;
+            if (!own.digest(code.subspan(start, size), out)) { failed[worker] = 1; return; }
+            if (std::memcmp(out.data(), expected, slot_size) == 0) continue;
+            if (decrypted) {
+                // The page with cryptid is verified exactly: as signed, the
+                // field holds 1 (the image was FairPlay-encrypted).
+                if (decrypted->cryptid_offset >= start && decrypted->cryptid_offset + 4 <= start + size) {
+                    std::vector<uint8_t> original(code.begin() + start, code.begin() + start + size);
+                    const uint32_t one = 1;
+                    std::memcpy(original.data() + (decrypted->cryptid_offset - start), &one, 4);
+                    if (!own.digest(original, out)) { failed[worker] = 1; return; }
+                    if (std::memcmp(out.data(), expected, slot_size) == 0) continue;
+                }
+                // The signed bytes of the encrypted range are ciphertext,
+                // which a decrypted copy no longer has.
+                if (policy != SignaturePolicy::Strict && start < decrypted->end && start + size > decrypted->start) {
+                    plaintext[worker].push_back(i);
+                    continue;
+                }
+            }
+            bad[worker].push_back(i);
+            if (policy == SignaturePolicy::Strict) return; // the first mismatch of this range decides
+        }
+    };
+    if (workers == 1) check_range(0);
+    else {
+        std::vector<std::thread> threads;
+        for (uint32_t w = 1; w < workers; ++w) threads.emplace_back(check_range, w);
+        check_range(0);
+        for (auto& t : threads) t.join();
+    }
+    for (uint32_t w = 0; w < workers; ++w) {
+        // A range that failed to hash stops at that page; an earlier range's
+        // mismatch would have been reported first by a single pass.
+        if (policy == SignaturePolicy::Strict && !bad[w].empty())
+            return reject("CodeDirectory page hash mismatch at slot " + std::to_string(bad[w].front()));
+        if (failed[w]) return reject("page digest calculation failed");
+        for (const uint32_t i : bad[w]) {
             if (!mismatches.empty() && mismatches.back().first_page + mismatches.back().count == i)
                 ++mismatches.back().count;
             else mismatches.push_back({directory, i, 1, uint32_t(page_size)});
+        }
+        for (const uint32_t i : plaintext[w]) {
+            if (!decrypted_pages.empty() && decrypted_pages.back().first_page + decrypted_pages.back().count == i)
+                ++decrypted_pages.back().count;
+            else decrypted_pages.push_back({directory, i, 1, uint32_t(page_size)});
         }
     }
     // Embedded special slots (e.g. requirements) hash the whole indexed
@@ -262,12 +318,117 @@ std::optional<VerifiedCode> validate_directory(Bytes cd, Bytes code, const std::
     VerifiedCode result{limit, (limit + page_size - 1) & ~(page_size - 1), flags, pages, team};
     result.identifier = reinterpret_cast<const char*>(cd.data() + be32(cd, 20));
     result.mismatches = std::move(mismatches);
+    result.decrypted = std::move(decrypted_pages);
     return result;
 }
 }
 
+// xnu-10002.81.5 ubc_subr.c cs_validate_codedirectory. Unlike exec, this
+// does not compare the code limit to EOF or read any file pages. The 21D61
+// kernel at 0xfffffff0282aef8c checks sizeof(CS_CodeDirectory) even for old CDs.
+static bool valid_detached_directory(Bytes cd) {
+    if (cd.size() < 0x70 || be32(cd, 0) != directory_magic || (cd[39] != 12 && cd[39] != 14)) return false;
+    constexpr unsigned sizes[] = {0, 20, 32, 20, 48}; // cs_find_md
+    const unsigned type = cd[37], size = cd[36];
+    if (!type || type > 4 || size != sizes[type]) return false;
+    const uint32_t hashes = be32(cd, 16), version = be32(cd, 8);
+    if (hashes > cd.size() || hashes / size < be32(cd, 24) || (cd.size() - hashes) / size < be32(cd, 28)) return false;
+    if (version >= 0x20100 && be32(cd, 44)) {
+        uint32_t pages = 0;
+        for (size_t at = be32(cd, 44); ; at += 24) { // cs_blobs.h SC_Scatter
+            if (at + 24 > cd.size()) return false;
+            const uint32_t count = be32(cd, at);
+            if (!count) break;
+            if (count > UINT32_MAX - pages) return false;
+            pages += count;
+        }
+    }
+    auto terminated = [&](uint32_t at) {
+        return !at || (at < cd.size() && std::memchr(cd.data() + at, 0, cd.size() - at));
+    };
+    if (!terminated(be32(cd, 20)) || (version >= 0x20200 && !terminated(be32(cd, 48)))) return false;
+    return version < 0x20600 || !cd[96] || uint64_t(be32(cd, 100)) + be32(cd, 104) <= cd.size();
+}
+
+std::optional<int> check_detached_signature(Bytes blob, const std::string& static_cache,
+    const std::string& cryptex_cache, VerifiedCode& code, std::string& stop) {
+    // ubc_subr.c cs_validate_csblob, hash_rank, ubc_cs_reconstitute_code_signature.
+    // osfmk/kern/cs_blobs.h slots and magic; bsd/sys/errno.h EBADEXEC.
+    if (blob.size() < 8 || be32(blob, 4) > blob.size()) return 85;
+    blob = blob.first(be32(blob, 4));
+    if (blob.size() < 8) return 85;
+    Bytes best;
+    bool primary = false, cms = false;
+    uint32_t cms_size = 0, auxiliary = 0;
+    if (be32(blob, 0) == directory_magic) {
+        if (!valid_detached_directory(blob)) return 85;
+        best = blob;
+    } else {
+        if (be32(blob, 0) != signature_magic || blob.size() < 12) return 85;
+        const auto count = be32(blob, 8);
+        if (count > (blob.size() - 12) / 8) return 85;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto slot = be32(blob, 12 + 8*i), at = be32(blob, 16 + 8*i);
+            if (at > blob.size() - 8) return 85;
+            const auto magic = be32(blob, at), length = be32(blob, at + 4);
+            if (length > blob.size() - at) return 85;
+            if (!slot || (slot >= 0x1000 && slot < 0x1005)) {
+                const auto cd = blob.subspan(at, length);
+                if (!valid_detached_directory(cd)) return 85;
+                if (!slot) primary = true;
+                constexpr int rank[] = {0, 1, 3, 2, 4};
+                if (!best.empty() && cd[37] == best[37]) return 85;
+                if (best.empty() || rank[cd[37]] > rank[best[37]]) best = cd;
+            } else if (slot == 5 || (slot >= 7 && slot <= 11)) {
+                const auto expected = slot == 5 ? 0xfade7171u : slot == 7 ? 0xfade7172u : 0xfade8181u;
+                if (magic != expected || (auxiliary & (1u << slot))) return 85;
+                auxiliary |= 1u << slot;
+            } else if (slot == 0x10000 && magic == 0xfade0b01 && !cms) {
+                cms = true;
+                cms_size = length;
+            }
+        }
+        if (best.empty()) return 85;
+        if (cms && !primary) return 22;
+    }
+    auto unsupported = [&](const char* what) -> std::optional<int> { stop = what; return {}; };
+    std::array<uint8_t, 48> digest;
+    code.hash_type = best[37];
+    if (!PageHash(code.hash_type).digest(best, digest)) return unsupported("CodeDirectory digest");
+    std::copy_n(digest.begin(), code.cdhash.size(), code.cdhash.begin());
+    // 21D61 AMFI mpo_vnode_check_signature 0xfffffff029049520, trust-cache
+    // lookup 0xfffffff0290498f8 -> 0xfffffff029047464. Never inherit the
+    // caller's development profile or its own executable's trust decision.
+    if (static_cache.empty() || cryptex_cache.empty()) return unsupported("21D61 trust caches unavailable");
+    auto trusted = static_trust_member(static_cache, code, stop);
+    if (trusted && !*trusted) trusted = cryptex_trust_member(cryptex_cache, code, stop);
+    if (!trusted) return {};
+    if (!*trusted) {
+        // No compilation-service entries on this device. Missing CMS ->
+        // 0xfffffff029049b8c..9ccc -> a59c -> a5d0 (EPERM). Empty wrapper
+        // with CS_ADHOC has CT policy 0 (9e08..a160), except OOP-JIT.
+        if (cms_size > 8) return unsupported("AMFI CoreTrust CMS policy");
+        if (cms_size == 8 && (be32(best, 12) & 2) && be32(best, 8) >= 0x20600 && best[97] == 2)
+            return unsupported("AMFI OOP-JIT signature policy");
+        return 1;
+    }
+    // AMFI 0xfffffff02904990c, 0xfffffff02904c3a0: platform requires SHA256.
+    if (code.hash_type != 2) return 1;
+    if (auxiliary || be32(best, 24) >= 5) return unsupported("trusted entitlements or launch constraints");
+    if (be32(best, 8) >= 0x20100 && be32(best, 44)) return unsupported("trusted scatter coverage");
+    // cs_blob_init_validated and AMFI 0xfffffff029049d3c. Platform blobs
+    // have no Team ID; retain the authenticated CD for later page validation.
+    const uint64_t mask = (1u << best[39]) - 1;
+    code.code_limit = be32(best, 32);
+    code.end_offset = (code.code_limit + mask) & ~mask;
+    code.pages = be32(best, 28);
+    code.flags = (be32(best, 12) & 0x33f02) | 0x24000001; // CS_ALLOWED_MACHO | VALID, PLATFORM_BINARY, SIGNED
+    code.detached_directory.assign(best.begin(), best.end());
+    return 0;
+}
+
 std::optional<VerifiedCode> verify_code_signature(Bytes file, uint64_t offset, uint64_t size, std::string& error,
-                                                   SignaturePolicy policy) {
+                                                   SignaturePolicy policy, const DecryptedCopy* decrypted) {
     auto reject = [&](std::string why) -> std::optional<VerifiedCode> { error = std::move(why); return {}; };
     if (!size) return reject("missing CodeDirectory");
     if (offset > file.size() || size > file.size() - offset || size < 8) return reject("signature outside file");
@@ -299,16 +460,17 @@ std::optional<VerifiedCode> verify_code_signature(Bytes file, uint64_t offset, u
     if (!blobs.contains(0)) return reject("missing primary CodeDirectory");
     std::optional<VerifiedCode> result;
     DirectoryDigests hashes;
-    std::vector<PageMismatch> mismatches;
+    std::vector<PageMismatch> mismatches, decrypted_pages;
     // xnu-10002.81.5 ubc_subr.c hash_rank / cs_validate_csblob: prefer
     // SHA384, full SHA256, truncated SHA256, then SHA1. Verify every CD.
     constexpr int rank[] = {0, 1, 3, 2, 4};
     bool duplicate_hash_type = false;
     for (const auto& [slot, cd] : blobs) {
         if (slot != 0 && (slot < 0x1000 || slot >= 0x1005)) continue;
-        auto verified = validate_directory(cd, file.first(offset), blobs, slot, policy, error);
+        auto verified = validate_directory(cd, file.first(offset), blobs, slot, policy, error, decrypted);
         if (!verified) return {};
         mismatches.insert(mismatches.end(), verified->mismatches.begin(), verified->mismatches.end());
+        decrypted_pages.insert(decrypted_pages.end(), verified->decrypted.begin(), verified->decrypted.end());
         if (result && (result->flags != verified->flags || result->end_offset != verified->end_offset ||
                        result->team != verified->team))
             return reject("inconsistent alternate CodeDirectory");
@@ -337,12 +499,28 @@ std::optional<VerifiedCode> verify_code_signature(Bytes file, uint64_t offset, u
         result->der_entitlements.assign(it->second.begin(), it->second.end());
     result->has_xml_entitlements = blobs.contains(5);
     result->mismatches = std::move(mismatches);
+    result->decrypted = std::move(decrypted_pages);
     return result;
 }
 
 std::optional<VerifiedCode> verify_image_signature(const macho::Image& image, std::string& error, SignaturePolicy policy) {
-    auto slice = Bytes(*image.file).subspan(image.slice_off, image.slice_size);
-    auto result = verify_code_signature(slice, image.code_signature.off, image.code_signature.size, error, policy);
+    auto slice = Bytes(image.file).subspan(image.slice_off, image.slice_size);
+    // mach-o/loader.h LC_ENCRYPTION_INFO (0x21) and LC_ENCRYPTION_INFO_64
+    // (0x2c): cryptoff, cryptsize and cryptid follow cmd and cmdsize.
+    std::optional<DecryptedCopy> copy;
+    if (slice.size() >= 32) {
+        const uint32_t count = le32(slice, 16), commands = le32(slice, 20);
+        uint64_t at = 32;
+        for (uint32_t i = 0; i < count && at + 8 <= slice.size() && at + 8 <= 32ull + commands; ++i) {
+            const uint32_t cmd = le32(slice, at), length = le32(slice, at + 4);
+            if (length < 8 || at + length > slice.size()) break;
+            if ((cmd == 0x21 || cmd == 0x2c) && length >= 20 && le32(slice, at + 16) == 0 && le32(slice, at + 12))
+                copy = DecryptedCopy{at + 16, le32(slice, at + 8), uint64_t(le32(slice, at + 8)) + le32(slice, at + 12)};
+            at += length;
+        }
+    }
+    auto result = verify_code_signature(slice, image.code_signature.off, image.code_signature.size, error, policy,
+                                        copy ? &*copy : nullptr);
     if (!result) return {};
     for (const auto& segment : image.segments) {
         if (segment.name == "__LINKEDIT" && !(segment.initprot & 4) && !(segment.maxprot & 4)) continue;
@@ -359,11 +537,21 @@ void report_signature_pages(const std::string& path, const VerifiedCode& sig) {
     for (const auto& range : sig.mismatches)
         std::fprintf(stderr, "[codesign] %s: directory=%#x page hash mismatch first=%u count=%u (development)\n",
                      path.c_str(), range.directory, range.first_page, range.count);
+    for (const auto& range : sig.decrypted)
+        std::fprintf(stderr, "[codesign] %s: directory=%#x pages %u+%u of the FairPlay range are a decrypted copy "
+                     "of the signed ciphertext (development)\n", path.c_str(), range.directory, range.first_page, range.count);
 }
 
 bool matches_sha256(Bytes bytes, const std::array<uint8_t, 32>& expected) {
     std::array<uint8_t, 48> actual;
     return PageHash(2).digest(bytes, actual) && std::equal(expected.begin(), expected.end(), actual.begin());
+}
+std::array<uint8_t, 20> sha1(Bytes bytes) {
+    std::array<uint8_t, 48> actual;
+    if (!PageHash(1).digest(bytes, actual)) throw std::runtime_error("SHA-1 digest failed");
+    std::array<uint8_t, 20> result;
+    std::copy_n(actual.begin(), result.size(), result.begin());
+    return result;
 }
 std::array<uint8_t, 32> sha256(Bytes bytes) {
     std::array<uint8_t, 48> actual;

@@ -30,6 +30,35 @@ def sampler(slot: int) -> str:
     return f'!"air.sampler", !"air.location_index", i32 {slot}, i32 1, !"air.arg_type_name", !"sampler"'
 
 
+def threadgroup(slot: int, kind: str = "uint") -> str:
+    """A [[threadgroup(slot)]] pointer argument, as Apple's front end writes it."""
+    return (f'!"air.buffer", !"air.location_index", i32 {slot}, i32 1, !"air.read_write", '
+            f'!"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, '
+            f'!"air.arg_type_name", !"{kind}"')
+
+
+def argument_table() -> str:
+    """The argument buffer of argument_table, laid out as Apple's front end describes
+    one: air.struct_type_info lists each member's offset, size, array length, type
+    and name, then its own argument node with its [[id]] and element count."""
+    def member(offset: int, size: int, count: int, kind: str, name: str, node: str) -> str:
+        return f'i32 {offset}, i32 {size}, i32 {count}, !"{kind}", !"{name}", !"air.indirect_argument", !{{{node}}}'
+    def pointer(i: int, access: str, name: str) -> str:
+        return (f'i32 {i}, !"air.buffer", !"air.location_index", i32 {i}, i32 1, !"air.{access}", !"air.arg_type_size", i32 4, '
+                f'!"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"{name}"')
+    members = ", ".join([
+        member(0, 8, 0, "float", "src", pointer(0, "read", "src")),
+        member(8, 8, 0, "float", "dst", pointer(1, "read_write", "dst")),
+        member(16, 16, 2, "texture2d<float, sample>", "images", 'i32 2, !"air.texture", !"air.location_index", i32 2, i32 2, '
+               '!"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"images"'),
+        member(32, 8, 0, "sampler", "s", 'i32 4, !"air.sampler", !"air.location_index", i32 4, i32 1, !"air.arg_type_name", !"sampler"'),
+        member(40, 4, 0, "float", "scale", 'i32 5, !"air.indirect_constant", !"air.location_index", i32 5, i32 1, '
+               '!"air.arg_type_name", !"float", !"air.arg_name", !"scale"')])
+    return (f'!"air.indirect_buffer", !"air.buffer_size", i32 48, !"air.location_index", i32 0, i32 1, !"air.read", '
+            f'!"air.struct_type_info", !{{{members}}}, !"air.arg_type_size", i32 48, !"air.arg_type_align_size", i32 8, '
+            '!"air.arg_type_name", !"table", !"air.arg_name", !"args"')
+
+
 def value(name: str, kind: str) -> str:
     return f'!"air.{name}", !"air.arg_type_name", !"{kind}"'
 
@@ -54,12 +83,45 @@ FUNCTIONS = {
         (GLOBAL, buffer(0, "read_write")), (GLOBAL, buffer(1, "read_write")), ("i32", value("thread_position_in_grid", "uint")),
         ("i32", value("thread_index_in_threadgroup", "uint")), ("<3 x i32>", value("threadgroup_position_in_grid", "uint3")),
         ("<3 x i32>", value("threads_per_threadgroup", "uint3"))], [], 0),
+    "group_arguments": ("stages", "kernel", None, [
+        (GLOBAL, buffer(0, "read_write")), ("i32", value("thread_position_in_grid", "uint")),
+        ("i32", value("thread_index_in_threadgroup", "uint")), ("<3 x i32>", value("threads_per_threadgroup", "uint3")),
+        ("ptr addrspace(3)", threadgroup(0)), ("ptr addrspace(3)", threadgroup(1))], [], 0),
+    "simd_lanes": ("stages", "kernel", None, [
+        (GLOBAL, buffer(0, "read_write")), ("i32", value("thread_position_in_grid", "uint")),
+        ("i16", value("thread_index_in_simdgroup", "ushort")), ("i16", value("threads_per_simdgroup", "ushort")),
+        ("i16", value("simdgroup_index_in_threadgroup", "ushort")), ("i16", value("simdgroups_per_threadgroup", "ushort"))], [], 0),
     "image": ("stages", "kernel", None, [
         (GLOBAL, texture(0, "texture2d<float, sample>")), (GLOBAL, texture(1, "texture2d<float, write>")), (CONST, sampler(0)),
+        ("<2 x i32>", value("thread_position_in_grid", "uint2"))], [], 0),
+    "constexpr_samplers": ("stages", "kernel", None, [
+        (GLOBAL, texture(0, "depth2d<float, sample>")), (GLOBAL, texture(1, "texture2d<uint, sample>")),
+        (GLOBAL, buffer(0, "read_write", "float")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
+    "pointer_walk": ("stages", "kernel", None, [
+        (GLOBAL, buffer(0, "read_write", "uint")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
+    "quad_lanes": ("stages", "kernel", None, [
+        (GLOBAL, buffer(0, "read_write", "uint")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
+    "mip_writes": ("stages", "kernel", None, [
+        (GLOBAL, texture(0, "texture2d<float, write>")), (CONST, buffer(0, "read", "uint")),
         ("<2 x i32>", value("thread_position_in_grid", "uint2"))], [], 0),
     "integer_pixels": ("stages", "kernel", None, [
         (GLOBAL, texture(0, "texture2d<uint, sample>")), (CONST, sampler(0)),
         (GLOBAL, buffer(0, "read_write")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
+    "packs": ("stages", "kernel", None, [
+        (GLOBAL, buffer(0, "read_write")), (CONST, buffer(1, kind="blob")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
+    "resource_arrays": ("stages", "kernel", None, [
+        (GLOBAL, buffer(0, "read_write", "uint")),
+        ("ptr", '!"air.texture", !"air.location_index", i32 1, i32 3, !"air.sample", !"air.arg_type_name", !"array<texture2d<float, sample>, 3>"'),
+        ("ptr", '!"air.sampler", !"air.location_index", i32 1, i32 2, !"air.arg_type_name", !"array<sampler, 2>"'),
+        ("i32", value("thread_position_in_grid", "uint"))], [], 0),
+    "argument_table": ("stages", "kernel", None, [
+        (CONST, argument_table()), (CONST, buffer(1, kind="float")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
+    "legacy_samplers": ("stages", "kernel", None, [
+        (GLOBAL, texture(0, "texture2d<float, sample>")), (GLOBAL, buffer(0, "read_write", "float")),
+        ("i32", value("thread_position_in_grid", "uint"))], [], 0),
+    "offset_pixels": ("stages", "kernel", None, [
+        (GLOBAL, texture(0, "texture2d<float, sample>")), (CONST, sampler(0)),
+        (GLOBAL, buffer(0, "read_write", "float")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
     "gradient_pixels": ("stages", "kernel", None, [
         (GLOBAL, texture(0, "texture2d<float, sample>")), (CONST, sampler(0)),
         (GLOBAL, buffer(0, "read_write", "float")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
@@ -89,6 +151,8 @@ FUNCTIONS = {
 }
 # Threadgroup variables declared in a kernel.
 SHARED = {"groups": ["[8 x i32]", "i32"]}
+# constexpr sampler states a function uses: constant globals of the OpenCL source.
+SAMPLER_STATES = {"constexpr_samplers": ["shadow_state", "point_state"]}
 TYPES = {"vertex": 0, "fragment": 1, "kernel": 2}
 
 
@@ -128,6 +192,9 @@ def module(ir: str, name: str) -> str:
     inputs = node("!{" + ", ".join([node(f"!{{i32 {i}, {text}}}") for i, (_, text) in enumerate(arguments)]) + "}")
     outputs = node("!{" + ", ".join([node("!{" + text + "}") for _, _, text in results]) + "}")
     entry = node(f"!{{ptr @{name}_air, {outputs}, {inputs}}}")
+    states = [node(f'!{{!"air.sampler_state", ptr addrspace(2) @{state}}}') for state in SAMPLER_STATES.get(name, [])]
+    if states:
+        ir += "!air.sampler_states = !{" + ", ".join(states) + "}\n"
     return (ir + f"!air.{stage} = !{{{entry}}}\n!air.version = !{{{node('!{i32 2, i32 5, i32 0}')}}}\n" +
             "".join(f"!{9000 + i} = {text}\n" for i, text in enumerate(nodes)))
 

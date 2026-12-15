@@ -20,12 +20,12 @@ Usage usage_of(const GuestMemory& mem, const Region& r) {
     return out;
 }
 bool cache(const Region& r) { return r.start >= GuestMemory::kCacheBase && r.start < layout::kSharedRegionEnd; }
-bool file(const Region& r) { return cache(r) || r.tag.find(":/") != std::string::npos; }
+bool file(const Region& r) { return r.file_eof || cache(r) || r.tag.find(":/") != std::string::npos; }
 uint64_t object_of(const Region& r) { // only compared for equality
     // XNU's VM_OBJECT_ID identifies the object, independently of its mapping
     // address. Shared aliases keep one ID; reusing a source VA does not.
     const auto* object = r.purgeable_object ? static_cast<const void*>(r.purgeable_object.get()) :
-                         r.anonymous_section.get();
+                         r.file_eof ? static_cast<const void*>(r.file_eof.get()) : r.anonymous_section.get();
     const uint64_t key = object ? uint64_t(reinterpret_cast<uintptr_t>(object)) :
                                  r.start / GuestMemory::kPage + 1;
     return key * 0x9e3779b97f4a7c15 >> 8;
@@ -67,6 +67,66 @@ int32_t access(const GuestMemory& mem, uint64_t at, uint64_t size, int need, boo
 }
 } // namespace
 
+// xnu-10002.81.5 osfmk/vm/vm_fault.c vmrtfrs: the faults that realtime threads
+// take, system-wide, in a ring of VMRTF_DEFAULT_BUFSIZE (4096) bytes. Here a
+// fault is a zero-fill that a map services at access time; the host pages
+// committed memory in and out on its own.
+namespace {
+struct RtFault { uint64_t abstime, duration, address, pc, tid, upid, type; }; // vm_rtfault_record_t
+constexpr size_t kRtFaults = 4096 / sizeof(RtFault);
+std::mutex rt_fault_mutex;
+std::array<RtFault, kRtFaults> rt_faults{};
+size_t rt_fault_next = 0;
+
+void record_rt_fault(uint64_t address, uint64_t nanoseconds) {
+    auto* thread = GuestThread::current;
+    if (!thread || !thread->time_constraint) return; // vm_fault: sched_mode == TH_MODE_REALTIME
+    // vm_record_rtfault. libpthread asks for thread_selfid in _pthread_start,
+    // before a thread can make itself realtime, so the id is assigned. The PC
+    // is the one the JIT last stored, as in this runner's own fault reports.
+    const uint64_t end = Cpu::counter_ticks(), took = nanoseconds * 3 / 125; // 24 MHz
+    const auto* cpu = thread->current_cpu();
+    std::lock_guard lock(rt_fault_mutex);
+    rt_faults[rt_fault_next] = {end - std::min(end, took), took, address, cpu ? cpu->pc() : 0, thread->thread_id,
+                                thread->proc.unique_id, 1 /* DBG_ZERO_FILL_FAULT */};
+    if (++rt_fault_next == kRtFaults) rt_fault_next = 0;
+}
+[[maybe_unused]] const bool rt_fault_observer = (GuestMemory::zero_fill_observer = record_rt_fault, true);
+} // namespace
+
+// proc_pidinfo flavor 29 (PROC_PIDVMRTFAULTINFO): bsd/kern/proc_info.c and
+// vm_fault.c vmrtf_extract. Only for the calling process.
+bool Kernel::rt_fault_information(Cpu& cpu) {
+    const auto fail = [&](int error) { cpu.set_x(0, uint64_t(error)); cpu.set_pstate(cpu.pstate() | 1u << 29); return true; };
+    const uint32_t pid = uint32_t(cpu.x(1)), size = uint32_t(cpu.x(5));
+    if (size < sizeof(RtFault)) return fail(12); // ENOMEM
+    if (pid != cpu.proc.pid) {
+        std::lock_guard lock(mutex_);
+        const auto task = domain_->live_tasks.find(pid);
+        if (task == domain_->live_tasks.end()) return fail(3); // ESRCH
+        // proc_security_policy, CHECK_SAME_USER.
+        if (cpu.proc.euid() != 0 && task->second->euid() != cpu.proc.euid()) return fail(1); // EPERM
+        return fail(22); // EINVAL
+    }
+    size_t residue = std::min<size_t>(size, sizeof rt_faults);
+    std::vector<RtFault> out;
+    bool early_exit = false;
+    {
+        std::lock_guard lock(rt_fault_mutex);
+        for (const auto& record : rt_faults) {
+            if (residue < sizeof(RtFault)) { early_exit = true; break; }
+            if (record.upid != cpu.proc.unique_id) continue;
+            out.push_back(record);
+            residue -= sizeof(RtFault);
+        }
+    }
+    if (!out.empty() && !cpu.proc.mem.write(cpu.x(4), out.data(), out.size() * sizeof(RtFault))) return fail(14); // EFAULT
+    if (early_exit) return fail(12);
+    cpu.set_x(0, out.size());
+    cpu.set_pstate(cpu.pstate() & ~(1u << 29));
+    return true;
+}
+
 // proc_pidinfo flavors 7, 8, 22, 23 and 31: osfmk/vm/bsd_vm.c and bsd/kern/proc_info.c.
 // Queries for a file skip the shared region, which is a submap.
 bool Kernel::region_information(Cpu& cpu, uint32_t flavor) {
@@ -89,8 +149,9 @@ bool Kernel::region_information(Cpu& cpu, uint32_t flavor) {
         const Usage used = found->submap || flavor >= 22 ? Usage{} : usage_of(mem, r);
         put(0, uint32_t(r.prot));
         put(4, uint32_t(r.max_prot));
-        put(8, uint32_t(found->submap ? 0 : 1));
+        put(8, uint32_t(found->submap ? 0 : r.inheritance));
         put(12, uint32_t(found->submap)); // PROC_REGION_SUBMAP
+        if (r.file_eof || r.anonymous_section) put(16, r.start - r.object_origin); // bsd_vm.c pri_offset
         put(24, uint32_t(r.behavior));
         put(32, uint32_t(r.alias));
         if (flavor < 22) {
@@ -172,8 +233,8 @@ bool Kernel::vm_query(Cpu& cpu, int32_t id, MigCall& m) {
         m.push(words);
         m.push<int32_t>(r.prot);
         m.push<int32_t>(r.max_prot);
-        m.push<int32_t>(found->submap ? 0 : 1); // VM_INHERIT_SHARE, VM_INHERIT_COPY
-        m.push<uint64_t>(0); // the offset in a file is not kept with the mapping
+        m.push<int32_t>(found->submap ? 0 : r.inheritance); // VM_INHERIT_SHARE, VM_INHERIT_COPY
+        m.push<uint64_t>((r.file_eof || r.anonymous_section) ? r.start - r.object_origin : 0);
         m.push<uint32_t>(r.alias);
         if (full) {
             m.push(used.resident);
@@ -213,10 +274,10 @@ bool Kernel::vm_query(Cpu& cpu, int32_t id, MigCall& m) {
         if (words == 9 && flavor != 13) { // VM_REGION_BASIC_INFO_64
             m.push<int32_t>(r.prot);
             m.push<int32_t>(r.max_prot);
-            m.push<int32_t>(found->submap ? 0 : 1);
-            m.push<int32_t>(0); // is_shared
+            m.push<int32_t>(found->submap ? 0 : r.inheritance);
+            m.push<int32_t>(!found->submap && r.is_shared); // vm_map_region: entry->is_shared
             m.push<int32_t>(found->submap);
-            m.push<uint64_t>(0);
+            m.push<uint64_t>((r.file_eof || r.anonymous_section) ? r.start - r.object_origin : 0);
             m.push<int32_t>(r.behavior);
             m.push<uint32_t>(0);
             return true;

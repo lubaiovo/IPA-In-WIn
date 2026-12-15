@@ -1,4 +1,5 @@
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #include <stdio.h>
 
 int main(void) {
@@ -55,6 +56,32 @@ int main(void) {
         [first waitUntilCompleted];
         for (unsigned i=0; i<32; ++i) if (((uint8_t*)dst.contents)[i] != 0x4a) return 6;
         puts("Metal fences: enqueue order, scheduled handlers, GPU copy, callback completion and cross-thread waiter verified");
+
+        // MTLFence between two passes of one buffer, with encoder execution
+        // status requested: the second pass sees the first one's writes.
+        // VectorKit asks this although the iOS SDK headers do not declare it.
+        SEL archives = NSSelectorFromString(@"supportsBinaryArchives");
+        if (![(id)device respondsToSelector:archives] || ((BOOL (*)(id, SEL))objc_msgSend)(device, archives)) return 11;
+        descriptor.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+        id<MTLCommandBuffer> third = [queue commandBufferWithDescriptor:descriptor];
+        if (third.errorOptions != MTLCommandBufferErrorOptionEncoderExecutionStatus) return 12;
+        id<MTLFence> fence = [device newFence];
+        if (!fence || fence.device != device) return 13;
+        fence.label = @"passes";
+        if (![fence.label isEqualToString:@"passes"]) return 14;
+        id<MTLBlitCommandEncoder> producer = [third blitCommandEncoder];
+        [producer fillBuffer:src range:NSMakeRange(0, 32) value:0x5b];
+        [producer updateFence:fence];
+        [producer endEncoding];
+        id<MTLBlitCommandEncoder> consumer = [third blitCommandEncoder];
+        [consumer waitForFence:fence];
+        [consumer copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:32];
+        [consumer endEncoding];
+        [third commit];
+        [third waitUntilCompleted];
+        if (third.status != MTLCommandBufferStatusCompleted || third.error) return 15;
+        for (unsigned i=0; i<32; ++i) if (((uint8_t*)dst.contents)[i] != 0x5b) return 16;
+        puts("Metal MTLFence between passes and encoder execution status verified");
     }
     return 0;
 }

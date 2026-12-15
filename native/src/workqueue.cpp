@@ -8,6 +8,10 @@ namespace ipa {
 namespace {
 // libpthread-519 kern/kern_support.c workq_kevent, WQ_KEVENT_LIST_LEN.
 constexpr int stack_event_slots = 16;
+// pthread_workqueue.c WQ_STALLED_WINDOW_USECS, in 24 MHz counter ticks.
+constexpr uint64_t stalled_window_ticks = 200 * 24;
+// hw.ncpu of the virtual device (bsd.cpp), the pool's ml_wait_max_cpus().
+unsigned workqueue_cpus() { return std::clamp(std::thread::hardware_concurrency(), 1u, 8u); }
 unsigned cooperative_bucket(unsigned tier) {
     // xnu-10002.81.5 pthread_workqueue.c::_wq_bucket folds maintenance
     // and background together. Default through interactive have distinct slots.
@@ -53,24 +57,121 @@ bool Kernel::cooperative_allowed(unsigned tier) const {
     return !cooperative_scheduled_[bucket] || at_or_above < std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
 }
 
+Kernel::Parallelism Kernel::workqueue_parallelism() const {
+    // pthread_workqueue.c _wq_thactive_aggregate_downto_qos: threads that
+    // are running count as active; a thread blocked for less than
+    // WQ_STALLED_WINDOW_USECS (200 us) still counts as busy. The manager
+    // bucket sits above every QoS.
+    Parallelism p;
+    const uint64_t now = Cpu::counter_ticks();
+    for (const auto* t : workqueue_running_) {
+        if (t->in_kernel.load(std::memory_order_relaxed)) {
+            const uint64_t until = t->kernel_entered_at.load(std::memory_order_relaxed) + stalled_window_ticks;
+            if (until <= now) continue; // blocked
+            if (!p.stalled_until || until < p.stalled_until) p.stalled_until = until;
+        }
+        const unsigned tier = t->bound_bucket == 7 ? 7 : std::min(qos_class(t->pthread_priority), 6u);
+        ++p.at_or_above[tier];
+    }
+    for (int tier = 6; tier >= 0; --tier) p.at_or_above[tier] += p.at_or_above[tier + 1];
+    return p;
+}
+
+unsigned Kernel::constrained_allowance(unsigned tier, const Parallelism& p) const {
+    // pthread_workqueue.c workq_constrained_allowance:
+    // wq_max_constrained_threads = WORKQUEUE_CONSTRAINED_FACTOR (5) * ncpu,
+    // and the parallelism of the request's QoS and above stays below ncpu.
+    const unsigned ncpu = workqueue_cpus();
+    const unsigned cap = 5 * ncpu;
+    if (workqueue_constrained_ >= cap) return 0;
+    const unsigned active = p.at_or_above[std::min(tier, 7u)];
+    return active >= ncpu ? 0 : std::min(cap - workqueue_constrained_, ncpu - active);
+}
+
 std::deque<Kernel::WorkRequest>::iterator Kernel::next_workqueue_request() {
-    // pthread_workqueue.c workq_select_threadreq_or_park_and_unlock. The
-    // virtual pool limits constrained parallelism to its logical CPU count.
-    const unsigned limit = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    // pthread_workqueue.c workq_select_threadreq_or_park_and_unlock.
     auto best = workqueue_requests_.end();
+    std::optional<Parallelism> parallelism;
+    bool held = false;
     for (auto it = workqueue_requests_.begin(); it != workqueue_requests_.end(); ++it) {
         if (it->cooperative) {
             if (!cooperative_allowed(qos_class(it->priority))) continue;
-        } else if (!(it->priority & 0x80000000) && it->bucket != 7 && workqueue_constrained_ >= limit) continue;
+        } else if (!(it->priority & 0x80000000) && it->bucket != 7) {
+            if (!parallelism) parallelism = workqueue_parallelism();
+            if (!constrained_allowance(qos_class(it->priority), *parallelism)) { held = true; continue; }
+        }
         if (best == workqueue_requests_.end() || qos_class(it->priority) > qos_class(best->priority)) best = it;
     }
+    // A held request waits for a constrained thread to finish (cv_), for a
+    // busy worker to leave the stalled window (timer) or to enter the kernel.
+    workqueue_held_.store(held, std::memory_order_relaxed);
+    if (held && parallelism->stalled_until) schedule_workqueue_recheck(parallelism->stalled_until);
     return best;
+}
+
+void Kernel::schedule_workqueue_recheck(uint64_t at) {
+    const uint64_t pending = workqueue_recheck_at_.load(std::memory_order_relaxed);
+    if (pending && pending <= at) return;
+    if (!timer_service_.joinable()) {
+        // Without the timer, held requests still run when a constrained
+        // worker returns.
+        try { timer_service_ = std::thread(&Kernel::service_timers, this); }
+        catch (const std::system_error&) { return; }
+    }
+    workqueue_recheck_at_.store(at, std::memory_order_relaxed);
+    timer_cv_.notify_one();
+}
+
+void Kernel::workqueue_worker_blocking(uint64_t entered) {
+    const uint64_t at = entered + stalled_window_ticks;
+    const uint64_t pending = workqueue_recheck_at_.load(std::memory_order_relaxed);
+    if (pending && pending <= at) return; // that recheck reschedules for this worker
+    std::lock_guard lock(mutex_);
+    if (workqueue_held_.load(std::memory_order_relaxed) && !process_.exiting) schedule_workqueue_recheck(at);
+}
+
+void Kernel::recheck_workqueue() {
+    workqueue_recheck_at_.store(0, std::memory_order_relaxed);
+    if (process_.exiting || next_workqueue_request() == workqueue_requests_.end()) return;
+    // workq_schedule_creator: without an idle worker, create one.
+    if (workqueue_busy_ == workqueue_workers_ && workqueue_workers_ < Process::kMaxCpus - 1)
+        add_workqueue_worker(process_);
+    cv_.notify_all();
+}
+
+std::string Kernel::workqueue_summary() {
+    std::lock_guard lock(mutex_);
+    const auto p = workqueue_parallelism();
+    std::string text = "workers=" + std::to_string(workqueue_workers_) + " busy=" + std::to_string(workqueue_busy_) +
+                       " active=" + std::to_string(p.at_or_above[0]) +
+                       " constrained=" + std::to_string(workqueue_constrained_) +
+                       (workqueue_held_.load() ? " held" : "") + " requests:";
+    for (const auto& r : workqueue_requests_) {
+        char item[80];
+        std::snprintf(item, sizeof item, " [pri=%x loop=%llx bucket=%u%s]", r.priority,
+                      (unsigned long long)r.workloop, r.bucket, r.cooperative ? " coop" : "");
+        text += item;
+    }
+    return text;
 }
 
 // xnu-10002.81.5 osfmk/kern/thread_policy.c: calculate_requested_qos_override
 // takes the highest resource tier. thread_policy_update_internal applies it
 // only to a thread that has opted into QoS and clears the relative priority
 // when the effective tier differs from the requested tier.
+bool GuestThread::effective_darwin_bg() const {
+    // xnu-10002.81.5 thread_policy.c thread_policy_update_internal_spinlocked:
+    // DARWIN_BG requested at either level, or an effective QoS of background
+    // or maintenance (tiers 2 and 1). No task here is DARWIN_BG.
+    if (darwin_bg_internal || darwin_bg_external) return true;
+    if (time_constraint) return false;
+    const uint32_t requested = qos_class(pthread_priority);
+    uint32_t tier = requested;
+    if (requested) for (const auto& [_, record] : explicit_qos) tier = std::max(tier, record.tier);
+    if (requested) for (const auto& [_, override_tier] : workloop_qos) tier = std::max(tier, override_tier);
+    if (workqueue_thread) tier = std::max(tier, dispatch_qos_override);
+    return tier == 1 || tier == 2;
+}
 uint32_t GuestThread::effective_priority() const {
     if (time_constraint) return 97; // xnu-10002.81.5 kern/sched.h BASEPRI_RTQUEUES
     const uint32_t requested = qos_class(pthread_priority);
@@ -80,6 +181,11 @@ uint32_t GuestThread::effective_priority() const {
     // pthread_workqueue.c workq_pri_override: a workqueue thread's dispatch
     // override raises its effective bucket.
     if (workqueue_thread) tier = std::max(tier, dispatch_qos_override);
+    // thread_policy.c thread_policy_update_internal_spinlocked: DARWIN_BG
+    // requested at either level implies background QoS or lower, with no
+    // relative priority.
+    const bool darwin_bg = darwin_bg_internal || darwin_bg_external;
+    if (darwin_bg && (tier > 2 || !tier)) return 4; // base[2], THREAD_QOS_BACKGROUND
     // xnu-10002.81.5 kern/thread_policy.c::thread_recompute_priority and
     // thread_qos_scaled_relative_priority. iOS clamps ordinary user tasks
     // to [MAXPRI_THROTTLE, MAXPRI_USER] (kern/sched.h).
@@ -181,7 +287,10 @@ int Kernel::workloop_ctl(Cpu& c) {
         if (workloops_.contains(id)) return 17; // KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST
         auto q = std::make_shared<Kqueue>();
         q->params = Kqueue::Params{flags, pri, pol, percent, refill};
+        const auto* queue = q.get();
         workloops_[id] = std::move(q);
+        trace_workloop_lifecycle(WorkloopTraceKind::create, c.proc.pid, id, queue,
+                                 c.thread.pthread_self(), 0, 0);
         return 0;
     }
     if (cmd == 2) {
@@ -190,7 +299,13 @@ int Kernel::workloop_ctl(Cpu& c) {
         auto& q = *it->second;
         if (!q.params_live()) return 22;
         q.params->released = true;
-        if (q.notes.empty() && !q.bound_thread) workloops_.erase(it);
+        trace_workloop_lifecycle(WorkloopTraceKind::destroy, c.proc.pid, id, &q,
+                                 c.thread.pthread_self(), 0, 0);
+        if (!q.workloop_in_use()) {
+            trace_workloop_lifecycle(WorkloopTraceKind::map_erase, c.proc.pid, id, &q,
+                                     c.thread.pthread_self(), 0, 0);
+            workloops_.erase(it);
+        }
         return 0;
     }
     return 0;
@@ -338,11 +453,15 @@ bool Kernel::add_workqueue_worker(Process& p) {
     const auto size = guard + stack + GuestMemory::page_ceil(offset + pthread_reg.pthread_size);
     const auto base = p.mem.map_anywhere(size, layout::kStackBase, GuestMemory::kPage, GuestMemory::kAddressLimit,
                                          kProtRead | kProtWrite, "workqueue stack");
-    if (!base) return false;
+    if (!base) { worker_error_ = "no address space for a " + std::to_string(size) + "-byte workqueue stack"; return false; }
     const auto low = *base + guard, user = low + stack + offset;
-    if (!p.mem.protect(*base, guard, kProtNone)) { p.mem.unmap(*base, size); return false; }
+    if (!p.mem.protect(*base, guard, kProtNone)) {
+        worker_error_ = "cannot protect the workqueue stack guard";
+        p.mem.unmap(*base, size);
+        return false;
+    }
     auto child = p.attach_pthread(user);
-    if (!child) { p.mem.unmap(*base, size); return false; }
+    if (!child) { worker_error_ = "cannot attach a workqueue pthread"; p.mem.unmap(*base, size); return false; }
     const uint32_t port = thread_port_for(child->pthread_self());
     child->workqueue_thread = true;
     child->tpidrro_el0 = pthread_reg.tsd_offset ? user + pthread_reg.tsd_offset : 0;
@@ -367,8 +486,8 @@ bool Kernel::add_workqueue_worker(Process& p) {
                 // registered trampoline with a freshly initialized register state.
                 const auto [priority, loop_id, bucket, cooperative] = *it;
                 workqueue_requests_.erase(it);
-                if (!workqueue_requests_.empty()) cv_.notify_all(); // the next idle worker
                 ++workqueue_busy_;
+                workqueue_running_.push_back(child.get());
                 child->workqueue_overcommit = (priority & 0x80000000) != 0;
                 child->workqueue_cooperative = cooperative;
                 if (cooperative) ++cooperative_scheduled_[cooperative_bucket(qos_class(priority))];
@@ -388,6 +507,8 @@ bool Kernel::add_workqueue_worker(Process& p) {
                     loop = bucket ? workq_events_ : workloops_.at(loop_id);
                     if (bucket) loop->bound_buckets[bucket] = user;
                     else loop->bound_thread = user;
+                    trace_workloop_lifecycle(WorkloopTraceKind::bind, proc.pid, loop_id,
+                                             loop.get(), child->pthread_self(), bucket, 0);
                     child->bound_bucket = bucket;
                     child->bound_workloop = loop_id;
                     child->bound_event_thread = user;
@@ -400,6 +521,13 @@ bool Kernel::add_workqueue_worker(Process& p) {
                 child->pthread_priority = priority & 0xffffff;
                 child->workqueue_returned = false;
                 child->sigmask = worker_sigmask();
+                if (!workqueue_requests_.empty() && next_workqueue_request() != workqueue_requests_.end()) {
+                    // workq_schedule_creator: the next admissible request
+                    // needs an idle worker; create one if none is parked.
+                    if (workqueue_busy_ == workqueue_workers_ && workqueue_workers_ < Process::kMaxCpus - 1)
+                        add_workqueue_worker(proc);
+                    cv_.notify_all();
+                }
                 lock.unlock();
                 try {
                     while (!child->fault && !proc.exiting) {
@@ -420,6 +548,7 @@ bool Kernel::add_workqueue_worker(Process& p) {
                 }
                 lock.lock();
                 --workqueue_busy_;
+                std::erase(workqueue_running_, child.get());
                 if (cooperative) --cooperative_scheduled_[cooperative_bucket(qos_class(child->pthread_priority))];
                 else if (bucket != 7 && !child->workqueue_overcommit) --workqueue_constrained_;
                 cv_.notify_all();
@@ -434,7 +563,13 @@ bool Kernel::add_workqueue_worker(Process& p) {
                 } else if (loop) {
                     loop->bound_thread = child->bound_workloop = 0;
                     child->bound_event_thread = 0;
-                    if (loop->notes.empty() && !loop->params_live()) workloops_.erase(loop_id);
+                    trace_workloop_lifecycle(WorkloopTraceKind::unbind, proc.pid, loop_id,
+                                             loop.get(), child->pthread_self(), 0, 0);
+                    if (!loop->workloop_in_use()) {
+                        workloops_.erase(loop_id);
+                        trace_workloop_lifecycle(WorkloopTraceKind::map_erase, proc.pid, loop_id,
+                                                 loop.get(), child->pthread_self(), 0, 0);
+                    }
                     else if (!proc.exiting) redrive_workloop(proc, loop_id, *loop);
                 }
                 if (!child->workqueue_returned) break;
@@ -453,7 +588,8 @@ bool Kernel::add_workqueue_worker(Process& p) {
             proc.forget_thread(child->pthread_self());
             GuestThread::current = nullptr;
         }).detach();
-    } catch (const std::system_error&) {
+    } catch (const std::system_error& e) {
+        worker_error_ = std::string("host thread creation failed: ") + e.what();
         --workqueue_workers_;
         port_deallocate(task_port_, port);
         // The caller owns the IPC lock. forget_thread now releases the
@@ -534,10 +670,9 @@ bool Kernel::workqueue_call(Cpu& c, int64_t syscall) {
         if (op == 0x30 && count > 1) return reply(45);
         if (op == 0x30 && (priority & 0x80000000)) return reply(22);
         const bool cooperative = op == 0x30;
-        const auto max_cpus = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-        const auto remaining = max_cpus - std::min(workqueue_constrained_, max_cpus);
         const auto limit = (cooperative || (priority & 0x80000000)) ? Process::kMaxCpus - 1 :
-                           std::min<size_t>(Process::kMaxCpus - 1, workqueue_busy_ + remaining);
+            std::min<size_t>(Process::kMaxCpus - 1, workqueue_busy_ +
+                             constrained_allowance(qos_class(priority), workqueue_parallelism()));
         const auto demand = workqueue_busy_ + workqueue_requests_.size() + count;
         if (!cooperative || cooperative_allowed(qos_class(priority))) {
             while (workqueue_workers_ < std::min<size_t>(demand, limit)) {
@@ -547,6 +682,15 @@ bool Kernel::workqueue_call(Cpu& c, int64_t syscall) {
             }
         }
         workqueue_requests_.insert(workqueue_requests_.end(), count, WorkRequest{priority, 0, 0, cooperative});
+        // pthread_workqueue.c workq_reqthreads -> workq_schedule_creator: a
+        // parked worker evaluates the request when woken. Without one, the
+        // creator is started now when the request is admissible, or
+        // workq_schedule_delayed_thread_creation rechecks once the busy
+        // workers leave the stalled window (next_workqueue_request schedules
+        // that and marks the request held for workers entering the kernel).
+        if (workqueue_busy_ == workqueue_workers_ && next_workqueue_request() != workqueue_requests_.end() &&
+            workqueue_workers_ < Process::kMaxCpus - 1)
+            add_workqueue_worker(c.proc);
         cv_.notify_all();
         return reply(0);
     }

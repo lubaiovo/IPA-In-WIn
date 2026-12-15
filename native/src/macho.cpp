@@ -8,7 +8,7 @@ namespace ipa::macho {
 namespace {
 
 template <typename T>
-bool rd(const std::vector<uint8_t>& f, uint64_t off, T& out) {
+bool rd(std::span<const uint8_t> f, uint64_t off, T& out) {
     if (off > f.size() || sizeof(T) > f.size() - off) return false;
     std::memcpy(&out, f.data() + off, sizeof(T));
     return true;
@@ -79,7 +79,7 @@ std::vector<Symbol> Image::symbols() const {
     return out;
 }
 
-ParseResult parse(const std::vector<uint8_t>& f, bool allow_arm64e) {
+ParseResult parse(std::span<const uint8_t> f, bool allow_arm64e, std::optional<uint64_t> slice) {
     ParseResult res;
     uint32_t magic = 0;
     if (!rd(f, 0, magic)) return {std::nullopt, "file too small"};
@@ -111,21 +111,25 @@ ParseResult parse(const std::vector<uint8_t>& f, bool allow_arm64e) {
                 size = be32(s);
             }
             if (cpu != kCpuArm64) continue;
+            if (slice && off != *slice) continue;
             if (sub == kSubArm64E && !allow_arm64e) { saw_arm64e = true; continue; }
             slice_off = off;
             slice_size = size;
             found = true;
             break;
         }
-        if (!found) return {std::nullopt, saw_arm64e ? "only arm64e slice present (PAC not supported yet)" : "no arm64 slice"};
+        if (!found) return {std::nullopt, slice ? "no arm64 slice at the requested offset"
+                                     : saw_arm64e ? "only arm64e slice present (PAC not supported yet)" : "no arm64 slice"};
         if (!rd(f, slice_off, magic)) return {std::nullopt, "bad fat slice"};
+    } else if (slice && *slice != 0) {
+        return {std::nullopt, "thin file has no slice at the requested offset"};
     }
     if (magic != 0xFEEDFACF) return {std::nullopt, "not a 64-bit Mach-O"};
     if (slice_off > f.size() || slice_size > f.size() - slice_off || slice_size < 32)
         return {std::nullopt, "truncated or out-of-range slice"};
 
     Image img;
-    img.file = &f;
+    img.file = f;
     img.slice_off = slice_off;
     img.slice_size = slice_size;
     uint32_t cpu, sub, filetype, ncmds, sizeofcmds, flags;

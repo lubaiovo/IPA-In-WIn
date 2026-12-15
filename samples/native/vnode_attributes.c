@@ -200,6 +200,14 @@ static int same_time(struct timespec a, struct timespec b) {
     return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
 }
 
+// 21D61 APFS stores signed nanoseconds and reads them with signed / and %.
+// These existing fixture dates are in range. A negative second with positive
+// fractional nanoseconds therefore reads back with a negative remainder.
+static struct timespec stored_time(struct timespec time) {
+    int64_t ns = (int64_t)time.tv_sec * 1000000000 + time.tv_nsec;
+    return (struct timespec){ns / 1000000000, ns % 1000000000};
+}
+
 static int fork_sizes(void) {
     char path[] = "/private/var/tmp/vnode-forks.XXXXXX";
     if (!mkdtemp(path)) return 0;
@@ -275,10 +283,10 @@ static int verify_birth_times(const char *phase) {
                 setattrlist(path, &attrs, &date, sizeof date - 1, 0) != -1 || errno != EINVAL ||
                 !has_birth_time(path, before.st_birthtimespec)) return 21;
             if (setattrlist(path, &attrs, &date, sizeof date, 0) || fstat(fd, &after) ||
-                !same_time(after.st_birthtimespec, date) || !same_time(after.st_atimespec, before.st_atimespec) ||
+                !same_time(after.st_birthtimespec, stored_time(date)) || !same_time(after.st_atimespec, before.st_atimespec) ||
                 !same_time(after.st_mtimespec, before.st_mtimespec) || close(fd)) return 22;
         }
-        if (!has_birth_time(path, dates[i]) || (!writing && unlink(path))) return 23;
+        if (!has_birth_time(path, stored_time(dates[i])) || (!writing && unlink(path))) return 23;
     }
     if (writing) {
         // setattrlist does namei first; setattrlist_internal unpacks the
@@ -303,7 +311,7 @@ static int verify_birth_times(const char *phase) {
 }
 
 static struct timespec as_timespec(struct timeval time) {
-    return (struct timespec){time.tv_sec, (long)time.tv_usec * 1000};
+    return stored_time((struct timespec){time.tv_sec, (long)time.tv_usec * 1000});
 }
 
 static int has_file_times(const char *path, const struct timeval times[2]) {
@@ -344,7 +352,10 @@ static int verify_file_times(const char *phase) {
     if (fd < 0 || fstat(fd, &initial) || utimes(path, path_times) || !has_file_times(path, path_times) ||
         close(fd)) return 32;
     fd = open(path, O_RDWR);
-    if (fd < 0 || write(fd, "", 0) || pwrite(fd, "", 0, 0) || !has_file_times(path, path_times)) return 33;
+    // APFS bounds implicit creation time by the unsigned modification stamp.
+    initial.st_birthtimespec = as_timespec(path_times[1]);
+    if (fd < 0 || fstat(fd, &st) || !same_time(st.st_birthtimespec, initial.st_birthtimespec) ||
+        write(fd, "", 0) || pwrite(fd, "", 0, 0) || !has_file_times(path, path_times)) return 33;
     // XNU getutimes uses a single microtime for both values on a NULL request.
     for (int by_fd = 0; by_fd <= 1; ++by_fd) {
         struct timeval before, after;
@@ -375,6 +386,35 @@ static int verify_file_times(const char *phase) {
     if (futimes(fd, fd_times) || close(fd) || !has_file_times(path, fd_times)) return 40;
     puts("path and descriptor times, NULL microtime, error order and content changes verified");
     return 0;
+}
+
+// FSOPT_ATTR_CMN_EXTENDED: ATTR_CMNEXT_LINKID is the file ID on a mount
+// without separate link IDs, REALDEVID the device; no clone ID or extended
+// flags, packed as zeros only with FSOPT_PACK_INVAL_ATTRS.
+static int extended_identity(const char *path, const struct stat *st) {
+    struct attrlist query = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_FILEID | ATTR_CMN_PARENTID,
+        .forkattr = ATTR_CMNEXT_LINKID | ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS};
+    struct __attribute__((packed, aligned(4))) {
+        uint32_t length;
+        attribute_set_t actual;
+        uint64_t file, parent, link;
+        uint32_t device;
+        uint64_t clone, flags;
+    } out;
+    char directory[1024];
+    struct stat holder;
+    snprintf(directory, sizeof directory, "%s", path);
+    *strrchr(directory, '/') = 0;
+    if (stat(directory, &holder)) return 0;
+    for (int invalid = 0; invalid < 2; ++invalid) {
+        memset(&out, 0xa5, sizeof out);
+        const unsigned options = FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW | (invalid ? FSOPT_PACK_INVAL_ATTRS : 0);
+        if (getattrlist(path, &query, &out, sizeof out, options) || out.length != sizeof out ||
+            out.actual.forkattr != (ATTR_CMNEXT_LINKID | ATTR_CMNEXT_REALDEVID) || out.file != (uint64_t)st->st_ino ||
+            out.link != out.file || out.parent != (uint64_t)holder.st_ino || out.device != (uint32_t)st->st_dev) return 0;
+        if (invalid && (out.clone || out.flags)) return 0;
+    }
+    return 1;
 }
 
 int main(int argc, char **argv) {
@@ -433,6 +473,8 @@ int main(int argc, char **argv) {
     puts("data and resource fork sizes and allocations match stat in descriptor and bulk records");
     if (!link_descriptor()) return 12;
     puts("open link identity, intermediate link traversal and invalid descriptor verified");
+    if (!extended_identity(path, &st)) return 19;
+    puts("parent, extended link and device identity verified");
     struct iovec parts[] = {{(void *)"gathered", 8}, {NULL, 0}, {(void *)" output\n", 8}};
     if (writev(STDOUT_FILENO, parts, 3) != 16 ||
         writev(STDOUT_FILENO, parts, 0) != -1 || errno != EINVAL) return 13;

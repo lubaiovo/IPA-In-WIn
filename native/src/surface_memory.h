@@ -42,4 +42,15 @@ bool map_surface_memory(GuestMemory&, uint64_t pixel_size, bool write_combine, S
 bool map_surface_memory(GuestMemory&, const std::shared_ptr<SurfaceStorage>&, SurfaceMemory&);
 bool unmap_surface_memory(GuestMemory&, const SurfaceMemory&);
 
+// A shared section mapped into one task with a native view, for memory a
+// host thread writes while the guest reads it (a driver's shared buffers).
+struct SharedRegion {
+    uint64_t address = 0, size = 0;
+    uint8_t* host = nullptr;
+    std::shared_ptr<SharedAnonymousObject> object;
+};
+// size is rounded up to the section granularity; contents start zeroed.
+bool map_shared_region(GuestMemory&, uint64_t size, const char* tag, SharedRegion&);
+bool unmap_shared_region(GuestMemory&, const SharedRegion&);
+
 } // namespace ipa

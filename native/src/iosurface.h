@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,9 @@ struct IpcDomain;
 struct SurfaceLedger {
     std::array<int64_t, 6> nonvolatile{}, other{};
     uint64_t mapped_pixel_bytes = 0, footprint_bytes = 0;
+    uint64_t task_footprint(uint64_t internal) const {
+        return (internal > mapped_pixel_bytes ? internal - mapped_pixel_bytes : 0) + footprint_bytes;
+    }
 };
 bool surface_ledger(const IpcDomain&, uint32_t pid, SurfaceLedger&);
 void change_surface_use(SurfaceObject&, unsigned category, bool add);
@@ -25,7 +29,7 @@ uint32_t import_surface(Cpu&, Port&, const std::shared_ptr<SurfaceObject>&,
 constexpr size_t surface_reply_size = 0xa68;
 uint32_t create_surface(Cpu&, Port&, IpcDomain&, const std::vector<uint8_t>& request,
                         std::array<uint8_t, surface_reply_size>& output, std::string& missing);
-uint32_t surface_trap(Cpu&, Port&, std::string& missing);
+uint32_t surface_trap(Cpu&, Port&, std::unique_lock<std::mutex>&, std::string& missing);
 uint32_t change_surface_value(Cpu&, Port&, const std::vector<uint8_t>& request,
                            uint32_t& generation, std::string& missing);
 uint32_t copy_surface_values(Cpu&, Port&, const std::vector<uint8_t>& request,

@@ -28,7 +28,8 @@ bool KernelFiles::local_socket_call(Cpu& c, int64_t call, std::unique_lock<std::
         std::array<int32_t,2> fds{-1,-1};
         for (int i=0;i<2;++i) {
             auto file=std::make_shared<OpenFile>(); file->flags=2;
-            file->socket=Socket{1,type,c.proc.audit_token[1],c.proc.audit_token[2]}; file->socket->local=ends[i];
+            file->socket.emplace(1,type,c.proc);
+            file->socket->local=ends[i];
             fds[i]=allocate_fd({file,0});
             if (fds[i]<0) { if (fds[0]>=0) descriptors_.erase(fds[0]); return fail(24); }
         }

@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <array>
+#include <cmath>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -27,6 +29,10 @@
 #include "dynarmic/common/fp/fpsr.h"
 #include "dynarmic/common/fp/info.h"
 #include "dynarmic/common/fp/op.h"
+#include "dynarmic/common/fp/op/FPToFixed.h"
+#include "dynarmic/common/fp/process_exception.h"
+#include "dynarmic/common/fp/process_nan.h"
+#include "dynarmic/common/fp/unpacked.h"
 #include "dynarmic/common/fp/rounding_mode.h"
 #include "dynarmic/common/lut_from_list.h"
 #include "dynarmic/interface/optimization_flags.h"
@@ -1758,6 +1764,489 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     code.lea(code.ABI_PARAM2, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
     code.CallFunction(lut.at(std::make_tuple(fbits, rounding_mode)));
+}
+
+// ipa-runner: FJCVTZS (ARMv8.3 FEAT_JSCVT). Arm ARM pseudocode FPToFixedJS
+// with M=64, N=32: truncate toward zero whatever FPCR.RMode says, keep the
+// low 32 bits of the integer (JavaScript ToInt32), report exactness in Z.
+// arm64e code may use the instruction without querying hw.optional, as
+// JavaScriptCore does under CPU(ARM64E). Returns word | Z << 32.
+static u64 IpaFPDoubleToJSInt32(u64 op, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    const bool sign = (op >> 63) != 0;
+    const u32 exponent = static_cast<u32>(op >> 52) & 0x7ff;
+    const u64 fraction = op & ((u64{1} << 52) - 1);
+    if (exponent == 0x7ff) {
+        // NaN: FPUnpack gives value 0, Invalid Operation, Z clear.
+        // Infinity: the integer is out of range (Invalid Operation) and the
+        // pseudocode forces the result to zero.
+        FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
+        return 0;
+    }
+    if (exponent == 0) {
+        if (fraction == 0)  // +0 sets Z; -0 converts to 0 with Z clear.
+            return sign ? 0 : u64{1} << 32;
+        // Subnormal. With FPCR.FZ FPUnpack flushes it to zero and raises
+        // Input Denormal; the "value == 0 but op<51:0> != 0" and "sign == 1"
+        // tests both clear Z. Without FZ the value lies strictly between -1
+        // and 1, truncates to 0 and is Inexact.
+        FP::FPProcessException(fpcr.FZ() ? FP::FPExc::InputDenorm : FP::FPExc::Inexact, fpcr, fpsr);
+        return 0;
+    }
+    const u64 mantissa = fraction | (u64{1} << 52);
+    const int shift = static_cast<int>(exponent) - 1075;  // value = mantissa * 2^shift
+    u64 magnitude;      // |truncated integer|, exact while it fits 64 bits
+    bool fractional;
+    bool out_of_range;
+    if (shift >= 0) {
+        // mantissa >= 2^52, so every integral value here exceeds int32.
+        magnitude = shift < 64 ? mantissa << shift : 0;  // only bits 31:0 are used
+        fractional = false;
+        out_of_range = true;
+    } else {
+        const int right = -shift;
+        magnitude = right < 64 ? mantissa >> right : 0;
+        fractional = right < 64 ? (mantissa & ((u64{1} << right) - 1)) != 0 : true;
+        out_of_range = magnitude > (sign ? u64{0x80000000} : u64{0x7fffffff});
+    }
+    // RoundDown followed by the increment for a negative inexact value is
+    // truncation toward zero; the result is that integer modulo 2^32.
+    const u32 low = static_cast<u32>(magnitude);
+    const u32 converted = sign ? static_cast<u32>(0u - low) : low;
+    bool z = true;
+    if (out_of_range) {
+        FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
+        z = false;
+    } else if (fractional) {
+        FP::FPProcessException(FP::FPExc::Inexact, fpcr, fpsr);
+        z = false;
+    }
+    return converted | (u64{z} << 32);
+}
+
+void EmitX64::EmitIpaFPDoubleToJSInt32(EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.HostCall(inst, args[0]);
+    code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
+    code.lea(code.ABI_PARAM3, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.CallFunction(&IpaFPDoubleToJSInt32);
+}
+
+// ipa-runner: FEAT_FP16 data processing (ARMv8.2), which arm64e code uses
+// freely (RenderBox, for one). Arm ARM pseudocode, on the host. FPAdd, FPSub
+// and FPMul are FPMulAdd with one exact operand: a + b*1, a + b*(-1) and a*b
+// plus the zero that leaves a zero product its sign (-0, or +0 when rounding
+// toward minus infinity); FPMulAdd rounds once and processes NaNs in operand
+// order, as they do. FPDiv and FPSqrt compute 40 and 20 more bits than a
+// half significand has, with a sticky bit, and round with FPRound.
+namespace {
+
+enum : u8 {
+    kIpaHalfAdd, kIpaHalfSub, kIpaHalfMul, kIpaHalfDiv, kIpaHalfMax, kIpaHalfMin, kIpaHalfMaxNum, kIpaHalfMinNum,
+    kIpaHalfMulX, kIpaHalfAbd, kIpaHalfNMul, kIpaHalfSqrt, kIpaHalfCmEq, kIpaHalfCmGe, kIpaHalfCmGt, kIpaHalfAcGe,
+    kIpaHalfAcGt,
+    // Same-size conversions: 16-bit integer to half, half to 16-bit integer
+    // rounding to nearest even, plus, minus, zero, nearest away.
+    kIpaHalfFromS16, kIpaHalfFromU16,
+    kIpaHalfToS16N, kIpaHalfToS16P, kIpaHalfToS16M, kIpaHalfToS16Z, kIpaHalfToS16A,
+    kIpaHalfToU16N, kIpaHalfToU16P, kIpaHalfToU16M, kIpaHalfToU16Z, kIpaHalfToU16A,
+    // FEAT_FHM FMLAL / FMLSL: single lanes of a plus the half products of b's
+    // lanes 0-3 and 4-7. FEAT_BF16 BFCVT: single lanes of a to BFloat16.
+    kIpaHalfMlal, kIpaHalfMlsl, kIpaBFloatConvert,
+};
+
+// FixedToFP for N = 16: value / 2^fbits, rounded once by FPRound (so FZ16
+// applies, as for the other data processing).
+u16 IpaHalfFromFixed(u64 value, int fbits, bool is_unsigned, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    if (value == 0) return 0;
+    const bool sign = !is_unsigned && static_cast<s64>(value) < 0;
+    u64 magnitude = sign ? 0 - value : value;
+    int exponent = -fbits;
+    if (magnitude >> 63) {  // ToNormalized takes at most 63 bits
+        magnitude = (magnitude >> 1) | (magnitude & 1);
+        exponent += 1;
+    }
+    return FP::FPRound<u16>(FP::ToNormalized(sign, exponent, magnitude), fpcr, fpcr.RMode(), fpsr);
+}
+
+u16 IpaHalfToInt16(u16 a, u8 op, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    static constexpr FP::RoundingMode modes[] = {
+        FP::RoundingMode::ToNearest_TieEven, FP::RoundingMode::TowardsPlusInfinity, FP::RoundingMode::TowardsMinusInfinity,
+        FP::RoundingMode::TowardsZero, FP::RoundingMode::ToNearest_TieAwayFromZero,
+    };
+    const bool is_unsigned = op >= kIpaHalfToU16N;
+    const FP::RoundingMode mode = modes[op - (is_unsigned ? kIpaHalfToU16N : kIpaHalfToS16N)];
+    // FPToFixed rounds first and saturates the integer after: -0.5 to an
+    // unsigned integer is 0 and inexact, not invalid (the library refuses
+    // any negative input for unsigned results). Every finite half fits in
+    // 32 bits, so convert signed there and saturate to 16 bits here.
+    const auto [type, sign, value] = FP::FPUnpack(a, fpcr, fpsr);
+    if (type == FP::FPType::QNaN || type == FP::FPType::SNaN) {
+        FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
+        return 0;
+    }
+    const s64 lo = is_unsigned ? 0 : -32768, hi = is_unsigned ? 65535 : 32767;
+    if (type == FP::FPType::Infinity) {
+        FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
+        return static_cast<u16>(sign ? lo : hi);
+    }
+    FP::FPSR local;
+    const s64 result = static_cast<s32>(FP::FPToFixed<u16>(32, a, 0, false, fpcr, mode, local));
+    if (result < lo || result > hi) {
+        FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
+        return static_cast<u16>(result < lo ? lo : hi);
+    }
+    if (local.IXC()) FP::FPProcessException(FP::FPExc::Inexact, fpcr, fpsr);
+    return static_cast<u16>(result);
+}
+
+double IpaHalfValue(FP::FPType type, bool sign, const FP::FPUnpacked& value) {
+    if (type == FP::FPType::Infinity) return sign ? -HUGE_VAL : HUGE_VAL;
+    if (type == FP::FPType::Zero) return sign ? -0.0 : 0.0;
+    const double magnitude = std::ldexp(static_cast<double>(value.mantissa),
+                                        value.exponent - static_cast<int>(FP::normalized_point_position));
+    return sign ? -magnitude : magnitude;
+}
+
+u16 IpaHalfMulRaw(u16 a, u16 b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    const u16 zero = fpcr.RMode() == FP::RoundingMode::TowardsMinusInfinity ? 0x0000 : 0x8000;
+    return FP::FPMulAdd<u16>(zero, a, b, fpcr, fpsr);
+}
+
+// FPMax / FPMin, with FPMaxNum / FPMinNum first replacing a lone quiet NaN by
+// the infinity that loses.
+u16 IpaHalfMaxMin(u16 a, u16 b, bool max, bool numeric, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    if (numeric) {
+        const auto [t1, s1, v1] = FP::FPUnpack(a, fpcr, fpsr);
+        const auto [t2, s2, v2] = FP::FPUnpack(b, fpcr, fpsr);
+        const bool nan1 = t1 == FP::FPType::QNaN || t1 == FP::FPType::SNaN;
+        const bool nan2 = t2 == FP::FPType::QNaN || t2 == FP::FPType::SNaN;
+        const u16 losing = FP::FPInfo<u16>::Infinity(max);
+        if (t1 == FP::FPType::QNaN && !nan2) a = losing;
+        else if (t2 == FP::FPType::QNaN && !nan1) b = losing;
+    }
+    const auto [t1, s1, v1] = FP::FPUnpack(a, fpcr, fpsr);
+    const auto [t2, s2, v2] = FP::FPUnpack(b, fpcr, fpsr);
+    if (const auto nan = FP::FPProcessNaNs(t1, t2, a, b, fpcr, fpsr)) return *nan;
+    const double x1 = IpaHalfValue(t1, s1, v1), x2 = IpaHalfValue(t2, s2, v2);
+    const bool first = max ? x1 > x2 : x1 < x2;
+    const FP::FPType type = first ? t1 : t2;
+    bool sign = first ? s1 : s2;
+    if (type == FP::FPType::Infinity) return FP::FPInfo<u16>::Infinity(sign);
+    if (type == FP::FPType::Zero) {
+        sign = max ? (s1 && s2) : (s1 || s2);
+        return FP::FPInfo<u16>::Zero(sign);
+    }
+    return FP::FPRound<u16>(first ? v1 : v2, fpcr, fpsr);
+}
+
+// FPCompareEQ / FPCompareGE / FPCompareGT: false on NaN; equality signals only
+// for a signalling NaN, the ordered comparisons for any NaN.
+u16 IpaHalfCompare(u16 a, u16 b, u8 op, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    if (op == kIpaHalfAcGe || op == kIpaHalfAcGt) {
+        a &= 0x7fff;
+        b &= 0x7fff;
+    }
+    const auto [t1, s1, v1] = FP::FPUnpack(a, fpcr, fpsr);
+    const auto [t2, s2, v2] = FP::FPUnpack(b, fpcr, fpsr);
+    const bool nan1 = t1 == FP::FPType::QNaN || t1 == FP::FPType::SNaN;
+    const bool nan2 = t2 == FP::FPType::QNaN || t2 == FP::FPType::SNaN;
+    if (nan1 || nan2) {
+        if (op != kIpaHalfCmEq || t1 == FP::FPType::SNaN || t2 == FP::FPType::SNaN)
+            FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
+        return 0;
+    }
+    const double x1 = IpaHalfValue(t1, s1, v1), x2 = IpaHalfValue(t2, s2, v2);
+    const bool result = op == kIpaHalfCmEq ? x1 == x2 : (op == kIpaHalfCmGe || op == kIpaHalfAcGe) ? x1 >= x2 : x1 > x2;
+    return result ? 0xffff : 0;
+}
+
+u16 IpaHalfDiv(u16 a, u16 b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    const auto [t1, s1, v1] = FP::FPUnpack(a, fpcr, fpsr);
+    const auto [t2, s2, v2] = FP::FPUnpack(b, fpcr, fpsr);
+    if (const auto nan = FP::FPProcessNaNs(t1, t2, a, b, fpcr, fpsr)) return *nan;
+    const bool inf1 = t1 == FP::FPType::Infinity, inf2 = t2 == FP::FPType::Infinity;
+    const bool zero1 = t1 == FP::FPType::Zero, zero2 = t2 == FP::FPType::Zero;
+    if ((inf1 && inf2) || (zero1 && zero2)) {
+        FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
+        return FP::FPInfo<u16>::DefaultNaN();
+    }
+    if (inf1 || zero2) {
+        if (!inf1) FP::FPProcessException(FP::FPExc::DivideByZero, fpcr, fpsr);
+        return FP::FPInfo<u16>::Infinity(s1 != s2);
+    }
+    if (zero1 || inf2) return FP::FPInfo<u16>::Zero(s1 != s2);
+    // Unpacked half significands occupy bits 62..52: n = significand, value = n * 2^(exponent - 10).
+    const u64 n1 = v1.mantissa >> 52, n2 = v2.mantissa >> 52;
+    const u64 q = (n1 << 40) / n2, r = (n1 << 40) % n2;
+    return FP::FPRound<u16>(FP::ToNormalized(s1 != s2, v1.exponent - v2.exponent - 40, q | (r != 0)), fpcr, fpsr);
+}
+
+u16 IpaHalfSqrt(u16 a, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    const auto [type, sign, value] = FP::FPUnpack(a, fpcr, fpsr);
+    if (type == FP::FPType::QNaN || type == FP::FPType::SNaN) return FP::FPProcessNaN(type, a, fpcr, fpsr);
+    if (type == FP::FPType::Zero) return FP::FPInfo<u16>::Zero(sign);
+    if (type == FP::FPType::Infinity && !sign) return FP::FPInfo<u16>::Infinity(false);
+    if (sign) {
+        FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
+        return FP::FPInfo<u16>::DefaultNaN();
+    }
+    u64 n = value.mantissa >> 52;
+    int exponent = value.exponent - 10;  // value = n * 2^exponent
+    if (exponent & 1) {
+        n <<= 1;
+        exponent -= 1;
+    }
+    const u64 radicand = n << 40;  // below 2^52: exact as a double
+    u64 root = static_cast<u64>(std::sqrt(static_cast<double>(radicand)));
+    while (root * root > radicand) --root;
+    while ((root + 1) * (root + 1) <= radicand) ++root;
+    return FP::FPRound<u16>(FP::ToNormalized(false, (exponent - 40) / 2, root | (root * root != radicand)), fpcr, fpsr);
+}
+
+u16 IpaHalfOperation(u8 op, u16 a, u16 b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    switch (op) {
+    case kIpaHalfAdd: return FP::FPMulAdd<u16>(a, b, 0x3c00, fpcr, fpsr);
+    case kIpaHalfSub: return FP::FPMulAdd<u16>(a, b, 0xbc00, fpcr, fpsr);
+    case kIpaHalfMul: return IpaHalfMulRaw(a, b, fpcr, fpsr);
+    case kIpaHalfNMul: return IpaHalfMulRaw(a, b, fpcr, fpsr) ^ 0x8000;
+    case kIpaHalfDiv: return IpaHalfDiv(a, b, fpcr, fpsr);
+    case kIpaHalfSqrt: return IpaHalfSqrt(a, fpcr, fpsr);
+    case kIpaHalfMax: return IpaHalfMaxMin(a, b, true, false, fpcr, fpsr);
+    case kIpaHalfMin: return IpaHalfMaxMin(a, b, false, false, fpcr, fpsr);
+    case kIpaHalfMaxNum: return IpaHalfMaxMin(a, b, true, true, fpcr, fpsr);
+    case kIpaHalfMinNum: return IpaHalfMaxMin(a, b, false, true, fpcr, fpsr);
+    case kIpaHalfAbd: return FP::FPMulAdd<u16>(a, b, 0xbc00, fpcr, fpsr) & 0x7fff;
+    case kIpaHalfMulX: {
+        const auto [t1, s1, v1] = FP::FPUnpack(a, fpcr, fpsr);
+        const auto [t2, s2, v2] = FP::FPUnpack(b, fpcr, fpsr);
+        if (const auto nan = FP::FPProcessNaNs(t1, t2, a, b, fpcr, fpsr)) return *nan;
+        if ((t1 == FP::FPType::Infinity && t2 == FP::FPType::Zero) || (t1 == FP::FPType::Zero && t2 == FP::FPType::Infinity))
+            return static_cast<u16>(0x4000 | (s1 != s2 ? 0x8000 : 0));  // FPTwo
+        return IpaHalfMulRaw(a, b, fpcr, fpsr);
+    }
+    case kIpaHalfCmEq:
+    case kIpaHalfCmGe:
+    case kIpaHalfCmGt:
+    case kIpaHalfAcGe:
+    case kIpaHalfAcGt:
+        return IpaHalfCompare(a, b, op, fpcr, fpsr);
+    case kIpaHalfFromS16: return IpaHalfFromFixed(static_cast<u64>(static_cast<s64>(static_cast<s16>(a))), 0, false, fpcr, fpsr);
+    case kIpaHalfFromU16: return IpaHalfFromFixed(a, 0, true, fpcr, fpsr);
+    default:
+        if (op >= kIpaHalfToS16N && op <= kIpaHalfToU16A) return IpaHalfToInt16(a, op, fpcr, fpsr);
+        break;
+    }
+    UNREACHABLE();
+}
+
+// a | op << 16, b: one operation on two halves.
+u64 IpaHalfScalar(u32 a_op, u32 b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    return IpaHalfOperation(static_cast<u8>(a_op >> 16), static_cast<u16>(a_op), static_cast<u16>(b), fpcr, fpsr);
+}
+
+// Arm ARM Reduce: op(Reduce(lower half), Reduce(upper half)).
+u16 IpaHalfReduce(u8 op, const u16* lanes, size_t count, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    if (count == 1) return lanes[0];
+    const size_t half = count / 2;
+    const u16 lo = IpaHalfReduce(op, lanes, half, fpcr, fpsr);
+    const u16 hi = IpaHalfReduce(op, lanes + half, half, fpcr, fpsr);
+    return IpaHalfOperation(op, lo, hi, fpcr, fpsr);
+}
+
+// Arm ARM FPMulAddH (FMLAL, FMLSL): addend + op1 * op2 for a single addend
+// and half factors, rounded once. FPProcessNaNs3H takes the NaNs in operand
+// order, signalling ones first, widening a half NaN with FPConvertNaN; a quiet
+// NaN addend with infinity times zero still gives the default NaN. The half
+// product is exact in single precision (22 significand bits, exponents
+// -48..32), so the fused result is FPMulAdd on the widened factors. FPUnpack
+// flushes half subnormals with FZ16 (no exception), the addend with FZ.
+u32 IpaHalfWiden(u16 h, FP::FPType type, bool sign) {
+    if (type == FP::FPType::Zero) return sign ? 0x80000000u : 0;
+    if (type == FP::FPType::Infinity) return (sign ? 0x80000000u : 0) | 0x7f800000u;
+    if (type == FP::FPType::QNaN || type == FP::FPType::SNaN)  // FPConvertNaN
+        return (sign ? 0x80000000u : 0) | 0x7f800000u | (static_cast<u32>(h & 0x3ff) << 13);
+    const int exponent = (h >> 10) & 0x1f;
+    u32 fraction = h & 0x3ff;
+    if (exponent != 0) return (sign ? 0x80000000u : 0) | (static_cast<u32>(exponent - 15 + 127) << 23) | (fraction << 13);
+    int e = -14;  // subnormal half: fraction * 2^-24
+    while (!(fraction & 0x400)) {
+        fraction <<= 1;
+        --e;
+    }
+    return (sign ? 0x80000000u : 0) | (static_cast<u32>(e + 127) << 23) | ((fraction & 0x3ff) << 13);
+}
+
+u32 IpaHalfMulAddH(u32 addend, u16 op1, u16 op2, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    const auto [ta, sa, va] = FP::FPUnpack(addend, fpcr, fpsr);
+    const auto [t1, s1, v1] = FP::FPUnpack(op1, fpcr, fpsr);
+    const auto [t2, s2, v2] = FP::FPUnpack(op2, fpcr, fpsr);
+    const u32 w1 = IpaHalfWiden(op1, t1, s1), w2 = IpaHalfWiden(op2, t2, s2);
+    const bool inf_times_zero = (t1 == FP::FPType::Infinity && t2 == FP::FPType::Zero) ||
+                                (t1 == FP::FPType::Zero && t2 == FP::FPType::Infinity);
+    if (ta == FP::FPType::SNaN) return FP::FPProcessNaN(ta, addend, fpcr, fpsr);
+    if (t1 == FP::FPType::SNaN) return FP::FPProcessNaN(t1, w1, fpcr, fpsr);
+    if (t2 == FP::FPType::SNaN) return FP::FPProcessNaN(t2, w2, fpcr, fpsr);
+    if (ta == FP::FPType::QNaN) {
+        if (inf_times_zero) {
+            FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
+            return FP::FPInfo<u32>::DefaultNaN();
+        }
+        return FP::FPProcessNaN(ta, addend, fpcr, fpsr);
+    }
+    if (t1 == FP::FPType::QNaN) return FP::FPProcessNaN(t1, w1, fpcr, fpsr);
+    if (t2 == FP::FPType::QNaN) return FP::FPProcessNaN(t2, w2, fpcr, fpsr);
+    return FP::FPMulAdd<u32>(addend, w1, w2, fpcr, fpsr);
+}
+
+// Arm ARM FPConvertBF (BFCVT, BFCVTN): FPRoundBase with 8 exponent and 7
+// fraction bits, FPCR rounding, FZ and DN; the discarded fraction is the low
+// half of the single, and tininess (before rounding) means a subnormal input.
+u16 IpaBFloatConvert(u32 x, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    const auto [type, sign, value] = FP::FPUnpack(x, fpcr, fpsr);
+    const u16 sign_bit = sign ? 0x8000 : 0;
+    switch (type) {
+    case FP::FPType::SNaN:
+    case FP::FPType::QNaN:
+        return static_cast<u16>(FP::FPProcessNaN(type, x, fpcr, fpsr) >> 16);
+    case FP::FPType::Infinity:
+        return static_cast<u16>(sign_bit | 0x7f80);
+    case FP::FPType::Zero:
+        return sign_bit;  // FPUnpack has already flushed a subnormal input with FZ (IDC)
+    default:
+        break;
+    }
+    u32 kept = x >> 16;
+    const u32 discarded = x & 0xffff;
+    if (((x >> 23) & 0xff) == 0 && discarded != 0) FP::FPProcessException(FP::FPExc::Underflow, fpcr, fpsr);
+    bool round_up = false, overflow_to_inf = false;
+    switch (fpcr.RMode()) {
+    case FP::RoundingMode::ToNearest_TieEven:
+        round_up = discarded > 0x8000 || (discarded == 0x8000 && (kept & 1));
+        overflow_to_inf = true;
+        break;
+    case FP::RoundingMode::TowardsPlusInfinity:
+        round_up = discarded != 0 && !sign;
+        overflow_to_inf = !sign;
+        break;
+    case FP::RoundingMode::TowardsMinusInfinity:
+        round_up = discarded != 0 && sign;
+        overflow_to_inf = sign;
+        break;
+    default:
+        break;
+    }
+    if (round_up) ++kept;  // a carry moves into the exponent, as in FPRoundBase
+    if ((kept & 0x7f80) == 0x7f80) {
+        FP::FPProcessException(FP::FPExc::Overflow, fpcr, fpsr);
+        FP::FPProcessException(FP::FPExc::Inexact, fpcr, fpsr);
+        return static_cast<u16>(sign_bit | (overflow_to_inf ? 0x7f80 : 0x7f7f));
+    }
+    if (discarded != 0) FP::FPProcessException(FP::FPExc::Inexact, fpcr, fpsr);
+    return static_cast<u16>(kept);
+}
+
+// result[0] holds the operation on entry: bits 4..0 the operation, 0x20
+// pairwise over a:b (Vn then Vm), 0x40 a reduction of a, 0x80 eight lanes
+// (four otherwise). Lanes past the count are zero. FMLAL/FMLSL: four single
+// lanes with 0x80, two otherwise. BFCVT: four single lanes to the low four
+// halves with 0x80, one otherwise.
+void IpaHalfVector(std::array<u16, 8>& result, const std::array<u16, 8>& a, const std::array<u16, 8>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    const u8 code = static_cast<u8>(result[0]);
+    const u8 op = code & 0x1f;
+    const size_t lanes = (code & 0x80) ? 8 : 4;
+    std::array<u16, 8> out{};
+    if (op == kIpaHalfMlal || op == kIpaHalfMlsl) {
+        for (size_t i = 0; i < ((code & 0x80) ? 4u : 2u); ++i) {
+            const u32 addend = a[2 * i] | (static_cast<u32>(a[2 * i + 1]) << 16);
+            const u16 op1 = static_cast<u16>(op == kIpaHalfMlsl ? b[i] ^ 0x8000 : b[i]);  // FPNeg
+            const u32 sum = IpaHalfMulAddH(addend, op1, b[4 + i], fpcr, fpsr);
+            out[2 * i] = static_cast<u16>(sum);
+            out[2 * i + 1] = static_cast<u16>(sum >> 16);
+        }
+    } else if (op == kIpaBFloatConvert) {
+        for (size_t i = 0; i < ((code & 0x80) ? 4u : 1u); ++i)
+            out[i] = IpaBFloatConvert(a[2 * i] | (static_cast<u32>(a[2 * i + 1]) << 16), fpcr, fpsr);
+    } else if (code & 0x40) {
+        out[0] = IpaHalfReduce(op, a.data(), lanes, fpcr, fpsr);
+    } else if (code & 0x20) {
+        std::array<u16, 16> pairs{};
+        for (size_t i = 0; i < lanes; ++i) {
+            pairs[i] = a[i];
+            pairs[lanes + i] = b[i];
+        }
+        for (size_t i = 0; i < lanes; ++i) out[i] = IpaHalfOperation(op, pairs[2 * i], pairs[2 * i + 1], fpcr, fpsr);
+    } else {
+        for (size_t i = 0; i < lanes; ++i) out[i] = IpaHalfOperation(op, a[i], b[i], fpcr, fpsr);
+    }
+    result = out;
+}
+
+// SCVTF/UCVTF Hd, Wn/Xn (#fbits).
+u64 IpaFixedToHalf(u64 value, u32 packed, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    return IpaHalfFromFixed(value, static_cast<int>(packed & 0xff), (packed >> 8) & 1, fpcr, fpsr);
+}
+
+}  // namespace
+
+void EmitX64::EmitIpaFPHalf(EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const u8 op = args[2].GetImmediateU8();
+    ctx.reg_alloc.HostCall(inst, args[0], args[1]);
+    code.movzx(code.ABI_PARAM1.cvt32(), code.ABI_PARAM1.cvt16());
+    code.or_(code.ABI_PARAM1.cvt32(), static_cast<u32>(op) << 16);
+    code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
+    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.CallFunction(&IpaHalfScalar);
+}
+
+void EmitX64::EmitIpaFPVectorHalf(EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const u8 op = args[2].GetImmediateU8();
+    const Xbyak::Xmm arg1 = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm arg2 = ctx.reg_alloc.UseXmm(args[1]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    ctx.reg_alloc.EndOfAllocScope();
+    ctx.reg_alloc.HostCall(nullptr);
+    const u32 fpcr = ctx.FPCR().Value();
+#ifdef _WIN32
+    constexpr u32 stack_space = 4 * 16;
+    code.sub(rsp, stack_space + ABI_SHADOW_SPACE);
+    code.lea(code.ABI_PARAM1, ptr[rsp + ABI_SHADOW_SPACE + 1 * 16]);
+    code.lea(code.ABI_PARAM2, ptr[rsp + ABI_SHADOW_SPACE + 2 * 16]);
+    code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE + 3 * 16]);
+    code.mov(code.ABI_PARAM4.cvt32(), fpcr);
+    code.lea(rax, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.mov(qword[rsp + ABI_SHADOW_SPACE + 0], rax);
+#else
+    constexpr u32 stack_space = 3 * 16;
+    code.sub(rsp, stack_space + ABI_SHADOW_SPACE);
+    code.lea(code.ABI_PARAM1, ptr[rsp + ABI_SHADOW_SPACE + 0 * 16]);
+    code.lea(code.ABI_PARAM2, ptr[rsp + ABI_SHADOW_SPACE + 1 * 16]);
+    code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE + 2 * 16]);
+    code.mov(code.ABI_PARAM4.cvt32(), fpcr);
+    code.lea(code.ABI_PARAM5, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+#endif
+    code.movaps(xword[code.ABI_PARAM2], arg1);
+    code.movaps(xword[code.ABI_PARAM3], arg2);
+    code.mov(word[code.ABI_PARAM1], static_cast<u16>(op));
+    code.CallFunction(&IpaHalfVector);
+#ifdef _WIN32
+    code.movaps(result, xword[rsp + ABI_SHADOW_SPACE + 1 * 16]);
+#else
+    code.movaps(result, xword[rsp + ABI_SHADOW_SPACE + 0 * 16]);
+#endif
+    code.add(rsp, stack_space + ABI_SHADOW_SPACE);
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
+void EmitX64::EmitIpaFPFixedToHalf(EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const u32 packed = args[1].GetImmediateU8() | (static_cast<u32>(args[2].GetImmediateU1()) << 8);
+    ctx.reg_alloc.HostCall(inst, args[0]);
+    code.mov(code.ABI_PARAM2.cvt32(), packed);
+    code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
+    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.CallFunction(&IpaFixedToHalf);
 }
 
 void EmitX64::EmitFPDoubleToFixedS16(EmitContext& ctx, IR::Inst* inst) {

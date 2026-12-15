@@ -13,3 +13,4 @@ target_compile_options(IPAStudio PRIVATE /utf-8)
 set_property(SOURCE main.cpp window.cpp library.cpp installation.cpp debug_plugins.cpp uninstall.cpp run_feedback.cpp artwork.cpp theme.cpp widgets.cpp settings.cpp "${ROOT}/tests/studio_uninstall_selftest.cpp" "${ROOT}/tests/studio_debug_selftest.cpp" APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/library.h;${CMAKE_CURRENT_SOURCE_DIR}/window.h;${CMAKE_CURRENT_SOURCE_DIR}/theme.h;${CMAKE_CURRENT_SOURCE_DIR}/widgets.h;${CMAKE_CURRENT_SOURCE_DIR}/hero.h;${CMAKE_CURRENT_SOURCE_DIR}/shelf.h;${ROOT}/native/src/bundle.h")
 target_link_libraries(IPAStudio PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::EntryPointPrivate winsqlite3)
+

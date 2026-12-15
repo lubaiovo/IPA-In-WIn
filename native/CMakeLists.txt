@@ -51,7 +51,11 @@ add_executable(ipa-runner
     src/launchd_domain.cpp
     src/mig.cpp
     src/iosurface.cpp
+    src/device_tree.cpp
     src/surface_memory.cpp
+    src/cf_plist.cpp
+    src/vt_paravirt.cpp
+    src/media_decoder.cpp
     src/bsd.cpp
     src/ulock.cpp
     src/wait_set.cpp
@@ -65,9 +69,12 @@ add_executable(ipa-runner
     src/file_locks.cpp
     src/file_poll.cpp
     src/network_calls.cpp
+    src/socket_attribution.cpp
+    src/multipath.cpp
     src/signals.cpp
     src/process_calls.cpp
     src/network_control.cpp
+    src/route_socket.cpp
     src/local_stream.cpp
     src/local_socket_calls.cpp
     src/dns_service.cpp
@@ -76,6 +83,7 @@ add_executable(ipa-runner
     src/necp_network.cpp
     src/thread_switch.cpp
     src/host_calendar.cpp
+    src/sandbox_user_state.cpp
     src/necp_client.cpp
     src/root_volume.cpp
     src/bridge.cpp
@@ -96,7 +104,7 @@ if (WIN32)
         configure_file("${IPA_DEPS_DIR}/warp-1.0.23/${warp_file}" "WARP/${warp_file}" COPYONLY)
     endforeach()
     target_sources(ipa-runner PRIVATE src/d3d12_sdk.cpp)
-    target_sources(ipa-runner PRIVATE src/render_window.cpp src/vendor_identifier.cpp src/device_identity.cpp src/keychain.cpp src/certificate_trust.cpp src/process_clock.cpp src/task_statistics.cpp src/vm_queries.cpp src/audio_output.cpp)
+    target_sources(ipa-runner PRIVATE src/render_window.cpp src/vendor_identifier.cpp src/device_identity.cpp src/keychain.cpp src/certificate_trust.cpp src/process_clock.cpp src/task_statistics.cpp src/vm_queries.cpp src/audio_output.cpp src/ioaudio2.cpp)
     set(IPA_PVR_DIR "${IPA_DEPS_DIR}/powervr-63f0098")
     set(detex_dir "${IPA_DEPS_DIR}/detex-cab1158")
     add_library(ipa_etc STATIC src/etc.cpp "${detex_dir}/decompress-eac.c" "${detex_dir}/decompress-etc.c" "${detex_dir}/clamp.c")
@@ -118,7 +126,7 @@ if (WIN32)
     target_sources(d3d12-surface-probe PRIVATE src/d3d12_sdk.cpp)
     target_link_libraries(d3d12-surface-probe PRIVATE onecore)
     target_link_libraries(d3d12-surface-probe PRIVATE ipa_d3d12)
-    target_link_libraries(ipa-runner PRIVATE bcrypt crypt32 winsqlite3 onecore ipa_d3d12 dbghelp winmm avrt ole32 ws2_32 iphlpapi dnsapi)
+    target_link_libraries(ipa-runner PRIVATE bcrypt crypt32 winsqlite3 onecore ipa_d3d12 dbghelp winmm avrt ole32 ws2_32 iphlpapi dnsapi mfplat mfuuid)
     add_executable(trust-cache-probe ../samples/host/trust_cache.cpp src/code_signature.cpp src/cms_agility.cpp
                    src/entitlements.cpp src/macho.cpp)
     target_include_directories(trust-cache-probe PRIVATE src "${IPA_BOOST_DIR}")
@@ -146,7 +154,8 @@ if (WIN32)
     target_compile_definitions(surface-cache-probe PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
     target_link_libraries(surface-cache-probe PRIVATE psapi onecore)
     # Precompiled Metal shaders (AIR bitcode) to DXIL.
-    set(air_sources src/air_module.cpp src/air_module.h src/air_stitch.cpp src/air_stitch.h src/air_to_dxil.cpp src/air_to_dxil.h src/dxil_assembler.cpp)
+    set(air_sources src/air_module.cpp src/air_module.h src/air_constants.cpp src/air_constants.h src/air_stitch.cpp src/air_stitch.h
+                    src/air_to_dxil.cpp src/air_to_dxil.h src/dxil_assembler.cpp)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${air_sources})
     set(air_digest "")
     foreach(air_source ${air_sources})
@@ -154,7 +163,7 @@ if (WIN32)
         string(APPEND air_digest "${digest}")
     endforeach()
     string(SHA256 air_digest "${air_digest}")
-    add_library(ipa_air STATIC src/air_module.cpp src/air_stitch.cpp src/air_to_dxil.cpp src/dxil_assembler.cpp src/metallib.cpp)
+    add_library(ipa_air STATIC src/air_module.cpp src/air_constants.cpp src/air_stitch.cpp src/air_to_dxil.cpp src/dxil_assembler.cpp src/metallib.cpp)
     target_include_directories(ipa_air PUBLIC src)
     target_compile_options(ipa_air PUBLIC /W3 /utf-8 /permissive- /Zc:__cplusplus)
     target_compile_definitions(ipa_air PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)

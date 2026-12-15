@@ -163,6 +163,65 @@ uint64_t ProbeThreadControl(void) {
     return !r.error || r.value != 1 ? 12 : 0; // no requested QoS in this bare --call thread
 }
 
+// xnu-10002.81.5 bsd/sys/process_policy.h, process_policy.c handle_cpuuse.
+uint64_t ProbeCpuPolicy(void) {
+    struct { uint32_t action, percent; uint64_t seconds, deadline; } attr = {1,2,3,4};
+    const uint64_t at = (uint64_t)&attr;
+    struct result r = trap(323, 1, 11, 4, 3, at, 0, 0);
+    if (r.error || r.value || attr.action || attr.percent || attr.seconds || attr.deadline) return 1;
+    r = trap(323, 1, 11, 4, 3, 0, 0, 0);
+    if (!r.error || r.value != 14) return 2;
+    r = trap(323, 1, 10, 4, 3, 0, 0, 0);
+    if (!r.error || r.value != 14) return 3;
+    attr.action = 5; attr.percent = 255; attr.deadline = 1;
+    r = trap(323, 1, 10, 4, 3, at, 0, 0); // NOTIFY_EXC takes no deadline
+    if (!r.error || r.value != 45) return 4;
+    attr.action = 2; attr.deadline = 0;
+    r = trap(323, 1, 1, 4, 3, at, 0, 0); // SUSPEND takes no percentage
+    if (!r.error || r.value != 45) return 5;
+    attr.action = 6;
+    r = trap(323, 1, 10, 4, 3, at, 0, 0);
+    if (!r.error || r.value != 22) return 6;
+    r = trap(323, 1, 10, 4, 4, 0, 0, 0); // RUSAGE_DISK
+    if (!r.error || r.value != 45) return 7;
+    r = trap(323, 1, 10, 4, 7, 0, 0, 0);
+    if (!r.error || r.value != 22) return 8;
+    return 0;
+}
+
+uint64_t ProbeProcessPolicy(void) {
+    // xnu-10002.81.5 bsd/kern/process_policy.c (iOS build) and osfmk/kern/
+    // task_policy.c proc_lf_pidbind: scope, action, policy, subtype, attrp,
+    // target pid, target thread ID.
+    int32_t state = 1;
+    const uint64_t at = (uint64_t)&state, tid = trap(372, 0, 0, 0, 0, 0, 0, 0).value;
+    struct result r = trap(323, 3, 1, 5, 3, at, 0, tid); // neither process nor thread scope
+    if (!r.error || r.value != 22) return 1;
+    r = trap(323, 1, 1, 5, 3, at, 0x7ffffff0, tid); // no such process
+    if (!r.error || r.value != 3) return 2;
+    r = trap(323, 1, 1, 5, 0, 0, 0, 0); // PROC_POLICY_APPLIFE_NONE
+    if (r.error || r.value) return 3;
+    r = trap(323, 1, 1, 5, 1, 0, 0, 0); // PROC_POLICY_APPLIFE_STATE is gone
+    if (!r.error || r.value != 45) return 4;
+    r = trap(323, 1, 1, 5, 9, 0, 0, 0);
+    if (!r.error || r.value != 22) return 5;
+    r = trap(323, 1, 1, 5, 3, 0, 0, tid); // the state is copied in first
+    if (!r.error || r.value != 14) return 6;
+    r = trap(323, 1, 2, 5, 3, at, 0, tid); // only PROC_POLICY_ACTION_APPLY binds
+    if (!r.error || r.value != 22) return 7;
+    r = trap(323, 1, 1, 5, 3, at, 0, 1); // no thread of this task has that ID
+    if (!r.error || r.value != 3) return 8;
+    r = trap(323, 1, 1, 5, 3, at, 0, tid);
+    if (r.error || r.value) return 9;
+    r = trap(323, 1, 1, 5, 3, at, 0, tid); // bound already
+    if (!r.error || r.value != 16) return 10;
+    state = 0;
+    r = trap(323, 1, 1, 5, 3, at, 0, tid);
+    if (r.error || r.value) return 11;
+    r = trap(323, 1, 1, 5, 3, at, 0, tid); // clearing an unbound thread succeeds
+    return r.error || r.value ? 12 : 0;
+}
+
 uint64_t ProbeObjcAssist(void) {
     // 21D61 sysent[535]: the calling App is not initproc (bsd_init.c).
     struct result r = trap(535, UINT64_MAX, UINT64_MAX, 0, 0, 0, 0, 0);

@@ -55,7 +55,8 @@ int main(void) {
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
         [enc setRenderPipelineState:pipeline];
         [enc setDepthStencilState:[dev newDepthStencilStateWithDescriptor:dd]];
-        [enc setViewport:(MTLViewport){0,0,8,8,0,1}];
+        MTLViewport viewports[] = {{0,0,8,8,0,1}}; // the array form with its one viewport
+        [enc setViewports:viewports count:1];
         const float vertices[] = {99,99,-1,-1,3,-1,-1,3};
         id<MTLBuffer> vb = [dev newBufferWithBytes:vertices length:sizeof(vertices) options:MTLResourceStorageModeShared];
         [enc setVertexBuffer:vb offset:8 atIndex:2];
@@ -72,7 +73,8 @@ int main(void) {
         z = 0.75f;
         [enc setVertexBytes:&z length:4 atIndex:1];
         [enc setFragmentBytes:tint length:sizeof(tint) atIndex:0];
-        [enc setScissorRect:(MTLScissorRect){2,2,4,4}];
+        MTLScissorRect scissors[] = {{2,2,4,4}};
+        [enc setScissorRects:scissors count:1];
         [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:2];
         z = 0.25f;
         [enc setVertexBytes:&z length:4 atIndex:1];

@@ -14,7 +14,7 @@ int main(void) {
             " return (V){.rgba=camera.color * (float4(a.tint) / 255.0), .p=projection * float4(a.xy * 0.5,0.5,1)}; }"
             "fragment float4 fs(V v [[stage_in]], texture2d<half> image [[texture(0)]]) {"
             " constexpr sampler s(coord::normalized, min_filter::nearest, mag_filter::linear, mip_filter::linear);"
-            " return v.rgba * image.sample(s, float2(0.5)); }";
+            " return v.rgba * float4(image.sample(s, float2(0.5))); }";
         NSError *error = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
         MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];

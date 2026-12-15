@@ -95,13 +95,38 @@ Copy-Item '.build\firmware\21D61\Firmware\087-41301-059.dmg.trustcache' '.build\
 
 应用库启动的运行器会从自身目录发现此文件。命令行也可以使用 `--cryptex-trust-cache` 显式指定。
 
-## 5. 最终目录
+## 5. 设备树（可选）
+
+设备树是 iBoot 交给内核的硬件清单：哪些屏幕、扬声器、传感器，以及它们的参数。运行器拿到它之后，系统库能找到显示和音频硬件的服务。例如：
+- 系统声音能经由扬声器设备送到电脑声卡；
+- AVPlayer 能播放；
+- 系统会按 P3 宽色域屏幕渲染。
+
+没有设备树时，这些硬件服务不存在，部分功能会退化。
+
+设备树就在同一个固件里，是 `Firmware/all_flash/DeviceTree.d84ap.im4p`，用 LZFSE 压缩。项目脚本会按 `BuildManifest.plist` 找到它，解压并校验 SHA-256：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\extract_device_tree.py .build\firmware\iPhone16,2_17.3.1_21D61_Restore.ipsw
+Copy-Item '.build\firmware\21D61\DeviceTree.d84ap' '.build\native\Release\DeviceTree.d84ap'
+```
+
+运行器会从自身目录发现 `DeviceTree.d84ap`，也可以用 `--device-tree` 显式指定。这份设备树属于 iPhone16,2（D84AP），只在屏幕配置为 iPhone Pro Max（430 × 932）时生效；选其他屏幕配置时，运行器旁边的设备树不会加载（显式用 `--device-tree` 指定则报错停下）。脚本也接受单独的 `.im4p` 文件。固件里的设备树是模板：序列号、MAC 地址等位置只是 iBoot 的占位串，不含任何个人设备的数据。
+
+解压后的 SHA-256：
+
+```text
+5db21ffa9d49a70abf09706f12e1dd64cf8eff17df7371431b5a21de28689245
+```
+
+## 6. 最终目录
 
 ```text
 .build/
   native/Release/
     ipa-runner.exe
     cryptex.trustcache
+    DeviceTree.d84ap        （可选，第 5 节）
   native-guest/
     IPAShim.dylib
     SceneHost.app/

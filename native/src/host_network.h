@@ -16,6 +16,8 @@ public:
     void stop();
     void wake();
     std::shared_ptr<HostSocket> open(int domain, int type, int& error);
+    // AF_INET SOCK_DGRAM IPPROTO_ICMP, served by the host's ICMP echo API.
+    std::shared_ptr<HostSocket> open_icmp(int& error);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -31,14 +33,18 @@ public:
         int queued_connections = -1; // only meaningful on a listening socket
         uint64_t read_sequence = 0, write_sequence = 0;
     };
-    State state();
+    State state(int32_t read_target = 1);
+    State observed_state() const; // diagnostics only, never consume pending network events
     int bind(std::span<const uint8_t> address);
     int listen(int backlog);
     std::shared_ptr<HostSocket> accept(std::vector<uint8_t>& address, int& error);
     int connect(std::span<const uint8_t> address);
     int name(bool peer, std::vector<uint8_t>& address);
     int send(std::span<const uint8_t> data, int flags, std::span<const uint8_t> address, size_t& sent);
-    int receive(std::span<uint8_t> data, int flags, std::vector<uint8_t>& address, size_t& received, bool* truncated = nullptr);
+    // `control`, when given, receives the Darwin control messages (cmsghdr
+    // records) of a datagram for the IP_RECVTTL/TOS and IPv6 hop limit/class options set.
+    int receive(std::span<uint8_t> data, int flags, std::vector<uint8_t>& address, size_t& received, bool* truncated = nullptr,
+                std::vector<uint8_t>* control = nullptr);
     int shutdown(int how);
     int option(bool set, int level, int name, int32_t& value);
     int linger(bool set, int32_t& on, int32_t& seconds);

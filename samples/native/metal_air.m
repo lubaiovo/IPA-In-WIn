@@ -59,6 +59,394 @@ static int integer_sampling(void) {
     return 0;
 }
 
+// SIMD-group functions (simd_lanes) over two threadgroups of 46 threads,
+// checked against threadExecutionWidth: a group's last SIMD-group is partial
+// unless the width divides 46. Lanes that would read an inactive lane are
+// undefined in Metal and skipped.
+static int simd_groups(void) {
+    enum { T = 46, N = 2 * T, WORDS = 12 };
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"simd_lanes"] error:&error];
+    if (!pipeline) return fail("SIMD-group pipeline", error);
+    const uint32_t W = (uint32_t)pipeline.threadExecutionWidth;
+    if (!W || W > 128) return printf("SIMD-group width %u\n", W), 1;
+    id<MTLBuffer> output = [dev newBufferWithLength:N * WORDS * 4 options:MTLResourceStorageModeShared];
+    memset(output.contents, 0xff, output.length);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline]; [enc setBuffer:output offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(2,1,1) threadsPerThreadgroup:MTLSizeMake(T,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    const uint32_t *o = output.contents;
+    unsigned checked = 0;
+    for (uint32_t id = 0; id < N; ++id) {
+        const uint32_t local = id % T, lane = local % W, group = local / W, base = id - lane;
+        const uint32_t n = T - group * W < W ? T - group * W : W;
+        uint32_t sum = 0, prefix = 0; float lanes = 0;
+        for (uint32_t k = 0; k < n; ++k) { sum += (base + k) * 7 + 3; lanes += k; if (k < lane) prefix += (base + k) * 7 + 3; }
+        const uint32_t *w = o + id * WORDS, v = id * 7 + 3;
+        uint32_t lanes_bits; memcpy(&lanes_bits, &lanes, 4);
+        int64_t expect[WORDS] = {lane, group, W, (T + W - 1) / W, sum, -1, -1, base * 7 + 3, prefix, (base + n - 1) * 7 + 3, lanes_bits, -1};
+        if (lane + 1 >= W) expect[5] = v; else if (lane + 1 < n) expect[5] = (id + 1) * 7 + 3;
+        if ((lane ^ 1) < n) expect[6] = (base + (lane ^ 1)) * 7 + 3;
+        if (lane >= 2) expect[11] = (id - 2) * 7 + 3;
+        else if (lane + W - 2 < n) expect[11] = (base + lane + W - 2) * 7 + 3 + 1000;
+        for (unsigned k = 0; k < WORDS; ++k) {
+            if (expect[k] < 0) continue;
+            if (w[k] != (uint32_t)expect[k])
+                return printf("SIMD-group thread %u word %u: %u, expected %u (width %u)\n", id, k, w[k], (uint32_t)expect[k], W), 1;
+            ++checked;
+        }
+    }
+    printf("SIMD-groups of %u lanes: %u words equal to the CPU\n", W, checked);
+    return 0;
+}
+
+// pack_float_to_*, inverse hyperbolic functions and structure copies (packs),
+// sixteen threads of twelve words each.
+static uint32_t packed(const float *v, unsigned lanes, int snorm) {
+    const unsigned width = 32 / lanes;
+    const float scale = snorm ? (float)((1u << (width - 1)) - 1) : (float)((1u << width) - 1);
+    uint32_t word = 0;
+    for (unsigned k = 0; k < lanes; ++k) {
+        const float x = fminf(fmaxf(v[k], snorm ? -1.0f : 0.0f), 1.0f);
+        word |= ((uint32_t)(int32_t)rintf(x * scale) & ((1u << width) - 1)) << (k * width);
+    }
+    return word;
+}
+static int packs_and_copies(void) {
+    enum { N = 16, WORDS = 12 };
+    struct blob { uint32_t words[6]; float reals[2]; } blobs[4];
+    for (unsigned b = 0; b < 4; ++b) {
+        for (unsigned k = 0; k < 6; ++k) blobs[b].words[k] = b * 100 + k;
+        blobs[b].reals[0] = b + 0.5f; blobs[b].reals[1] = b + 0.25f;
+    }
+    id<MTLBuffer> input = [dev newBufferWithBytes:blobs length:sizeof(blobs) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output = [dev newBufferWithLength:N * WORDS * 4 options:MTLResourceStorageModeShared];
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"packs"] error:&error];
+    if (!pipeline) return fail("packs pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline]; [enc setBuffer:output offset:0 atIndex:0]; [enc setBuffer:input offset:0 atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(N,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    const uint32_t *o = output.contents;
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint32_t *w = o + i * WORDS;
+        const float x = (float)((int)(i * 37 % 300) - 20) / 255.0f;
+        const float v[4] = {x, x * 0.5f + 0.101f, 1.0f - x, 0.33f};
+        const float s[4] = {v[0] * 2.0f - 1.0f, v[1] * 2.0f - 1.0f, v[2] * 2.0f - 1.0f, v[3] * 2.0f - 1.0f};
+        const struct blob *b = &blobs[i & 3];
+        uint32_t real; memcpy(&real, &b->reals[i & 1], 4);
+        const uint32_t exact[WORDS] = {packed(v, 4, 0), packed(s, 4, 1), packed(v, 2, 0), 0, 0, 0, b->words[(i + 1) % 6],
+                                       b->words[i % 6] + 1000, b->words[(i + 5) % 6], real, b->words[i % 6], i};
+        for (unsigned k = 0; k < WORDS; ++k) {
+            if (k >= 3 && k <= 5) continue;
+            if (w[k] != exact[k]) return printf("packs thread %u word %u: %#x, expected %#x\n", i, k, w[k], exact[k]), 1;
+        }
+        const float h[3] = {asinhf(i * 0.25f - 2.0f), acoshf(i * 0.5f + 1.0f), atanhf(i * 0.11f - 0.9f)};
+        for (unsigned k = 0; k < 3; ++k) {
+            float got; memcpy(&got, &w[3 + k], 4);
+            if (!(fabsf(got - h[k]) <= 1e-4f * fmaxf(1.0f, fabsf(h[k]))))
+                return printf("packs thread %u inverse hyperbolic %u: %g, expected %g\n", i, k, got, h[k]), 1;
+        }
+    }
+    puts("packed, inverse hyperbolic and copied values: 192 words verified");
+    return 0;
+}
+
+// Constexpr samplers written as pointer constants (legacy_samplers), the form
+// of older libraries: pixel coordinates with linear filtering and a gather,
+// repeat addressing, and nearest filtering, on a 4x2 R32Float texture.
+static int legacy_sampling(void) {
+    float texels[8];
+    for (unsigned k = 0; k < 8; ++k) texels[k] = (float)(k * 8);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:4 height:2 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> input = [dev newTextureWithDescriptor:desc];
+    [input replaceRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0 withBytes:texels bytesPerRow:16];
+    id<MTLBuffer> output = [dev newBufferWithLength:3 * 7 * sizeof(float) options:MTLResourceStorageModeShared];
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"legacy_samplers"] error:&error];
+    if (!pipeline) return fail("legacy sampler pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline]; [enc setTexture:input atIndex:0]; [enc setBuffer:output offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(3,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    const float *got = output.contents;
+    for (unsigned i = 0; i < 3; ++i) {
+        // The point (i + 1, 1) is the corner shared by columns i and i + 1 of both rows.
+        // A gather returns the texels at (-,+), (+,+), (+,-), (-,-) of that corner.
+        const float expect[7] = {8*i + 20, 8*(4 + i), 8*(5 + i), 8*(i + 1), 8*i, 8*i, 8*(4 + i)};
+        for (unsigned k = 0; k < 7; ++k)
+            if (got[i*7 + k] != expect[k])
+                return printf("legacy sampler thread %u value %u: %g, expected %g\n", i, k, got[i*7 + k], expect[k]), 1;
+    }
+    puts("constexpr samplers of older libraries: 21 values equal to the CPU");
+    return 0;
+}
+
+// constexpr samplers (constexpr_samplers): a comparison sampler (less, linear,
+// clamp_to_zero) on a 2x1 depth texture of 0.25 and 0.75 against 0.5, and a
+// point sampler on a 2x1 uint texture of 7 and 9, at u 0.25, 0.75 and -0.5;
+// the comparison sampler also samples the depth plainly.
+static int constexpr_samplers(void) {
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:2 height:1 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> depth = [dev newTextureWithDescriptor:desc];
+    MTLTextureDescriptor *idesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:2 height:1 mipmapped:NO];
+    idesc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> integers = [dev newTextureWithDescriptor:idesc];
+    const uint32_t texels[2] = {7, 9};
+    [integers replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:texels bytesPerRow:8];
+    const float depths[2] = {0.25f, 0.75f};
+    id<MTLBuffer> staging = [dev newBufferWithBytes:depths length:sizeof(depths) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [dev newBufferWithLength:9 * sizeof(float) options:MTLResourceStorageModeShared];
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"constexpr_samplers"] error:&error];
+    if (!pipeline) return fail("constexpr sampler pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:8 sourceBytesPerImage:8 sourceSize:MTLSizeMake(2, 1, 1)
+               toTexture:depth destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline];
+    [enc setTexture:depth atIndex:0];
+    [enc setTexture:integers atIndex:1];
+    [enc setBuffer:out offset:0 atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(3,1,1) threadsPerThreadgroup:MTLSizeMake(3,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    const float *got = out.contents;
+    // 0.5 < 0.25 fails, 0.5 < 0.75 passes, 0.5 < 0 (outside, zero) fails;
+    // clamp_to_edge keeps u = -0.5 at the first texel. Plain sampling with the
+    // comparison sampler: linear filtering at texel centres, zero outside.
+    const float expect[9] = {0, 7, 0.25f, 1, 9, 0.75f, 0, 7, 0};
+    for (int k = 0; k < 9; ++k)
+        if (got[k] != expect[k]) return printf("constexpr sampler word %d: %g, expected %g\n", k, got[k], expect[k]), 1;
+    puts("constexpr comparison and integer point samplers: 9 values as expected");
+    return 0;
+}
+
+// A pointer advancing from a computed offset (pointer_walk): thread i writes
+// i * 10 + k to words i * 8 + 1 + k for k up to i & 3.
+static int pointer_walk(void) {
+    id<MTLBuffer> out = [dev newBufferWithLength:64 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    memset(out.contents, 0xee, 64 * sizeof(uint32_t));
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"pointer_walk"] error:&error];
+    if (!pipeline) return fail("pointer walk pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:out offset:0 atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(8,1,1) threadsPerThreadgroup:MTLSizeMake(8,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    const uint32_t *got = out.contents;
+    for (uint32_t w = 0; w < 64; ++w) {
+        const uint32_t i = w / 8, k = w % 8 - 1;
+        const uint32_t expect = w % 8 >= 1 && k <= (i & 3) ? i * 10 + k : 0xeeeeeeeeu;
+        if (got[w] != expect) return printf("pointer walk word %u: %#x, expected %#x\n", w, got[w], expect), 1;
+    }
+    puts("pointer phi from a computed offset: 64 words as expected");
+    return 0;
+}
+
+// Quad reductions in a kernel (quad_lanes): 32 threads, those with id % 8 == 5
+// inactive, which the reductions of their quads leave out.
+static int quad_lanes(void) {
+    id<MTLBuffer> out = [dev newBufferWithLength:64 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    memset(out.contents, 0xee, 64 * sizeof(uint32_t));
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"quad_lanes"] error:&error];
+    if (!pipeline) return fail("quad pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:out offset:0 atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(32,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    const uint32_t *got = out.contents;
+    for (uint32_t id = 0; id < 32; ++id) {
+        uint32_t sum = 0, max_bits;
+        float max = -1;
+        for (uint32_t j = id & ~3u; j < (id & ~3u) + 4; ++j)
+            if (j % 8 != 5) { sum += j * 7 + 3; if ((float)(j % 3) > max) max = (float)(j % 3); }
+        memcpy(&max_bits, &max, 4);
+        const uint32_t expect[2] = {id % 8 == 5 ? 0xeeeeeeeeu : sum, id % 8 == 5 ? 0xeeeeeeeeu : max_bits};
+        if (got[2 * id] != expect[0] || got[2 * id + 1] != expect[1])
+            return printf("quad thread %u: %#x %#x, expected %#x %#x\n", id, got[2 * id], got[2 * id + 1], expect[0], expect[1]), 1;
+    }
+    puts("kernel quad_sum and quad_max over the active threads of each quad");
+    return 0;
+}
+
+// Writes at mipmap levels (mip_writes): an 8x8 R32Float texture with 4 levels;
+// level 1 by a constant, level 2 and level 7 (past the texture) at run time.
+static int mip_writes(void) {
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:8 height:8 mipmapped:YES];
+    desc.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+    id<MTLTexture> image = [dev newTextureWithDescriptor:desc];
+    if (image.mipmapLevelCount != 4) return printf("mip levels %lu\n", (unsigned long)image.mipmapLevelCount), 1;
+    const float zeros[64] = {0};
+    for (NSUInteger level = 0; level < 4; ++level)
+        [image replaceRegion:MTLRegionMake2D(0, 0, 8 >> level, 8 >> level) mipmapLevel:level withBytes:zeros bytesPerRow:(8 >> level) * 4];
+    const uint32_t levels[2] = {2, 7};
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mip_writes"] error:&error];
+    if (!pipeline) return fail("mip write pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline];
+    [enc setTexture:image atIndex:0];
+    [enc setBytes:levels length:sizeof(levels) atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(8,8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    for (NSUInteger level = 0; level < 4; ++level) {
+        const unsigned size = 8 >> level;
+        float got[64];
+        [image getBytes:got bytesPerRow:size * 4 fromRegion:MTLRegionMake2D(0, 0, size, size) mipmapLevel:level];
+        for (unsigned y = 0; y < size; ++y) for (unsigned x = 0; x < size; ++x) {
+            const float expect = level == 1 ? 100.0f + x + 10 * y : level == 2 ? 200.0f + x + 10 * y : 0.0f;
+            if (got[y * size + x] != expect)
+                return printf("mip write level %lu %u,%u: %g, expected %g\n", (unsigned long)level, x, y, got[y * size + x], expect), 1;
+        }
+    }
+    puts("mipmap writes: level 1 by a constant, level 2 at run time, level 7 dropped, levels 0 and 3 untouched");
+    return 0;
+}
+
+// Arrays bound directly (resource_arrays): three 2x1 R32Float textures at
+// texture indices 1-3, sampled at u = 0.375 through samplers 1 (nearest) and 2
+// (linear), the texture chosen by a constant and by the thread; and Metal's
+// extract_bits / insert_bits, including a whole word and no bits.
+static uint32_t field_reference(uint32_t index) {
+    const uint32_t x = 0xF0F0A5C3u, insert = 0x12345678u, offset = index * 5;
+    const uint32_t bits = index == 0 ? 32 : index == 5 ? 0 : index * 3;
+    const uint64_t ones = bits == 32 ? 0xffffffffu : (1ull << bits) - 1, mask = (ones << offset) & 0xffffffffu;
+    const uint32_t field = bits ? (uint32_t)((x >> offset) & ones) : 0;
+    const uint32_t signed_field = bits && (field >> (bits - 1)) & 1 ? (uint32_t)(field | ~ones) : field;
+    const uint32_t inserted = (uint32_t)((x & ~mask) | (((uint64_t)insert << offset) & mask));
+    return field ^ (signed_field * 7u) ^ inserted;
+}
+static int resource_arrays(void) {
+    id<MTLTexture> images[3];
+    for (unsigned k = 0; k < 3; ++k) {
+        const float texels[2] = {10.0f * k + 1, 10.0f * k + 2};
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:2 height:1 mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        images[k] = [dev newTextureWithDescriptor:desc];
+        [images[k] replaceRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0 withBytes:texels bytesPerRow:sizeof(texels)];
+    }
+    MTLSamplerDescriptor *linear = [MTLSamplerDescriptor new];
+    linear.minFilter = linear.magFilter = MTLSamplerMinMagFilterLinear;
+    id<MTLSamplerState> samplers[2] = {[dev newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]], [dev newSamplerStateWithDescriptor:linear]};
+    id<MTLBuffer> output = [dev newBufferWithLength:12 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"resource_arrays"] error:&error];
+    if (!pipeline) return fail("resource array pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:output offset:0 atIndex:0];
+    [enc setTextures:images withRange:NSMakeRange(1, 3)];
+    [enc setSamplerStates:samplers withRange:NSMakeRange(1, 2)];
+    [enc dispatchThreads:MTLSizeMake(6,1,1) threadsPerThreadgroup:MTLSizeMake(6,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    const uint32_t *got = output.contents;
+    for (uint32_t i = 0; i < 6; ++i) {
+        float value;
+        memcpy(&value, &got[2 * i], sizeof(value));
+        const float expect = 21.0f * 1000.0f + 10.0f * (i % 3) + (i & 1 ? 1.25f : 1.0f);
+        if (value != expect) return printf("resource array thread %u: %g, expected %g\n", i, value, expect), 1;
+        if (got[2 * i + 1] != field_reference(i))
+            return printf("bit fields thread %u: %#x, expected %#x\n", i, got[2 * i + 1], field_reference(i)), 1;
+    }
+    puts("resource arrays and bit fields: 12 words equal to the CPU");
+    return 0;
+}
+
+// An argument buffer filled through MTLArgumentEncoder (argument_table): two
+// buffers, an array of two R32Float textures, a sampler and constant data,
+// encoded as the second element of an array of tables, next to a buffer bound
+// directly. The output starts 16 bytes into its buffer.
+static int argument_buffers(void) {
+    id<MTLFunction> function = [lib newFunctionWithName:@"argument_table"];
+    id<MTLArgumentEncoder> encoder = [function newArgumentEncoderWithBufferIndex:0];
+    if (encoder.encodedLength != 48 || encoder.alignment != 8)
+        return printf("argument buffer length %lu alignment %lu\n", (unsigned long)encoder.encodedLength, (unsigned long)encoder.alignment), 1;
+    const float source[4] = {1, 2, 3, 4}, direct[4] = {1000, 2000, 3000, 4000};
+    const float texels[2][4] = {{0.25f, 0.5f, 0.75f, 1}, {1, 2, 3, 4}};
+    id<MTLBuffer> src = [dev newBufferWithBytes:source length:sizeof(source) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> side = [dev newBufferWithBytes:direct length:sizeof(direct) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [dev newBufferWithLength:16 + sizeof(source) options:MTLResourceStorageModeShared];
+    id<MTLTexture> images[2];
+    for (unsigned k = 0; k < 2; ++k) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:4 height:1 mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        images[k] = [dev newTextureWithDescriptor:desc];
+        [images[k] replaceRegion:MTLRegionMake2D(0,0,4,1) mipmapLevel:0 withBytes:texels[k] bytesPerRow:sizeof(texels[k])];
+    }
+    id<MTLSamplerState> nearest = [dev newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    id<MTLBuffer> tables = [dev newBufferWithLength:2 * encoder.encodedLength options:MTLResourceStorageModeShared];
+    [encoder setArgumentBuffer:tables startOffset:0 arrayElement:1];
+    [encoder setBuffer:src offset:0 atIndex:0];
+    [encoder setBuffer:dst offset:16 atIndex:1];
+    [encoder setTextures:images withRange:NSMakeRange(2, 2)];
+    [encoder setSamplerState:nearest atIndex:4];
+    *(float *)[encoder constantDataAtIndex:5] = 0.5f;
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:function error:&error];
+    if (!pipeline) return fail("argument buffer pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:tables offset:encoder.encodedLength atIndex:0];
+    [enc setBuffer:side offset:0 atIndex:1];
+    [enc useResource:src usage:MTLResourceUsageRead];
+    [enc useResource:dst usage:MTLResourceUsageWrite];
+    [enc useResources:images count:2 usage:MTLResourceUsageRead];
+    [enc dispatchThreads:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(4,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    const float *got = (const float *)((const uint8_t *)dst.contents + 16);
+    for (unsigned i = 0; i < 4; ++i) {
+        const float expect = source[i] * 0.5f + texels[0][i] + texels[1][i] * 100.0f + direct[i];
+        if (got[i] != expect) return printf("argument buffer thread %u: %g, expected %g\n", i, got[i], expect), 1;
+    }
+    puts("argument buffer: 2 buffers, 2 textures, a sampler and a constant reached through MTLArgumentEncoder");
+    return 0;
+}
+
+// A texel offset computed in the shader (offset_pixels): texel 1 of a 4x1
+// R32Float texture, shifted by -1..2.
+static int offset_sampling(void) {
+    const float texels[] = {10, 20, 30, 40};
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:4 height:1 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> input = [dev newTextureWithDescriptor:desc];
+    [input replaceRegion:MTLRegionMake2D(0,0,4,1) mipmapLevel:0 withBytes:texels bytesPerRow:sizeof(texels)];
+    id<MTLBuffer> output = [dev newBufferWithLength:sizeof(texels) options:MTLResourceStorageModeShared];
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"offset_pixels"] error:&error];
+    if (!pipeline) return fail("offset sampling pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline]; [enc setTexture:input atIndex:0];
+    [enc setSamplerState:[dev newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]] atIndex:0];
+    [enc setBuffer:output offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    if (memcmp(output.contents, texels, sizeof(texels))) {
+        const float *got = output.contents;
+        return printf("offset sampling %g %g %g %g\n", got[0], got[1], got[2], got[3]), 1;
+    }
+    puts("four texels sampled through offsets computed in the shader");
+    return 0;
+}
+
 static int gradient_sampling(void) {
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:4 height:4 mipmapped:YES];
     desc.usage = MTLTextureUsageShaderRead;
@@ -106,6 +494,17 @@ static int compute(void) {
     [e setBuffer:shared offset:0 atIndex:0];
     [e setBuffer:counters offset:0 atIndex:1];
     [e dispatchThreadgroups:MTLSizeMake(3, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+    // [[threadgroup(n)]] arguments: 16 words and 4 words per group, then 8
+    // and 4 with another group size (another translation).
+    id<MTLBuffer> rings = [dev newBufferWithLength:48 * 4 options:0];
+    [e setComputePipelineState:kernel(@"group_arguments")];
+    [e setBuffer:rings offset:0 atIndex:0];
+    [e setThreadgroupMemoryLength:64 atIndex:0];
+    [e setThreadgroupMemoryLength:16 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+    [e setBufferOffset:32 * 4 atIndex:0];
+    [e setThreadgroupMemoryLength:32 atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
     // Mip level 1 is read, level 0 is sampled between its four middle texels.
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:YES];
     d.usage = MTLTextureUsageShaderRead;
@@ -157,6 +556,14 @@ static int compute(void) {
         if (s[id] != expect) return printf("threadgroup word %u: %08x expected %08x\n", id, s[id], expect), 1;
     }
     if (c[0] != 276 || c[1] != 23) return printf("atomics %u %u\n", c[0], c[1]), 1;
+    // group_arguments: out[id] = ring[(lane + 1) % size] + (bias[lane % 4] << 16),
+    // ring[lane] = id * 3 + 1 within the group, bias[k] = k + 100.
+    const uint32_t *ring = rings.contents;
+    for (uint32_t i = 0; i < 48; ++i) {
+        const uint32_t size = i < 32 ? 16 : 8, id = i < 32 ? i : i - 32, lane = id % size;
+        const uint32_t expect = (id - lane + (lane + 1) % size) * 3 + 1 + ((lane % 4 + 100) << 16);
+        if (ring[i] != expect) return printf("threadgroup argument word %u: %08x expected %08x\n", i, ring[i], expect), 1;
+    }
     [to getBytes:pixels bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
     for (int i = 0; i < 64; ++i) {
         const int x = i % 8, y = i / 8;
@@ -239,6 +646,32 @@ static int point_sprites(void) {
         }
     }
     puts("4x4 and 2x2 point sprites, fragment coordinates and untouched pixels verified");
+    return 0;
+}
+
+// MTLCommandBuffer.h: a command buffer made with retained references keeps the
+// resources it encodes, render pass attachments included, until it completes.
+// The client drops its texture right after encoding a clear into it.
+static int released_target(void) {
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    __weak id<MTLTexture> weak = nil;
+    @autoreleasepool {
+        id<MTLTexture> texture = target(MTLPixelFormatRGBA8Unorm, 4, MTLTextureUsageRenderTarget);
+        weak = texture;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+        pass.colorAttachments[0].texture = texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1);
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[cmd renderCommandEncoderWithDescriptor:pass] endEncoding];
+    }
+    if (!weak) return puts("render target released before its command buffer completed"), 1;
+    uint32_t pixel = 0;
+    [weak getBytes:&pixel bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0]; // still alive, before the clear
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) return puts("command buffer with a released target did not complete"), 1;
+    puts("render target dropped by the client stays alive until its command buffer completes");
     return 0;
 }
 
@@ -344,6 +777,61 @@ static int render(void) {
     return 0;
 }
 
+// Framebuffer fetch in a 4-sample pass: each sample reads its own colour,
+// twice, and the resolve averages equal samples.
+static int multisample_blend(void) {
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"vertex_main"];
+    d.fragmentFunction = [lib newFunctionWithName:@"blend"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d.rasterSampleCount = 4;
+    MTLVertexDescriptor *v = [MTLVertexDescriptor vertexDescriptor];
+    v.attributes[0].format = MTLVertexFormatFloat3;
+    v.attributes[1].format = MTLVertexFormatUChar4Normalized;
+    v.attributes[1].offset = 12;
+    v.layouts[0].stride = 16;
+    d.vertexDescriptor = v;
+    NSError *error = nil;
+    id<MTLRenderPipelineState> blend = [dev newRenderPipelineStateWithDescriptor:d options:0 reflection:nil error:&error];
+    if (!blend) return fail("multisample blend pipeline", error);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+    td.textureType = MTLTextureType2DMultisample;
+    td.sampleCount = 4;
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> samples = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> resolved = target(MTLPixelFormatRGBA8Unorm, 8, MTLTextureUsageRenderTarget);
+    const struct Corner quad[4] = {{-1, -1, 0, 0}, {-1, 1, 0, 0}, {1, -1, 0, 0}, {1, 1, 0, 0}};
+    const float none[4] = {0, 0, 0, 0}, tint[4] = {0.25f, 0, 0.5f, 0}, clear[3] = {0.2f, 0.4f, 0.6f};
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+    pass.colorAttachments[0].texture = samples;
+    pass.colorAttachments[0].resolveTexture = resolved;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(clear[0], clear[1], clear[2], 1);
+    pass.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:blend];
+    [e setVertexBytes:quad length:sizeof(quad) atIndex:0];
+    [e setVertexBytes:none length:sizeof(none) atIndex:2];
+    [e setFragmentBytes:tint length:sizeof(tint) atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) return puts("multisample blend did not complete"), 1;
+    uint32_t pixels[64];
+    [resolved getBytes:pixels bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+    for (int i = 0; i < 64; ++i)
+        for (int k = 0; k < 3; ++k) {
+            const float want = (clear[k] * 0.5f + tint[k]) * 0.5f + tint[k];
+            if (fabsf((pixels[i] >> (8 * k) & 255) - want * 255) > 1.51f)
+                return printf("multisample blend %d,%d: %08x\n", i % 8, i / 8, pixels[i]), 1;
+        }
+    puts("framebuffer fetch of a 4-sample attachment verified");
+    return 0;
+}
 // Relocate a valid test library's bitcode past 4 GiB. No padding is written.
 // Reuse the compute/pixel tests after unlink to exercise deferred shader reads.
 static id<MTLLibrary> largeLibrary(NSData *bytes, NSError **error) {
@@ -379,19 +867,27 @@ int main(int argc, char **argv) {
         if (!lib || ![dev newLibraryWithFile:path error:&error]) return fail("library", error);
         NSData *bytes = [NSData dataWithContentsOfFile:path];
         dispatch_data_t data = dispatch_data_create(bytes.bytes, bytes.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        if ([dev newLibraryWithData:data error:&error].functionNames.count != 12) return fail("library data", error);
+        if ([dev newLibraryWithData:data error:&error].functionNames.count != 23) return fail("library data", error);
         if ([dev newLibraryWithData:dispatch_data_create("MTLBx", 5, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&error] || !error)
             return puts("damaged library accepted"), 1;
         if (argc == 2 && !strcmp(argv[1], "large")) {
             lib = largeLibrary(bytes, &error);
-            if (!lib || lib.functionNames.count != 12) return fail("large file", error);
+            if (!lib || lib.functionNames.count != 23) return fail("large file", error);
         }
         if ([lib newFunctionWithName:@"none"] || [lib newFunctionWithName:@"textured"].functionType != MTLFunctionTypeFragment ||
             [lib newFunctionWithName:@"probe"].functionType != MTLFunctionTypeKernel) return puts("function lookup"), 1;
         if (argc == 2 && !strcmp(argv[1], "points")) return point_sprites();
         if (argc == 2 && !strcmp(argv[1], "gradient")) return gradient_sampling();
-        if (integer_sampling() || gradient_sampling() || compute() || render()) return 1;
-        puts("precompiled library: 5632 kernel words equal to the CPU, 576 pixels verified");
+        if (argc == 2 && !strcmp(argv[1], "arguments")) return argument_buffers();
+        if (argc == 2 && !strcmp(argv[1], "arrays")) return resource_arrays();
+        if (argc == 2 && !strcmp(argv[1], "mips")) return mip_writes();
+        if (argc == 2 && !strcmp(argv[1], "quads")) return quad_lanes();
+        if (argc == 2 && !strcmp(argv[1], "walk")) return pointer_walk();
+        if (argc == 2 && !strcmp(argv[1], "samplers")) return constexpr_samplers();
+        if (argc == 2 && !strcmp(argv[1], "retain")) return released_target();
+        if (argc == 2 && !strcmp(argv[1], "msaa-fetch")) return multisample_blend();
+        if (integer_sampling() || offset_sampling() || argument_buffers() || resource_arrays() || mip_writes() || quad_lanes() || pointer_walk() || constexpr_samplers() || released_target() || legacy_sampling() || packs_and_copies() || simd_groups() || gradient_sampling() || compute() || render() || multisample_blend()) return 1;
+        puts("precompiled library: 5632 kernel words equal to the CPU, 48 threadgroup argument words, 576 pixels verified");
         return 0;
     }
 }

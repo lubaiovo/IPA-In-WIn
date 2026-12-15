@@ -33,6 +33,12 @@ int main(void) {
         td.width = 4; td.height = 2; td.mipmapLevelCount = 1; td.usage = MTLTextureUsageRenderTarget;
         id<MTLTexture> target = [device newTextureWithDescriptor:td];
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        // 21D61 Portrait+0x104d8 stores private filter 2 on both axes.
+        sd.minFilter = sd.magFilter = (MTLSamplerMinMagFilter)2;
+        sd.label = @"private filter";
+        id<MTLSamplerState> stored = [device newSamplerStateWithDescriptor:sd];
+        sd = [MTLSamplerDescriptor new];
+        if (stored.device != device || ![stored.label isEqualToString:@"private filter"]) return 10;
         sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
         sd.mipFilter = MTLSamplerMipFilterNearest;
         sd.maxAnisotropy = 4;

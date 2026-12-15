@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SAMPLES = ROOT / "samples" / "native"
 OUT = ROOT / ".build" / "native-tests"
 def find_theos() -> Path:
-    """Use a configured TheosMake installation without machine-specific paths."""
+    """Use a configured installation, or the last local TheosMake directory."""
     for name in ("THEOS_HOME", "THEOSMAKE_HOME", "THEOS"):
         value = os.environ.get(name)
         if value:
@@ -31,7 +32,16 @@ def find_theos() -> Path:
             if name == "THEOS" and path.name.lower() == "theos":
                 path = path.parent
             return path
-    return Path.home() / "AppData" / "Local" / "TheosMake"
+    # Pick the newest versioned install that has the toolchain; skip the
+    # setup/manager folders and backups such as "TheosMake-0.2.0.replaced-*".
+    local = Path.home() / "AppData" / "Local"
+    versioned = []
+    for path in local.glob("TheosMake*"):
+        match = re.fullmatch(r"TheosMake(?:-(\d+(?:\.\d+)*))?", path.name)
+        if match and (path / "toolchain" / "windows" / "iphone" / "bin").is_dir():
+            version = tuple(int(part) for part in match.group(1).split(".")) if match.group(1) else ()
+            versioned.append((version, path))
+    return max(versioned)[1] if versioned else local / "TheosMake"
 
 
 THEOS = find_theos()
@@ -52,7 +62,8 @@ def run(cmd: list[str]) -> None:
 
 
 def clang(variant: dict, *args: str) -> list[str]:
-    return [str(BIN / "clang.exe"), "-target", variant["target"], "-isysroot", str(SDK), "-fuse-ld=lld",
+    # 保留传入的驱动路径：受限沙箱可能无法规范化用户目录，见 .build/night/run.ps1。
+    return [str(BIN / "clang.exe"), "-no-canonical-prefixes", "-target", variant["target"], "-isysroot", str(SDK), "-fuse-ld=lld",
             "-O2", "-Wall", "-Werror", *args]
 
 

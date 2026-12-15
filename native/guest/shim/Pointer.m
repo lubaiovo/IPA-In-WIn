@@ -39,6 +39,29 @@ static UIApplication *application;
 static CFRunLoopRef fetchLoop;
 static CFRunLoopSourceRef deliverySource;
 static BOOL mainDeliveryPending; // accessed on the fetch loop
+// Set once before the sources are installed; stage calls are otherwise off.
+static uint64_t pointerTraceCapabilities;
+
+static void tracePointer(unsigned stage, uint64_t timestamp, uint32_t phase) {
+    if (pointerTraceCapabilities & IPAPointerTracePackets)
+        ipa_bridge(IPAPointerTraceStage,stage,timestamp,phase);
+}
+void ipa_trace_present(BOOL entering) {
+    tracePointer(entering ? IPAPointerTracePresentEnter : IPAPointerTracePresentExit,0,0);
+}
+uint64_t ipa_trace_present_id(void) {
+    if (!(pointerTraceCapabilities & IPAPointerTracePresents)) return 0;
+    // present runs on the main run loop. A local ID also keeps nested calls
+    // distinct without consulting the clock or changing the ring schema.
+    static uint64_t nextPresentID;
+    if (!++nextPresentID) ++nextPresentID;
+    return nextPresentID;
+}
+void ipa_trace_present_stage(unsigned stage, uint64_t presentID, unsigned outcome) {
+    if ((pointerTraceCapabilities & IPAPointerTracePresents) && presentID &&
+        stage >= IPAPointerTraceFrameEnter && stage <= IPAPointerTraceDirectPublishExit)
+        ipa_bridge(IPAPointerTraceStage,stage,presentID,outcome);
+}
 typedef struct {
     unsigned context;
     BOOL affine;
@@ -92,7 +115,9 @@ static void enqueue(IPAPointerEvent packet, unsigned context, CGPoint point) {
         setField(hand,(11u << 16) + 25,1); // DigitizerIsDisplayIntegrated
         appendEvent(hand,finger,0);
         setContext(hand,context,0,0,NULL,0,0);
+        tracePointer(IPAPointerTraceHidEnter,packet.timestamp,packet.phase);
         [application _enqueueHIDEvent:hand];
+        tracePointer(IPAPointerTraceHidReturn,packet.timestamp,packet.phase);
     }
     if (finger) CFRelease(finger);
     if (hand) CFRelease(hand);
@@ -104,6 +129,7 @@ static void wakeInput(void) {
 }
 
 static void deliverOnMain(IPAPointerEvent packet) {
+    tracePointer(IPAPointerTraceMainEnter,packet.timestamp,packet.phase);
     UIWindow *base = ipa_base_window();
     CGRect area = base.bounds;
     if (packet.phase == IPAPointerDown) {
@@ -122,9 +148,13 @@ static void deliverOnMain(IPAPointerEvent packet) {
     CGPoint point = context ? contextPoint(target,base,area,packet.x,packet.y) : CGPointZero;
     if (packet.phase == IPAPointerUp || packet.phase == IPAPointerCancel) contactWindow = nil;
     updateGeometry();
+    tracePointer(IPAPointerTraceMainConverted,packet.timestamp,packet.phase);
+    tracePointer(IPAPointerTraceFetchScheduled,packet.timestamp,packet.phase);
     CFRunLoopPerformBlock(fetchLoop,kCFRunLoopCommonModes,^{
+        tracePointer(IPAPointerTraceFetchEnter,packet.timestamp,packet.phase);
         enqueue(packet,context,point);
         mainDeliveryPending = NO;
+        tracePointer(IPAPointerTracePendingCleared,packet.timestamp,packet.phase);
         wakeInput();
     });
     CFRunLoopWakeUp(fetchLoop);
@@ -133,13 +163,23 @@ static void deliverOnMain(IPAPointerEvent packet) {
 // Submit one HID sample per iteration of UIKit's fetch loop. Serialize the
 // contact boundaries with main-thread hit tests and non-affine conversions.
 static void deliverNextPointer(void *info) {
+    tracePointer(IPAPointerTraceDeliveryEnter,0,0);
     IPAPointerEvent packet;
-    if (mainDeliveryPending || !ipa_bridge(IPAPointerNext,(uintptr_t)&packet,sizeof packet,0)) return;
+    if (mainDeliveryPending) {
+        tracePointer(IPAPointerTracePending,0,0);
+        return;
+    }
+    if (!ipa_bridge(IPAPointerNext,(uintptr_t)&packet,sizeof packet,0)) {
+        tracePointer(IPAPointerTraceEmpty,0,0);
+        return;
+    }
+    tracePointer(IPAPointerTraceDequeued,packet.timestamp,packet.phase);
     pthread_mutex_lock(&geometryLock);
     PointerGeometry g = geometry;
     pthread_mutex_unlock(&geometryLock);
     if (packet.phase != IPAPointerMove || !g.affine) {
         mainDeliveryPending = YES;
+        tracePointer(IPAPointerTraceMainScheduled,packet.timestamp,packet.phase);
         CFRunLoopPerformBlock(CFRunLoopGetMain(),kCFRunLoopCommonModes,^{ deliverOnMain(packet); });
         CFRunLoopWakeUp(CFRunLoopGetMain());
         return;
@@ -151,6 +191,7 @@ static void deliverNextPointer(void *info) {
 }
 
 static void receivePointer(CFMachPortRef port, void *message, CFIndex size, void *info) {
+    tracePointer(IPAPointerTraceReceive,0,0);
     wakeInput();
 }
 
@@ -182,6 +223,7 @@ void ipa_observe_pointer(void) {
         if (!source || !deliverySource || !ipa_bridge(IPAPointerSubscribe,CFMachPortGetPort(port),0,0)) {
             ipa_bridge(2,(uintptr_t)"UIWindow pointer Mach source registration",0,0);
         } else {
+            pointerTraceCapabilities = ipa_bridge(IPAPointerTraceEnabled,0,0,0);
             CFRunLoopAddSource(fetchLoop,deliverySource,kCFRunLoopCommonModes);
             CFRunLoopAddSource(fetchLoop,source,kCFRunLoopCommonModes);
         }

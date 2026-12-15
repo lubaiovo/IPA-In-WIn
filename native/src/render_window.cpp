@@ -3,14 +3,74 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <stdexcept>
 #include <dwmapi.h>
 #include <string>
 #include <utility>
+#include <vector>
+#include <array>
+#include <memory>
 #pragma comment(lib, "dwmapi.lib")
 
 namespace ipa {
+namespace {
+constexpr size_t pointer_stage_capacity = 8192, pointer_stage_window = 4096;
+struct PointerStageRecord {
+    uint64_t seq, tick, packet, pthread, depth;
+    uint32_t pid, version, stage, phase;
+};
+struct PointerStageRing {
+    std::mutex mutex;
+    std::array<PointerStageRecord, pointer_stage_capacity> rows{};
+    uint64_t written = 0;
+};
+PointerStageRing& pointer_stage_ring() { static PointerStageRing ring; return ring; }
+}
+bool pointer_stage_trace_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("IPA_TRACE_POINTER_STAGES");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+void record_pointer_stage(Process& proc, unsigned stage, unsigned long long packet,
+                          unsigned phase, unsigned long long pthread, unsigned long long depth) {
+    if (!pointer_stage_trace_enabled()) return;
+    const auto tick = Cpu::counter_ticks();
+    auto& ring = pointer_stage_ring();
+    std::lock_guard lock(ring.mutex);
+    ring.rows[ring.written % pointer_stage_capacity] = {
+        ring.written, tick, packet, pthread, depth, proc.pid, proc.pid_version, stage, phase};
+    ++ring.written;
+}
+void dump_pointer_stage_trace() {
+    if (!pointer_stage_trace_enabled()) return;
+    auto rows = std::make_unique<std::array<PointerStageRecord, pointer_stage_window>>();
+    uint64_t written;
+    size_t count;
+    {
+        auto& ring = pointer_stage_ring();
+        std::lock_guard lock(ring.mutex);
+        written = ring.written;
+        count = size_t(std::min<uint64_t>(written, pointer_stage_window));
+        for (size_t i = 0; i < count; ++i)
+            (*rows)[i] = ring.rows[(written - count + i) % pointer_stage_capacity];
+    }
+    const auto retained = std::min<uint64_t>(written, pointer_stage_capacity);
+    std::fprintf(stderr, "[pointer-stages] written=%llu capacity=%zu retained=%llu overwritten=%llu window=%zu omitted_retained=%llu ticks_per_second=24000000\n",
+        (unsigned long long)written, pointer_stage_capacity, (unsigned long long)retained,
+        (unsigned long long)(written-retained), count, (unsigned long long)(retained-count));
+    for (size_t i = 0; i < count; ++i) {
+        const auto& r = (*rows)[i];
+        std::fprintf(stderr, "[pointer-stage] seq=%llu tick=%llu pid=%u version=%u pthread=%#llx stage=%u packet=%llu phase=%u depth=%llu\n",
+            (unsigned long long)r.seq, (unsigned long long)r.tick, r.pid, r.version,
+            (unsigned long long)r.pthread, r.stage, (unsigned long long)r.packet,
+            r.phase, (unsigned long long)r.depth);
+    }
+}
 // One Mach wakeup per pending batch. CFRunLoop drains the host queue on the
 // guest main thread; input delivery has no polling or per-frame dependencies.
 bool Kernel::subscribe_pointer(uint32_t name) {
@@ -23,6 +83,7 @@ bool Kernel::subscribe_pointer(uint32_t name) {
 }
 
 void Kernel::post_pointer(const IPAPointerEvent& event) {
+    record_pointer_stage(process_, 100, event.timestamp, event.phase);
     std::lock_guard lock(mutex_);
     auto port = pointer_port_.lock();
     if (!port || !port->active || port->receiver != this || process_.exiting) return;
@@ -36,6 +97,7 @@ void Kernel::post_pointer(const IPAPointerEvent& event) {
         event.phase == IPAPointerMove && pointer_events_.back().phase == IPAPointerMove)
         pointer_events_.back() = event;
     else pointer_events_.push_back(event);
+    record_pointer_stage(process_, 101, event.timestamp, event.phase, 0, pointer_events_.size());
     if (!wake) return;
     // Header-only private bridge message. copy_message supplies the receiver
     // port name and trailer, as for a host calendar notification.
@@ -45,6 +107,7 @@ void Kernel::post_pointer(const IPAPointerEvent& event) {
     std::memcpy(msg.bytes.data(), header, sizeof(header));
     queue_message(*port, std::move(msg));
     if (!notify_event_queues()) process_.record_fault(Fault{"pointer notification could not schedule receiver"});
+    record_pointer_stage(process_, 102, event.timestamp, event.phase, 0, pointer_events_.size());
 }
 
 bool Kernel::next_pointer(IPAPointerEvent& event) {
@@ -52,10 +115,51 @@ bool Kernel::next_pointer(IPAPointerEvent& event) {
     if (pointer_events_.empty()) return false;
     event = pointer_events_.front();
     pointer_events_.pop_front();
+    record_pointer_stage(process_, 103, event.timestamp, event.phase, 0, pointer_events_.size());
     return true;
 }
 
 namespace {
+// Optional UI-thread-only ring. Formatting is deferred until window teardown
+// so tracing does not add synchronous file I/O to the mouse message path.
+struct PointerTraceRecord {
+    uint64_t ticks, packet_ticks, sequence;
+    uintptr_t window, before_capture, after_capture;
+    uint32_t message, phase;
+    uint64_t wparam;
+    int64_t lparam;
+    RECT rect;
+    double x, y;
+    bool before_dragging, after_dragging, sent;
+};
+struct PointerTrace {
+    bool enabled = [] { const char* v = std::getenv("IPA_TRACE_POINTER"); return v && *v == '1'; }();
+    std::vector<PointerTraceRecord> records;
+    uint64_t count = 0;
+    void add(PointerTraceRecord row) {
+        if (!enabled) return;
+        constexpr size_t limit = 512;
+        row.sequence = count++;
+        if (records.size() < limit) records.push_back(row);
+        else records[row.sequence % limit] = row;
+    }
+    void dump() const {
+        if (!enabled) return;
+        std::fprintf(stderr, "[pointer-trace] count=%llu retained=%zu clock=24MHz\n",
+                     (unsigned long long)count, records.size());
+        const uint64_t begin = count - records.size();
+        for (uint64_t i = begin; i < count; ++i) {
+            const auto& r = records[i % records.size()];
+            std::fprintf(stderr, "[pointer-trace] seq=%llu ticks=%llu hwnd=%llx msg=%x wp=%llx lp=%llx capture=%llx/%llx drag=%d/%d rect=%ld,%ld,%ld,%ld xy=%.9g,%.9g sent=%d phase=%u packet=%llu\n",
+                (unsigned long long)r.sequence, (unsigned long long)r.ticks,
+                (unsigned long long)r.window, r.message, (unsigned long long)r.wparam,
+                (unsigned long long)r.lparam, (unsigned long long)r.before_capture,
+                (unsigned long long)r.after_capture, r.before_dragging, r.after_dragging,
+                r.rect.left,r.rect.top,r.rect.right,r.rect.bottom,r.x,r.y,r.sent,r.phase,
+                (unsigned long long)r.packet_ticks);
+        }
+    }
+};
 struct WindowState {
     Process& process;
     std::wstring title;
@@ -65,6 +169,9 @@ struct WindowState {
     double drawable_aspect = 0;
     bool dragging = false;
     double x = 0, y = 0;
+    PointerTrace pointer_trace;
+    uint64_t trace_sends = 0, trace_packet_ticks = 0;
+    uint32_t trace_phase = 0;
     COLORREF back = 0, ink = 0; // of the title bar
     HICON icon = nullptr;
     LRESULT hover = HTNOWHERE, pressed = HTNOWHERE; // a button of the title bar
@@ -72,7 +179,46 @@ struct WindowState {
         return double(process.opts.display.width_points) / process.opts.display.height_points;
     }
     void send(uint32_t phase) {
-        process.kernel.post_pointer({x, y, Cpu::counter_ticks(), phase, 0});
+        const auto ticks = Cpu::counter_ticks();
+        if (pointer_trace.enabled) {
+            ++trace_sends;
+            trace_packet_ticks = ticks;
+            trace_phase = phase;
+        }
+        process.kernel.post_pointer({x, y, ticks, phase, 0});
+    }
+};
+
+struct PointerTraceScope {
+    WindowState* state = nullptr;
+    PointerTraceRecord row{};
+    uint64_t sends = 0;
+    PointerTraceScope(WindowState* s, HWND window, UINT message, WPARAM wp, LPARAM lp) {
+        if (!s || !s->pointer_trace.enabled ||
+            (message != WM_LBUTTONDOWN && message != WM_LBUTTONUP && message != WM_MOUSEMOVE &&
+             message != WM_CAPTURECHANGED && message != WM_CANCELMODE && message != WM_SIZE)) return;
+        state = s;
+        row.ticks = Cpu::counter_ticks();
+        row.window = uintptr_t(window);
+        row.message = message;
+        row.wparam = wp;
+        row.lparam = lp;
+        row.before_capture = uintptr_t(GetCapture());
+        row.before_dragging = s->dragging;
+        row.rect = s->viewport;
+        if (window == s->picture) GetClientRect(window, &row.rect);
+        sends = s->trace_sends;
+    }
+    ~PointerTraceScope() {
+        if (!state) return;
+        row.after_capture = uintptr_t(GetCapture());
+        row.after_dragging = state->dragging;
+        row.x = state->x;
+        row.y = state->y;
+        row.sent = state->trace_sends != sends;
+        row.phase = state->trace_phase;
+        row.packet_ticks = state->trace_packet_ticks;
+        state->pointer_trace.add(row);
     }
 };
 
@@ -355,6 +501,7 @@ bool size_to_aspect(HWND window, const WindowState& state, WPARAM edge, RECT& pr
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     auto* state = reinterpret_cast<WindowState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    PointerTraceScope pointer_trace(state, window, message, wparam, lparam);
     if (message == WM_NCCREATE) {
         const auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
@@ -365,6 +512,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     if (state && window == state->picture && message == drawable_size_message) {
         state->drawable_aspect = double(wparam) / double(lparam);
         fit_picture(GetParent(window), *state);
+        return 1;
+    }
+    if (state && window == state->picture && message == pointer_trace_message) {
+        state->pointer_trace.dump();
         return 1;
     }
     if (state && state->picture && window != state->picture && message == WM_SIZING) {
@@ -476,5 +627,13 @@ RenderWindow::~RenderWindow() {
         PostThreadMessageW(thread_id_, WM_QUIT, 0, 0);
         thread_.join();
     }
+}
+void RenderWindow::dump_pointer_trace() {
+    const char* trace = std::getenv("IPA_TRACE_POINTER");
+    if (!trace || *trace != '1') return;
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(handle_, pointer_trace_message, 0, 0,
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &result))
+        std::fprintf(stderr, "[pointer-trace] UI snapshot unavailable error=%lu\n", GetLastError());
 }
 }

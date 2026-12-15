@@ -1,5 +1,15 @@
 #import <Metal/Metal.h>
 #include <stdio.h>
+#include <pthread.h>
+
+@protocol PipelineSpecialization
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values
+                       pipelineLibrary:(id)library error:(NSError **)error;
+@end
+
+@protocol PipelineLibraryDevice
+- (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)error;
+@end
 
 int main(void) {
     @autoreleasepool {
@@ -11,6 +21,10 @@ int main(void) {
         if ([dev newLibraryWithFile:path error:&error] || !error ||
             [dev newLibraryWithFile:path error:NULL]) return 8;
 #pragma clang diagnostic pop
+        error = nil;
+        id<PipelineLibraryDevice> pipelines = (id)dev;
+        if ([pipelines newPipelineLibraryWithFilePath:path error:&error] || !error ||
+            [pipelines newPipelineLibraryWithFilePath:path error:NULL]) return 11;
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
             "struct V { float4 position [[position]]; };\n"
             "struct F { float4 color [[color(0)]]; };\n"
@@ -34,7 +48,10 @@ int main(void) {
             "struct F { float4 c [[color(0)]]; };\nfragment F chosen() { F f; f.c=float4(scale,0,0,1); return f; }";
         lib = [dev newLibraryWithSource:source options:nil error:&error];
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
-        if (!lib || [lib newFunctionWithName:@"chosen"] ||
+        // 21D61 -[_MTLLibrary newFunctionWithNameInternal:] (0x18799d1d4) does not
+        // look at function constants: the unspecialized function exists, and
+        // specializing it without the value it uses fails.
+        if (!lib || ![lib newFunctionWithName:@"chosen"] ||
             [lib newFunctionWithName:@"chosen" constantValues:values error:&error] ||
             error.code != MTLLibraryErrorCompileFailure) return 5;
         uint32_t number = 5;
@@ -43,6 +60,28 @@ int main(void) {
         [values reset];
         [values setConstantValue:&number type:MTLDataTypeUInt atIndex:7];
         if (![lib newFunctionWithName:@"chosen" constantValues:values error:&error]) return 7;
+        id<MTLFunction> chosen = [(id<PipelineSpecialization>)lib newFunctionWithName:@"chosen" constantValues:values
+                                                                     pipelineLibrary:nil error:&error];
+        if (!chosen || ![chosen.name isEqualToString:@"chosen"]) return 12;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        pthread_t caller = pthread_self();
+        __block BOOL valid = NO;
+        NSMutableString *name = [@"chosen" mutableCopy];
+        [lib newFunctionWithName:name constantValues:values completionHandler:^(id<MTLFunction> fn, NSError *err) {
+            valid = !pthread_equal(caller, pthread_self()) && !err && [fn.name isEqualToString:@"chosen"] &&
+                    fn.functionType == MTLFunctionTypeFragment;
+            dispatch_semaphore_signal(done);
+        }];
+        [name setString:@"missing"];
+        [values reset];
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) || !valid) return 9;
+        valid = NO;
+        [lib newFunctionWithName:@"chosen" constantValues:values completionHandler:^(id<MTLFunction> fn, NSError *err) {
+            valid = !fn && [err.domain isEqualToString:MTLLibraryErrorDomain] && err.code == MTLLibraryErrorCompileFailure;
+            dispatch_semaphore_signal(done);
+        }];
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) || !valid) return 10;
+        puts("Metal asynchronous function snapshots and missing constant error verified");
         puts("Metal source library two DXIL stages, macros, name lookup, missing function and compiler NSError verified");
         return 0;
     }

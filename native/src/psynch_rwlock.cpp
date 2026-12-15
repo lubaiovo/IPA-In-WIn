@@ -45,18 +45,16 @@ uint32_t Kernel::RwQueue::grant(uint32_t state) {
 // bsd/pthread/pthread_shims.c forward these five arguments to libpthread-519
 // kern/kern_synch.c __psynch_rw_lock and _psynch_rw_unlock.
 bool Kernel::psynch_rwlock(Cpu& c, int64_t syscall) {
-    const uint64_t address = c.x(0);
     const uint32_t l = uint32_t(c.x(1)), u = uint32_t(c.x(2)), state = uint32_t(c.x(3));
-    if (c.x(4) & 0x10) { // synch_internal.h PTHRW_KERN_PROCESS_SHARED
-        c.fault("psynch rwlock shared VM object lookup is not implemented", c.pc() - 4, address);
-        return true;
-    }
     auto reply = [&](uint32_t value, bool error = false) {
         c.set_x(0, value);
         c.set_pstate(error ? c.pstate() | (1u << 29) : c.pstate() & ~(1u << 29));
         return true;
     };
     std::unique_lock lock(mutex_);
+    // synch_internal.h PTHRW_KERN_PROCESS_SHARED: ksyn_wqfind by VM object.
+    uint64_t address = c.x(0);
+    if ((c.x(4) & 0x10) && !sync_key(c, c.x(0), address)) return reply(22, true);
     // kern_synch.c ksyn_wqrelease / psynch_wq_cleanup keep an idle queue for
     // KSYN_CLEANUP_DEADLINE seconds. Reclaim on kernel entry in this process.
     const auto now = std::chrono::steady_clock::now();

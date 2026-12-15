@@ -37,6 +37,18 @@ FilePage::~FilePage() {
     std::fclose(reinterpret_cast<FILE*>(handle_));
 #endif
 }
+void FilePage::add_view(GuestMemory* memory, uint64_t address) {
+    std::lock_guard lock(views_mutex_);
+    views_.emplace_back(memory, address);
+}
+void FilePage::remove_view(GuestMemory* memory, uint64_t address) {
+    std::lock_guard lock(views_mutex_);
+    std::erase(views_, std::pair(memory, address));
+}
+std::vector<std::pair<GuestMemory*, uint64_t>> FilePage::views() const {
+    std::lock_guard lock(views_mutex_);
+    return views_;
+}
 bool FilePage::attach(uint8_t* address) const {
 #ifdef _WIN32
     return MapViewOfFile3(reinterpret_cast<HANDLE>(handle_), GetCurrentProcess(), address, 0,

@@ -1,6 +1,6 @@
 # 发布声明
 
-IPA Studio 是在 Windows 上研究和实现 iOS 应用运行能力的独立项目。发布内容为作者编写的运行核心、界面、桥接组件、工具、样例源码及相关文档。
+IPA Studio 是我做的独立项目，目标是在 Windows 上运行 iOS 应用。这里发布的是我写的运行核心、界面、桥接组件、工具、样例源码及相关文档。
 
 Apple、iOS、iPhone、iPad、UIKit、Metal 等名称及相关系统软件的权利属于各自权利人。项目与 Apple 没有隶属或合作关系。构建时使用的第三方开源组件保留其原许可证，详见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 

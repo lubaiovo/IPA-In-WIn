@@ -24,6 +24,7 @@ int main(void) {
         __attribute__((objc_precise_lifetime)) id<MTLTexture> texture = [heap newTextureWithDescriptor:desc];
         if (!buffer || !texture || buffer.heap != heap || texture.heap != heap ||
             heap.usedSize != b.size+t.size || [heap newBufferWithLength:heap.size options:opts]) return 3;
+        if (texture.allocatedSize != t.size || buffer.allocatedSize != b.size) return 11;
         uint8_t src[128], dst[128];
         for (unsigned i = 0; i < sizeof src; ++i) src[i] = i*17;
         [texture replaceRegion:MTLRegionMake2D(0,0,8,4) mipmapLevel:0 withBytes:src bytesPerRow:32];

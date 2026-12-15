@@ -132,8 +132,21 @@ static int check_service(void) {
     return 0;
 }
 
-static int check_process_domain(bool large) {
-    int (*routine)(int, xpc_object_t, xpc_object_t *) = dlsym(RTLD_DEFAULT, "_xpc_domain_routine");
+// 21D61 launchd 0x100036a14: check-in flag 0x10 creates an endpoint for the
+// requesting job (as xpc_set_event_stream_handler does). The App's job gets
+// its receive right; a second check-in while it is held is EALREADY.
+static int check_job_endpoint(void) {
+    const char *name = "dev.ipaworkbench.job-endpoint";
+    mach_port_t receive = 0, extra = 0;
+    if (service_request(true, name, 0x10, &receive) || !MACH_PORT_VALID(receive)) return 30;
+    mach_port_type_t type = 0;
+    if (mach_port_type(mach_task_self(), receive, &type) || !(type & MACH_PORT_TYPE_RECEIVE)) return 31;
+    if (service_request(true, name, 0x10, &extra) != EALREADY || extra) return 32;
+    puts("job endpoint check-in receive=1 duplicate=37");
+    return 0;
+}
+
+static int check_process_domain(bool large) {    int (*routine)(int, xpc_object_t, xpc_object_t *) = dlsym(RTLD_DEFAULT, "_xpc_domain_routine");
     if (!routine) return 1;
     xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
     xpc_object_t paths = xpc_dictionary_create(NULL, NULL, 0);
@@ -380,6 +393,7 @@ int main(int argc, char **argv) {
                 return err != ESRCH || MACH_PORT_VALID(port);
             }
             if (!strcmp(argv[1], "check-in")) return check_service();
+            if (!strcmp(argv[1], "job-endpoint")) return check_job_endpoint();
             if (!strcmp(argv[1], "connection-port")) return check_connection_port();
             if (!strcmp(argv[1], "sessions")) return check_sessions(true);
             if (!strcmp(argv[1], "prelogin")) return check_sessions(false);

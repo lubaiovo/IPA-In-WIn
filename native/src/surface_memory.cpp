@@ -170,9 +170,34 @@ bool unmap_surface_memory(GuestMemory& memory, const SurfaceMemory& surface) {
     return success;
 }
 
+bool map_shared_region(GuestMemory& memory, uint64_t size, const char* tag, SharedRegion& output) {
+    uint64_t rounded = 0;
+    if (!round_section(size, rounded) || rounded > GuestMemory::kSectionEnd - GuestMemory::kSectionBase) return false;
+    try {
+        auto object = create_storage(rounded, false, true);
+        if (!object) return false;
+        const auto address = memory.map_section(object->section.get(), rounded, tag, object);
+        if (!address) return false;
+        output.address = *address;
+        output.size = rounded;
+        output.host = static_cast<uint8_t*>(object->host_view.get());
+        output.object = std::move(object);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+bool unmap_shared_region(GuestMemory& memory, const SharedRegion& region) {
+    if (!region.address || !matches_view(memory, region.address, region.size, region.object)) return false;
+    return memory.unmap_section(region.address, region.size);
+}
+
 } // namespace ipa
 #else
 namespace ipa {
+bool map_shared_region(GuestMemory&, uint64_t, const char*, SharedRegion&) { return false; }
+bool unmap_shared_region(GuestMemory&, const SharedRegion&) { return false; }
 bool map_surface_memory(GuestMemory&, uint64_t, bool, SurfaceMemory&) { return false; }
 bool map_surface_memory(GuestMemory&, const std::shared_ptr<SurfaceStorage>&, SurfaceMemory&) { return false; }
 bool unmap_surface_memory(GuestMemory&, const SurfaceMemory&) { return false; }

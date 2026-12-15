@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 #include "cpu.h"
 #include "guest_process.h"
 #include "layout.h"
 #include "iosurface.h"
+#include "vt_paravirt.h"
+#include "ioaudio2.h"
 
 namespace ipa {
 
@@ -34,6 +37,16 @@ const char* port_kind_name(PortKind kind) {
     case PortKind::MemoryEntry: return "memory entry";
     case PortKind::TaskIdentityToken: return "task identity token";
     case PortKind::IOSurfaceSendRight: return "IOSurface send-right identity";
+    case PortKind::IOAccelerator: return "IOAcceleratorES service";
+    case PortKind::VideoToolboxDriver: return "VideoToolbox paravirtualization service";
+    case PortKind::VideoToolboxConnection: return "VideoToolbox paravirtualization connection";
+    case PortKind::IOAudio2Device: return "IOAudio2Device service";
+    case PortKind::IOAudio2Connection: return "IOAudio2Device user client";
+    case PortKind::MobileFramebuffer: return "AppleCLCD2 service";
+    case PortKind::MobileFramebufferConnection: return "IOMobileFramebufferUserClient";
+    case PortKind::WorkInterval: return "work interval";
+    case PortKind::FilePort: return "fileport";
+    case PortKind::RegistryEntry: return "IODeviceTree entry";
     }
     return "unknown";
 }
@@ -101,6 +114,7 @@ enum : uint32_t {
     PORT_RECEIVE = 16, PORT_SEND = 17, PORT_SEND_ONCE = 18,
 };
 constexpr uint32_t MACH_MSGH_BITS_COMPLEX = 0x80000000u;
+constexpr uint32_t MACH_MSG_VM_SPACE = 0x00001000u; // mach/message.h
 
 // mach_port_right_t
 enum : uint32_t { RIGHT_SEND = 0, RIGHT_RECEIVE = 1, RIGHT_SEND_ONCE = 2, RIGHT_PORT_SET = 3, RIGHT_DEAD_NAME = 4 };
@@ -261,7 +275,8 @@ uint32_t PortEntry::right_types() const {
     if (send_once) type |= 1u << 18;
     if (is_pset) type |= 1u << 19;
     if (send_possible && send_possible->notify)
-        type |= 0xc0000000u | (send_possible->armed ? 0 : 0x20000000u);
+        // mach/port.h: DNREQUEST, plus SPREQUEST(_DELAYED) for send-possible.
+        type |= send_possible->dead_name_only ? 0x80000000u : 0xc0000000u | (send_possible->armed ? 0 : 0x20000000u);
     return type;
 }
 
@@ -747,6 +762,8 @@ void Kernel::send_name_notification(const std::shared_ptr<Port>& notify, uint32_
     // xnu-10002.81.5 mach/notify.defs, mach/notify.h: deleted, send-possible
     // and dead-name carry NDR and a port name. The send-once message has no body.
     if (!notify || !notify->active) return;
+    // ipc/ipc_notify.c ipc_notify_send_once_and_unlock drops at ip_full_kernel.
+    if (id == 71 && notify->queue.size() + notify->reserved_slots >= Port::kernel_limit) return;
     MachMessage message;
     message.bytes.resize(id == 71 ? 24 : 36);
     put<uint32_t>(message.bytes, 0, PORT_SEND_ONCE << 8);
@@ -800,6 +817,22 @@ void Kernel::release_send(Port& port) {
         port.active = false;
         return;
     }
+    if (port.kind == PortKind::VideoToolboxConnection) {
+        // IOUserClient::clientDied on the last send right: the driver's
+        // decoders stop. The shared buffers stay mapped until the task exits.
+        if (port.video_toolbox) port.video_toolbox->close();
+        port.io_notification_wake.reset();
+        port.active = false;
+        return;
+    }
+    if (port.kind == PortKind::IOAudio2Connection) {
+        // IOUserClient::clientDied: IO stops and the device can be opened again.
+        if (port.io_audio && !port.io_connection_closed) port.io_audio->close(process_.mem);
+        port.io_connection_closed = true;
+        port.io_notification_wake.reset();
+        port.active = false;
+        return;
+    }
     if (port.kind == PortKind::IOSurfaceSendRight) {
         // IOUserClient.cpp noMoreSendersForObject removes the IOMachPort
         // and releases its unique wrapper, including its automatic use hold.
@@ -818,6 +851,20 @@ void Kernel::release_send(Port& port) {
         // kern/task_ident.c task_id_token_no_senders -> tidt_release:
         // the final named or in-transit send right destroys the token.
         port.task_identity.reset();
+        port.active = false;
+        return;
+    }
+    if (port.kind == PortKind::WorkInterval) {
+        // kern/work_interval.c work_interval_port_no_senders: the port goes
+        // and drops its reference; joined threads keep the interval.
+        port.work_interval.reset();
+        port.active = false;
+        return;
+    }
+    if (port.kind == PortKind::FilePort) {
+        // osfmk/kern/ipc_misc.c fileport_no_senders: fg_drop of the fileglob.
+        KernelFiles::fileport_release(std::move(port.fileport_file), port.fileport_space);
+        port.fileport_space.reset();
         port.active = false;
         return;
     }
@@ -871,14 +918,19 @@ uint32_t Kernel::request_no_senders(Cpu& cpu, uint32_t name, uint32_t sync,
 }
 
 uint32_t Kernel::request_send_possible(uint32_t name, bool immediate, const std::shared_ptr<Port>& notify,
-                                       uint32_t& previous) {
-    // ipc/mach_port.c MACH_NOTIFY_SEND_POSSIBLE -> ipc_right.c ipc_right_request_alloc.
+                                       uint32_t& previous, bool dead_name) {
+    // ipc/mach_port.c MACH_NOTIFY_SEND_POSSIBLE and MACH_NOTIFY_DEAD_NAME ->
+    // ipc_right.c ipc_right_request_alloc. A dead-name request has no
+    // options: it never fires immediately, and on a name that is already
+    // dead it is KERN_INVALID_ARGUMENT (only a send-possible request is
+    // answered with a dead-name notification there).
     previous = 0;
     if (!name || name == UINT32_MAX) return KERN_INVALID_ARGUMENT;
     auto* e = entry(name);
     if (!e) return KERN_INVALID_NAME;
     if (!e->port) return notify ? KERN_INVALID_RIGHT : KERN_SUCCESS;
     auto& target = *e->port;
+    if (!target.active && dead_name) return notify ? KERN_INVALID_ARGUMENT : KERN_SUCCESS;
     if (!target.active) {
         if (notify) {
             if (e->send_refs < 65535) ++e->send_refs;
@@ -891,11 +943,13 @@ uint32_t Kernel::request_send_possible(uint32_t name, bool immediate, const std:
     }
     if (!notify) return KERN_SUCCESS;
     const bool kernel_object = target.kind != PortKind::Receive && target.kind != PortKind::Reply;
-    if (immediate && (e->send_once || kernel_object || target.queue.size()+target.reserved_slots < target.queue_limit)) {
+    if (!dead_name && immediate &&
+        (e->send_once || kernel_object || target.queue.size()+target.reserved_slots < target.queue_limit)) {
         send_name_notification(notify, 66, name);
     } else {
         target.send_possible_requests.remove_if([](const auto& slot) { return slot.expired(); });
-        e->send_possible = std::make_shared<SendPossibleRequest>(SendPossibleRequest{name, notify, immediate});
+        e->send_possible = std::make_shared<SendPossibleRequest>(SendPossibleRequest{name, notify, !dead_name && immediate});
+        e->send_possible->dead_name_only = dead_name;
         target.send_possible_requests.push_back(e->send_possible);
     }
     return KERN_SUCCESS;
@@ -907,7 +961,7 @@ uint64_t Kernel::request_notification(Cpu& cpu) {
     const uint32_t disposition = uint32_t(cpu.x(5));
     if (cpu.x(0) != task_port_ || received_type(disposition) != PORT_SEND_ONCE ||
         !notify || notify == UINT32_MAX) return MACH_SEND_INVALID_DEST;
-    if (id != 69 && id != 66 && id != 70) {
+    if (id != 69 && id != 66 && id != 70 && id != 72) {
         cpu.fault("mach_port_request_notification id " + std::to_string(id) + " is not implemented", cpu.pc() - 4, name);
         return KERN_INVALID_VALUE;
     }
@@ -934,9 +988,10 @@ uint64_t Kernel::request_notification(Cpu& cpu) {
         enqueue(cpu, backup, std::move(unused));
         return error;
     };
-    if (id == 66 || id == 70) {
+    if (id == 66 || id == 70 || id == 72) {
         uint32_t previous = 0;
         auto result = id == 70 ? request_no_senders(cpu, name, uint32_t(cpu.x(3)), backup, previous)
+                    : id == 72 ? request_send_possible(name, false, backup, previous, true)
                                : request_send_possible(name, cpu.x(3) != 0, backup, previous);
         if (result) return fail(result);
         return cpu.proc.mem.store<uint32_t>(cpu.x(6), previous) ? KERN_SUCCESS : 10;
@@ -1098,7 +1153,8 @@ uint64_t Kernel::port_destroy(Cpu& cpu, uint32_t name) {
         const char* unsupported = nullptr;
         switch (right->kind) {
         case PortKind::Receive: case PortKind::Reply: case PortKind::MemoryEntry:
-        case PortKind::TaskIdentityToken: case PortKind::Semaphore: case PortKind::IOSurfaceSendRight: break;
+        case PortKind::TaskIdentityToken: case PortKind::Semaphore: case PortKind::IOSurfaceSendRight:
+        case PortKind::WorkInterval: case PortKind::FilePort: break;
         case PortKind::Task: unsupported = "task control port"; break;
         case PortKind::Host: unsupported = "host port"; break;
         case PortKind::Thread: unsupported = "thread port"; break;
@@ -1110,8 +1166,16 @@ uint64_t Kernel::port_destroy(Cpu& cpu, uint32_t name) {
         case PortKind::IOIterator: unsupported = "IOKit iterator port"; break;
         case PortKind::IOSurfaceRoot: unsupported = "IOSurface root port"; break;
         case PortKind::IOSurfaceConnection: unsupported = "IOSurface connection port"; break;
+        case PortKind::IOAccelerator: unsupported = "IOAcceleratorES service port"; break;
+        case PortKind::VideoToolboxDriver: unsupported = "VideoToolbox paravirtualization service port"; break;
+        case PortKind::VideoToolboxConnection: unsupported = "VideoToolbox paravirtualization connection port"; break;
+        case PortKind::IOAudio2Device: unsupported = "IOAudio2Device service port"; break;
+        case PortKind::IOAudio2Connection: unsupported = "IOAudio2Device user client port"; break;
+        case PortKind::MobileFramebuffer: unsupported = "AppleCLCD2 service port"; break;
+        case PortKind::MobileFramebufferConnection: unsupported = "IOMobileFramebufferUserClient port"; break;
         case PortKind::BackBoardDisplay: unsupported = "BackBoard display port"; break;
         case PortKind::TaskName: unsupported = "task name port"; break;
+        case PortKind::RegistryEntry: unsupported = "IODeviceTree entry port"; break;
         }
         if (unsupported) {
             cpu.fault(std::string("mach_port_destroy ") + unsupported + " is not implemented", cpu.pc() - 4, name);
@@ -1376,6 +1440,14 @@ void Kernel::destroy_message_rights(MachMessage& msg) {
         destroy(msg.service_right);
     for (const auto& right : msg.rights)
         if (msg.bytes[right.offset + 10] == PORT_RECEIVE) destroy(right.port);
+    // ipc_kmsg_clean / ipc_object_destroy(PORT_SEND_ONCE): a destroyed
+    // send-once right sends MACH_NOTIFY_SEND_ONCE to its port
+    // (ipc_notify_send_once), so a client waiting for the reply to a request
+    // that its server never received learns that no reply will come.
+    if (msg.holds_reply_once) send_name_notification(msg.header_reply, 71, 0);
+    msg.holds_reply_once = false;
+    for (const auto& right : msg.rights)
+        if (msg.bytes[right.offset + 10] == PORT_SEND_ONCE) send_name_notification(right.port, 71, 0);
 }
 
 uint64_t Kernel::wait_send_slot(Cpu& cpu, Port& port, std::unique_lock<std::mutex>& lock,
@@ -1413,6 +1485,57 @@ uint32_t Kernel::copyout_send_right(const std::shared_ptr<Port>& port, uint32_t 
         if (e.port == port && (e.receive || e.send_refs)) { set_named_sends(e, e.send_refs + 1); return name; }
     }
     return insert_port(port, false, 1);
+}
+
+uint32_t Kernel::work_interval_port(const std::shared_ptr<WorkInterval>& interval) {
+    // kern_work_interval_create: ipc_kobject_alloc_port(IKOT_WORK_INTERVAL,
+    // MAKE_SEND | NSREQUEST) and ipc_port_copyout_send to the creator.
+    std::lock_guard lock(mutex_);
+    auto port = std::make_shared<Port>();
+    port->kind = PortKind::WorkInterval;
+    port->work_interval = interval;
+    const uint32_t name = copyout_send_right(port, PORT_SEND);
+    return name == UINT32_MAX ? 0 : name;
+}
+
+uint32_t Kernel::fileport_port(std::shared_ptr<void> file, std::shared_ptr<void> space) {
+    // osfmk/kern/ipc_misc.c fileport_alloc: ipc_kobject_alloc_port(
+    // IKOT_FILEPORT, MAKE_SEND | NSREQUEST); sys_fileport_makeport copies the
+    // send right out to the caller.
+    std::lock_guard lock(mutex_);
+    auto port = std::make_shared<Port>();
+    port->kind = PortKind::FilePort;
+    port->fileport_file = std::move(file);
+    port->fileport_space = std::move(space);
+    const uint32_t name = copyout_send_right(port, PORT_SEND);
+    return name == UINT32_MAX ? 0 : name;
+}
+
+bool Kernel::fileport_from_port(uint32_t name, std::shared_ptr<void>& file, std::shared_ptr<void>& space) {
+    // sys_fileport_makefd: ipc_object_copyin(COPY_SEND), then
+    // fileport_port_to_fileglob; anything else is EINVAL.
+    if (!name || name == UINT32_MAX) return false;
+    std::lock_guard lock(mutex_);
+    const auto* e = entry(name);
+    if (!e || e->is_pset || !e->send_refs || !e->port || !e->port->active ||
+        e->port->kind != PortKind::FilePort || !e->port->fileport_file) return false;
+    file = e->port->fileport_file;
+    space = e->port->fileport_space;
+    return true;
+}
+
+int Kernel::work_interval_from_port(uint32_t name, std::shared_ptr<WorkInterval>& interval) {
+    // kern/work_interval.c port_name_to_work_interval over
+    // ipc_port_translate_send.
+    if (!name || name == UINT32_MAX) return KERN_INVALID_NAME;
+    std::lock_guard lock(mutex_);
+    const auto* e = entry(name);
+    if (!e || e->is_pset) return KERN_INVALID_NAME;
+    if (!e->send_refs || !e->port) return KERN_INVALID_RIGHT;
+    if (!e->port->active || e->port->kind != PortKind::WorkInterval || !e->port->work_interval)
+        return 20; // KERN_INVALID_CAPABILITY
+    interval = e->port->work_interval;
+    return KERN_SUCCESS;
 }
 
 uint32_t Kernel::copyout_receive_right(const std::shared_ptr<Port>& port) {
@@ -1519,12 +1642,9 @@ uint64_t Kernel::msg_send(Cpu& cpu, const SendHeader& h, uint64_t msg_addr, uint
         (fill >= dest_port->queue_limit && received_type(rdisp) != PORT_SEND_ONCE));
     // ipc_kmsg.c ipc_kmsg_copyin_header arms a delayed request on a full
     // user queue for MACH_SEND_NOTIFY when copying a regular send right.
-    if (full && (options & 0x80) && received_type(rdisp) != PORT_SEND_ONCE && dest->send_possible)
+    if (full && (options & 0x80) && received_type(rdisp) != PORT_SEND_ONCE && dest->send_possible &&
+        !dest->send_possible->dead_name_only)
         dest->send_possible->armed = true;
-    if (full && (complex || h.voucher || (reply_port && reply_port->special_reply))) {
-        cpu.fault("full Mach queue: descriptor, voucher or special-reply pseudo-copyout is not implemented", cpu.pc() - 4, 0);
-        return MACH_SEND_INVALID_DATA;
-    }
     std::map<uint32_t, uint32_t> moved_send, moved_once;
     if (rdisp == MOVE_SEND) ++moved_send[h.remote];
     if (rdisp == MOVE_SEND_ONCE) ++moved_once[h.remote];
@@ -1549,6 +1669,7 @@ uint64_t Kernel::msg_send(Cpu& cpu, const SendHeader& h, uint64_t msg_addr, uint
         msg.header_reply = reply_port;
         msg.holds_destination_send = received_type(rdisp) == PORT_SEND;
         msg.holds_reply_send = reply_port && received_type(ldisp) == PORT_SEND && reply_port->counts_send_rights();
+        msg.holds_reply_once = reply_port && received_type(ldisp) == PORT_SEND_ONCE;
         if (msg.holds_destination_send) ++dest_port->send_rights;
         if (msg.holds_reply_send) ++reply_port->send_rights;
         if (rdisp == MAKE_SEND) ++dest_port->make_send_count;
@@ -1747,7 +1868,12 @@ uint64_t Kernel::msg_send(Cpu& cpu, const SendHeader& h, uint64_t msg_addr, uint
         dest_port->kind == PortKind::MainDevice || dest_port->kind == PortKind::IOIterator ||
         dest_port->kind == PortKind::IOSurfaceRoot || dest_port->kind == PortKind::IOSurfaceConnection ||
         dest_port->kind == PortKind::TaskName || dest_port->kind == PortKind::MemoryEntry ||
-        dest_port->kind == PortKind::TaskIdentityToken || dest_port->kind == PortKind::IOSurfaceSendRight) {
+        dest_port->kind == PortKind::TaskIdentityToken || dest_port->kind == PortKind::IOSurfaceSendRight ||
+        dest_port->kind == PortKind::WorkInterval || dest_port->kind == PortKind::RegistryEntry ||
+        dest_port->kind == PortKind::IOAccelerator || dest_port->kind == PortKind::VideoToolboxDriver ||
+        dest_port->kind == PortKind::VideoToolboxConnection || dest_port->kind == PortKind::IOAudio2Device ||
+        dest_port->kind == PortKind::IOAudio2Connection || dest_port->kind == PortKind::MobileFramebuffer ||
+        dest_port->kind == PortKind::MobileFramebufferConnection) {
         // Request as the kernel object sees it.
         put<uint32_t>(msg.bytes, 0, h.bits);
         put<uint32_t>(msg.bytes, 4, h.size);
@@ -1783,22 +1909,54 @@ uint64_t Kernel::msg_send(Cpu& cpu, const SendHeader& h, uint64_t msg_addr, uint
 
     // Receiver view of the header.
     if (full) {
-        const auto result = wait_send_slot(cpu, *dest_port, lock, options, timeout);
+        auto result = wait_send_slot(cpu, *dest_port, lock, options, timeout);
         // ipc_kmsg.c ipc_kmsg_send destroys a copied-in message and succeeds
         // if the destination died while the sender was waiting.
         if (result == MACH_SEND_INVALID_DEST) {
             release_message_sends(*dest_port, msg);
+            destroy_message_rights(msg);
             return KERN_SUCCESS;
         }
         if (result) {
             // mach_msg.c mach_msg_trap_send and ipc_kmsg_copyout_pseudo:
             // return the original body with normalized right types/names.
-            const uint32_t bits = received_type(rdisp) | (received_type(ldisp) << 8);
+            // The bits keep MACH_MSGH_BITS_USER of the copied-in header.
+            uint32_t bits = (h.bits & MACH_MSGH_BITS_COMPLEX) | received_type(rdisp) | (received_type(ldisp) << 8);
+            uint32_t voucher_name = 0;
+            if (msg.voucher) {
+                // A moved voucher comes back as a send right to the voucher
+                // that was copied in (after bank preprocessing); a copied one
+                // leaves the sender's name in the header and is discarded.
+                if (vdisp == MOVE_SEND) voucher_name = copyout_send_right(msg.voucher, PORT_SEND);
+                else voucher_name = h.voucher;
+                bits |= vdisp << 16;
+            }
             put<uint32_t>(msg.bytes, 0, bits);
             put<uint32_t>(msg.bytes, 4, h.size);
             put<uint32_t>(msg.bytes, 8, copyout_send_right(dest_port, received_type(rdisp)));
             put<uint32_t>(msg.bytes, 12, reply_port ? copyout_send_right(reply_port, received_type(ldisp)) : h.local);
+            put<uint32_t>(msg.bytes, 16, voucher_name);
             put<uint32_t>(msg.bytes, 20, uint32_t(h.id));
+            // ipc_kmsg_copyout_body with no receive options: rights get names
+            // in the sender's space, out-of-line memory lands in new pages.
+            for (auto& o : msg.ool) {
+                uint64_t addr = 0;
+                if (!o.data.empty()) {
+                    const auto at = mem.map_anywhere(GuestMemory::page_ceil(o.data.size()), layout::kMmapBase, GuestMemory::kPage,
+                                                     GuestMemory::kAddressLimit, kProtRead | kProtWrite, "mach-ool");
+                    if (at) {
+                        mem.write(*at, o.data.data(), o.data.size());
+                        addr = *at;
+                    } else {
+                        result |= MACH_MSG_VM_SPACE;
+                    }
+                }
+                put<uint64_t>(msg.bytes, o.descriptor_offset, addr);
+            }
+            for (const auto& d : msg.rights) {
+                const auto type = msg.bytes[d.offset + 10];
+                put<uint32_t>(msg.bytes, d.offset, type == PORT_RECEIVE ? copyout_receive_right(d.port) : copyout_send_right(d.port, type));
+            }
             if (msg.aux.empty() || mem.write(aux_addr, msg.aux.data(), msg.aux.size()))
                 mem.write(msg_addr, msg.bytes.data(), msg.bytes.size()); // mach_msg_trap_send ignores put_to_user's result
             release_message_sends(*dest_port, msg);
@@ -1819,6 +1977,77 @@ uint64_t Kernel::msg_send(Cpu& cpu, const SendHeader& h, uint64_t msg_addr, uint
     return KERN_SUCCESS;
 }
 
+// LaunchDaemons that run in this device. A job is added once its own system
+// calls, services and entitlement checks work here and its clients have been
+// checked against it; launching any other job would trade a clean "unknown
+// service" for a daemon that faults midway.
+//   com.apple.videocodecd: VideoToolbox decompression sessions of Apps
+//   (VTDecompressionSessionRemote), decoding through the host decoder
+//   behind AppleVideoToolboxParavirtualizationDriver (vt_paravirt.h).
+//   com.apple.audiomxd: AudioQueue, AVAudioPlayer and AVPlayer of Apps. Its
+//   HAL loads the 21D61 plug-ins. Without a device tree VirtualAudio finds
+//   no audio hardware in the registry and routes to its Null_Device
+//   aggregate; with one it routes to the IOAudio2Devices of mig.cpp
+//   audio_devices(), and the speaker's plays on the host.
+//   com.apple.notifyd: notify(3) registrations shared between the jobs.
+//   com.apple.pasteboard.pasted: UIPasteboard of Apps (Pasteboard.framework
+//   PBServerConnection; without it saving fails with PBErrorDomain 7).
+//   com.apple.geod (mobile): MapKit's map resources, tiles and geocoding.
+//   It resolves names through the dnssd service of the App's shim and
+//   downloads into /var/mobile/Library/Caches/GeoServices.
+//   com.apple.trustd (_trustd): certificate trust of daemons without the
+//   shim (geod's TLS); OCSP requests go out as sockets delegated to the
+//   daemon they serve (SO_DELEGATED).
+static bool startable_daemon(std::string_view label) {
+    // 21D61 LaunchDaemons/com.apple.{lsd,containermanagerd}.plist:
+    // LS mapdb/open and the container service used by lsd during startup.
+    // The .system job is conditional on containermanagerd/user_system_split.
+    if (label == "com.apple.lsd" || label == "com.apple.containermanagerd" ||
+        label == "com.apple.containermanagerd.system") {
+        const char* enable = std::getenv("IPA_DIAG_LSD");
+        return enable && std::strcmp(enable, "1") == 0;
+    }
+    // 21D61 launchd.plist: mediaserverd owns the capture source and
+    // session services. Its camera plug-ins still require unsupported AIR
+    // samplers. Keep launch opt-in until it can answer a session request.
+    if (label == "com.apple.mediaserverd") {
+        const char* enable = std::getenv("IPA_DIAG_MEDIASERVERD");
+        return enable && std::strcmp(enable, "1") == 0;
+    }
+    return label == "com.apple.videocodecd" || label == "com.apple.audiomxd" || label == "com.apple.notifyd" ||
+           label == "com.apple.mediaplaybackd" || label == "com.apple.mediaparserd" || label == "com.apple.gamed" ||
+           label == "com.apple.pasteboard.pasted" || label == "com.apple.geod" || label == "com.apple.trustd" ||
+           // cfprefsd runs as root: libsystem_info _fsi_get_user (0x197fb19dc)
+           // reads /etc/master.passwd for euid 0, which the system layer
+           // supplies from the device (cryptex-modes.tsv gives it 0600).
+           label == "com.apple.cfprefsd.xpc.daemon";
+}
+
+// launchd creates every endpoint of every job it loads, so on a device a
+// lookup of one cannot fail; the job starts when a message arrives. Of the
+// jobs this device does not start, these endpoints exist all the same, held
+// by launchd with no receiver: what a client sees while the job is starting.
+// Only endpoints whose clients send without waiting for a reply are listed.
+//   com.apple.BTAudioHALPlugin.xpc (bluetoothd): the HAL plug-in of audiomxd
+//   takes an invalid connection for a restart of its peer and reconnects at
+//   once, thousands of times a second, on a path that races with its own
+//   first message (BTAudioHALPlugin 0x3a03c..0x3a0c8 against the handler at
+//   0x3a25c). Held, it sends its registration and waits for devices.
+static bool held_endpoint(std::string_view name) {
+    return name == "com.apple.BTAudioHALPlugin.xpc";
+}
+
+// Under the Mach lock: read launchd.plist's LaunchDaemons once per domain.
+std::string Kernel::load_launchd_daemons() {
+    if (domain_->daemons) return {};
+    LaunchdDaemonIndex index;
+    std::vector<std::shared_ptr<const LaunchdDaemon>> loaded;
+    if (auto failure = read_launchd_daemons(process_, index, loaded); !failure.empty()) return failure;
+    domain_->daemons = std::move(index);
+    domain_->loaded_daemons = std::move(loaded);
+    return {};
+}
+
 uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMessage& msg,
                                   const std::shared_ptr<Port>& reply_port, std::unique_lock<std::mutex>& lock) {
     // User-space bootstrap service. 21D61 libxpc bootstrap_look_up3+0x90
@@ -1828,6 +2057,29 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
         cpu.fault("bootstrap service " + reason + " is not implemented", cpu.pc() - 4, 0);
         return MACH_SEND_INVALID_DATA;
     };
+    const auto& b = msg.bytes;
+    const bool complex = h.bits & MACH_MSGH_BITS_COMPLEX;
+    const auto dictionary_prefix = [](const auto& data, size_t at) {
+        return data.size() >= at + 12 && get<uint32_t>(data, at) == 0x40585043 &&
+            get<uint32_t>(data, at + 4) == 5 && get<uint32_t>(data, at + 8) == 0xf000;
+    };
+    // 21D61 launchd 0x1000473c4..3fc strips the routine before decoding.
+    // libxpc 0x1f1f27d74, 0x1f1f3a6b8 reject bad magic/version/root type.
+    // A missing prefix word meets MACH_MSG_TRAILER_FORMAT_0 (zero); do not
+    // infer failure from a missing count (libdispatch 0x18fdced1c adds the trailer).
+    const auto family = uint32_t(h.id) & 0xff000000;
+    const bool inline_pipe = !complex && (family == 0x40000000 || family == 0x10000000);
+    auto discard_request = [&]() -> uint64_t {
+        // xpc_receive_mach_msg 0x1f1f27b18 -> 0x1f1f27738 -> mach_port_deallocate.
+        // ipc_right_dealloc: no service reply, only MACH_NOTIFY_SEND_ONCE.
+        if (!reply_port) return KERN_SUCCESS;
+        const auto disposition = (h.bits >> 8) & 0x1f;
+        if (disposition == MOVE_SEND_ONCE) return port_deallocate(task_port_, h.local);
+        if (disposition != MAKE_SEND_ONCE) return unsupported("discarded XPC request with non-once reply right");
+        send_name_notification(reply_port, 71, 0);
+        return KERN_SUCCESS;
+    };
+    if (inline_pipe && !dictionary_prefix(b, 24)) return discard_request();
     // 21D61 bootstrap_register2 (0x1f1f3de54) sends routine 204 with
     // one Mach send descriptor and a "port" XPC object. bootstrap_look_up3
     // consumes that same object type in its lookup reply at 0x1f1f3e08c.
@@ -1838,7 +2090,12 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
     const bool connection_lookup = h.id == 0x40000324;
     const bool bootstrap_lookup = h.id == 0x400000cf;
     // 21D61 libxpc 0x1f1f2a7dc and launchd's 805 dispatch at 0x10002e958.
-    const bool check_in = h.id == 0x40000325;
+    // bootstrap_check_in3 (libxpc 0x1f1f3e1a8) sends routine 206 with
+    // the system domain (type 7), name and flags, and reads the same "port"
+    // receive right and optional "instance" UUID from the reply. A
+    // LaunchDaemon's xpc_connection_create_mach_service listener uses it.
+    const bool bootstrap_check_in = h.id == 0x400000ce;
+    const bool check_in = h.id == 0x40000325 || bootstrap_check_in;
     // 21D61 libxpc _xpc_connection_copy_attrs (0x1f1f33aec) sends 712 for
     // xpc_connection_copy_bundle_id; launchd 0x100020648 dispatches it to
     // 0x100027c3c.
@@ -1850,11 +2107,38 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
     const bool bootstrap_paths = h.id == 0x40000320;
     const bool activate_domain = h.id == 0x40000323;
     const bool signal_service = h.id == 0x4000032c;
+    const bool set_event = h.id == 0x40000190;
+    // xpc_copy_event / xpc_copy_event_entitlements (BackgroundSystemTasks
+    // asks for its activity's descriptor): launchd routine 401.
+    const bool copy_event = h.id == 0x40000191;
+    // 21D61 libxpc _xpc_event_publisher_fetch_subscriptions (0x1f1f3175c)
+    // and _xpc_event_publisher_arm_poll (a simpleroutine, 0x1f1f31c80).
+    const bool fetch_subscriptions = h.id == 0x40000193;
+    const bool arm_poll = h.id == 0x10000196;
+    // vproc_swap_* (21D61 libxpc 0x1f1f3d9dc), launchd routine 301.
+    const bool swap = h.id == 0x4000012d;
     if (!registration && !sessions && !connection_lookup && !check_in && !bootstrap_lookup && !job_attributes &&
-        !initialize_domain && !bootstrap_paths && !activate_domain && !service_configuration && !bootstrap_info && !set_bootstrap && !signal_service)
+        !initialize_domain && !bootstrap_paths && !activate_domain && !service_configuration && !bootstrap_info && !set_bootstrap &&
+        !signal_service && !set_event && !copy_event && !fetch_subscriptions && !arm_poll && !swap) {
+        // 21D61 launchd 0x1000470a8..4713c logs a demux failure and returns
+        // without replying (AbortOnUnknownIPC absent from __TEXT,__config,
+        // read at 0x100049620). Release at 0x100047420 -> libxpc 0x1f1f3a638.
+        if (inline_pipe && launchd_rejects_route(h.id & 0xffffff, std::span(b).subspan(36)))
+            return discard_request();
+        if (cpu.proc.opts.trace_kernel) {
+            // Diagnostics: the request as sent, printable bytes as text.
+            std::string dump;
+            for (size_t i = 0; i < msg.bytes.size() && i < 512; ++i) {
+                const uint8_t v = msg.bytes[i];
+                char hex[4];
+                std::snprintf(hex, sizeof hex, "%02x", v);
+                dump += v >= 0x20 && v < 0x7f ? std::string(1, char(v)) + " " : hex;
+                if (i % 32 == 31) dump += "\n  ";
+            }
+            std::fprintf(stderr, "[bootstrap] message %#x (%zu bytes):\n  %s\n", unsigned(h.id), msg.bytes.size(), dump.c_str());
+        }
         return unsupported("message " + std::to_string(h.id));
-    const auto& b = msg.bytes;
-    const bool complex = h.bits & MACH_MSGH_BITS_COMPLEX;
+    }
     const size_t body = complex ? 40 : 24;
     // libxpc sends large dictionaries in a page-rounded Mach OOL buffer.
     // The serialized length excludes the unused tail of the last page.
@@ -1868,8 +2152,7 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
     const size_t wire_end = wire_start + 16 + payload_size;
     if (!reply_port || (complex && !registration && !job_attributes && !ool_dictionary) ||
         ((h.bits >> 8) & 0xff) != MAKE_SEND_ONCE || payload_size < 4 ||
-        get<uint32_t>(wire, wire_start) != 0x40585043 || get<uint32_t>(wire, wire_start+4) != 5 ||
-        get<uint32_t>(wire, wire_start+8) != 0xf000 || wire_end > wire.size() ||
+        !dictionary_prefix(wire, wire_start) || wire_end > wire.size() ||
         (wire_end != wire.size() && (!ool_dictionary || GuestMemory::page_ceil(wire_end) != wire.size())))
         return unsupported("XPC envelope");
     // xnu-10002.81.5 osfmk/mach/message.h mach_msg_header_t (and one
@@ -1893,6 +2176,257 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
         put<uint32_t>(out, start+16, fields);
         return reply;
     };
+    if (set_event) {
+        // 21D61 launchd routines 400..409 dispatch at 0x10003b704; 400 runs
+        // 0x10003c998 for the sender's job. No stream or name, or a
+        // descriptor that is not a dictionary, is EINVAL. A matching event of
+        // the job (0x10003cb3c) is removed unless the same descriptor comes
+        // again; without a descriptor the reply is {token = 0}
+        // (0x10003cafc..0x10003cb1c, xpc_dictionary_set_uint64).
+        std::string error;
+        auto request = LaunchdEventRequest::decode(std::span(wire).subspan(wire_start+12, 4+payload_size), error);
+        if (!request) return unsupported(error);
+        int64_t result = 0;
+        const auto job = domain_->jobs.find(msg.audit[5]);
+        if (job == domain_->jobs.end()) result = 113; // 0x10003ca7c
+        else if (!request->has_stream || !request->has_name ||
+                 (request->descriptor_type && request->descriptor_type != 0xf000)) result = 22;
+        else {
+            auto& events = job->second.events;
+            const auto found = std::find_if(events.begin(), events.end(), [&](const LaunchdEvent& event) {
+                return event.stream == request->stream && event.name == request->name;
+            });
+            if (found != events.end() || request->descriptor_type) {
+                // 0x10003c604..710, 0x10003cd44: retain on the job and
+                // pending stream. Only a publisher assigns a nonzero token
+                // (0x10003c7bc..824); its poll/delta protocol isn't modeled.
+                if (auto failure = load_launchd_daemons(); !failure.empty()) return unsupported("LaunchDaemons index: " + failure);
+                for (const auto& daemon : domain_->loaded_daemons)
+                    if (std::find(daemon->publishes.begin(), daemon->publishes.end(), request->stream) != daemon->publishes.end() &&
+                        startable_daemon(daemon->label))
+                        return unsupported("launchd event update for published stream " + request->stream);
+                if (!request->descriptor_type) events.erase(found);
+                else if (found != events.end()) found->descriptor = std::move(request->descriptor);
+                else events.push_back({request->stream, request->name, std::move(request->descriptor)});
+            }
+        }
+        auto answer = reply_message(false, 1, 20);
+        std::memcpy(answer.bytes.data()+44, result ? "error" : "token", 6);
+        put<uint32_t>(answer.bytes, 52, result ? 0x3000 : 0x4000);
+        put<int64_t>(answer.bytes, 56, result);
+        if (cpu.proc.opts.trace_kernel)
+            std::fprintf(stderr, "[bootstrap] event %s/%s %s: error=%lld\n", request->stream.c_str(),
+                         request->name.c_str(), request->descriptor_type ? "set" : "removed", (long long)result);
+        enqueue(cpu, reply_port, std::move(answer));
+        return KERN_SUCCESS;
+    }
+    if (copy_event) {
+        // 21D61 launchd routine 401 (0x10003cba0): the sender's job (none:
+        // 113, 0x10003cc2c) and an expected reply (else EINVAL). With
+        // "stream" and "name", the job's event of that name (0x10003cb3c;
+        // none: ESRCH) is the reply's "event"; with only "stream", a
+        // dictionary {name = descriptor} of the stream's events
+        // (0x10003ccb8); with neither, {stream = {name = descriptor}}
+        // (0x10003cc3c). Include the pending registrations from 400.
+        std::string error;
+        auto request = LaunchdEventRequest::decode(std::span(wire).subspan(wire_start+12, 4+payload_size), error);
+        if (!request) return unsupported(error);
+        if (request->descriptor_type) return unsupported("launchd event copy with a descriptor");
+        const auto job = domain_->jobs.find(msg.audit[5]);
+        std::vector<uint8_t> fields;
+        auto word = [&](uint32_t value) {
+            const auto at = fields.size();
+            fields.resize(at + 4);
+            put<uint32_t>(fields, at, value);
+        };
+        auto key = [&](const std::string& text) {
+            const size_t size = text.size() + 1;
+            const auto at = fields.size();
+            fields.resize(at + ((size + 3) & ~size_t(3)));
+            std::memcpy(fields.data() + at, text.c_str(), size);
+        };
+        // An XPC dictionary: type, byte length after it, entry count.
+        auto open_dictionary = [&] { word(0xf000); const auto at = fields.size(); word(0); word(0); return at; };
+        auto close_dictionary = [&](size_t at, uint32_t entries) {
+            put<uint32_t>(fields, at, uint32_t(fields.size() - at - 4));
+            put<uint32_t>(fields, at + 4, entries);
+        };
+        int64_t result = 0;
+        if (job == domain_->jobs.end()) result = 113;
+        else if (request->has_stream && request->has_name) {
+            const auto found = std::find_if(job->second.events.begin(), job->second.events.end(), [&](const LaunchdEvent& event) {
+                return event.stream == request->stream && event.name == request->name;
+            });
+            if (found == job->second.events.end()) result = 3;
+            else {
+                key("event");
+                fields.insert(fields.end(), found->descriptor.begin(), found->descriptor.end());
+            }
+        } else {
+            key("event");
+            const auto outer = open_dictionary();
+            uint32_t entries = 0;
+            std::vector<std::string> streams;
+            for (const auto& event : job->second.events)
+                if ((!request->has_stream || event.stream == request->stream) &&
+                    std::find(streams.begin(), streams.end(), event.stream) == streams.end())
+                    streams.push_back(event.stream);
+            for (const auto& stream : streams) {
+                size_t inner = outer;
+                if (!request->has_stream) { key(stream); inner = open_dictionary(); }
+                uint32_t names = 0;
+                for (const auto& event : job->second.events) {
+                    if (event.stream != stream) continue;
+                    key(event.name);
+                    fields.insert(fields.end(), event.descriptor.begin(), event.descriptor.end());
+                    ++names;
+                }
+                if (!request->has_stream) { close_dictionary(inner, names); ++entries; }
+                else entries += names;
+            }
+            close_dictionary(outer, entries);
+        }
+        if (result) {
+            fields.clear();
+            key("error"); word(0x3000);
+            fields.resize(fields.size() + 8);
+            put<int64_t>(fields, fields.size() - 8, result);
+        }
+        if (cpu.proc.opts.trace_kernel)
+            std::fprintf(stderr, "[bootstrap] event copy %s/%s: error=%lld\n", request->stream.c_str(),
+                         request->name.c_str(), (long long)result);
+        auto answer = reply_message(false, 1, fields.size());
+        std::memcpy(answer.bytes.data() + 44, fields.data(), fields.size());
+        enqueue(cpu, reply_port, std::move(answer));
+        return KERN_SUCCESS;
+    }
+    if (swap) {
+        // 21D61 launchd routine 301 (0x1000208e8..0x100020d48): with an
+        // expected reply (else EINVAL), "outgsk" selects a reader from the
+        // table at 0x100020d50. Key 6 (VPROC_GSK_MGR_NAME, 0x1000209c8) is
+        // the string "System" for a job of the system domain (0x10002f864
+        // compares the domain with 0x100079460); the value is set as "out"
+        // of the reply (0x100020cf8..0x100020d18), with no error. An
+        // "ingsk" would write first (0x100020b6c). Only reading the manager
+        // name of a LaunchDaemon (containermanagerd's MCMPersonasAreSupported)
+        // is modelled; apps run in other domains here.
+        std::string error;
+        auto request = LaunchdSwapRequest::decode(std::span(wire).subspan(wire_start+12, 4+payload_size), error);
+        if (!request) return unsupported(error);
+        const auto job = domain_->jobs.find(msg.audit[5]);
+        bool daemon = false;
+        if (job != domain_->jobs.end())
+            for (const auto& loaded : domain_->loaded_daemons) daemon |= loaded->label == job->second.label;
+        if (request->outgsk != 6 || request->ingsk || request->has_in || !daemon)
+            return unsupported("vproc swap outgsk " + std::to_string(request->outgsk) + " ingsk " +
+                               std::to_string(request->ingsk) + (daemon ? "" : " outside a LaunchDaemon"));
+        static constexpr char out[] = "out\0System\0";
+        auto answer = reply_message(false, 1, 4 + 8 + 8);
+        std::memcpy(answer.bytes.data() + 44, out, 4);
+        put<uint32_t>(answer.bytes, 48, 0x9000);
+        put<uint32_t>(answer.bytes, 52, 7);
+        std::memcpy(answer.bytes.data() + 56, out + 4, 7);
+        enqueue(cpu, reply_port, std::move(answer));
+        return KERN_SUCCESS;
+    }
+    if (arm_poll) {
+        // 21D61 launchd routine 406 (0x10003b99c): the sender's job and its
+        // publisher for "stream" (none: ESRCH, no reply). A publisher whose
+        // subscriptions changed since its fetch is answered at once with an
+        // empty reply; otherwise an earlier armed poll is answered and this
+        // reply is kept (0x10003bb38..0x10003bb68). Subscriptions only change
+        // through updates on published streams, which stop above. Pending
+        // events on other streams cannot wake this publisher.
+        std::string error;
+        auto request = LaunchdEventRequest::decode(std::span(wire).subspan(wire_start+12, 4+payload_size), error);
+        if (!request) return unsupported(error);
+        const auto job = domain_->jobs.find(msg.audit[5]);
+        const auto publisher = request->has_stream ? domain_->event_publishers.find(request->stream)
+                                                   : domain_->event_publishers.end();
+        if (job == domain_->jobs.end() || publisher == domain_->event_publishers.end() ||
+            publisher->second.label != job->second.label)
+            return unsupported("event publisher poll without a publisher");
+        if (auto previous = std::exchange(publisher->second.poll, reply_port))
+            enqueue(cpu, previous, reply_message(false, 0, 0));
+        return KERN_SUCCESS;
+    }
+    if (fetch_subscriptions) {
+        // 21D61 launchd routine 403 (0x10003b7e4): the sender's job (none:
+        // 1), a "stream" string and an expected reply (else EINVAL). A stream
+        // the job already publishes is answered again; a stream claimed by
+        // another job is EEXIST (0x10003bdb4). The reply lists every
+        // subscription of the registered jobs as its token (uint64) followed
+        // by its descriptor, and "initial-load-completed": the jobs are
+        // registered here before any of them runs. Tokens number the plist's
+        // LaunchEvents from 1. Firing a token (a connection lookup with that
+        // lookup-handle, which starts the subscribed job) stops there.
+        std::string error;
+        auto request = LaunchdEventRequest::decode(std::span(wire).subspan(wire_start+12, 4+payload_size), error);
+        if (!request) return unsupported(error);
+        if (auto failure = load_launchd_daemons(); !failure.empty()) return unsupported("LaunchDaemons index: " + failure);
+        const auto job = domain_->jobs.find(msg.audit[5]);
+        int64_t result = 0;
+        if (job == domain_->jobs.end()) result = 1;
+        else if (!request->has_stream) result = 22;
+        else {
+            std::shared_ptr<const LaunchdDaemon> daemon;
+            for (const auto& loaded : domain_->loaded_daemons)
+                if (loaded->label == job->second.label) daemon = loaded;
+            if (!daemon || std::find(daemon->publishes.begin(), daemon->publishes.end(), request->stream) == daemon->publishes.end())
+                return unsupported("event publisher for stream " + request->stream + " in job " + job->second.label);
+            const auto [owner, first] = domain_->event_publishers.try_emplace(request->stream,
+                                                                             IpcDomain::EventPublisher{daemon->label, {}});
+            if (!first && owner->second.label != daemon->label) result = 17;
+        }
+        std::vector<uint8_t> fields;
+        auto word = [&](uint32_t value) {
+            const auto at = fields.size();
+            fields.resize(at + 4);
+            put<uint32_t>(fields, at, value);
+        };
+        auto key = [&](const char* text) {
+            const size_t size = std::strlen(text) + 1;
+            const auto at = fields.size();
+            fields.resize(at + ((size + 3) & ~size_t(3)));
+            std::memcpy(fields.data() + at, text, size);
+        };
+        uint32_t count = 1;
+        if (result) {
+            key("error"); word(0x3000);
+            fields.resize(fields.size() + 8);
+            put<int64_t>(fields, fields.size() - 8, result);
+        } else {
+            key("events"); word(0xe000);
+            const auto length_at = fields.size();
+            word(0); word(0);
+            uint32_t items = 0;
+            uint64_t token = 0;
+            for (const auto& loaded : domain_->loaded_daemons)
+                for (const auto& event : loaded->events) {
+                    ++token;
+                    // As for Mach services: a job this device does not start
+                    // (startable_daemon) is not registered, so no event can
+                    // ask launchd to start it.
+                    if (event.stream != request->stream || !startable_daemon(loaded->label)) continue;
+                    word(0x4000);
+                    fields.resize(fields.size() + 8);
+                    put<uint64_t>(fields, fields.size() - 8, token);
+                    fields.insert(fields.end(), event.descriptor.begin(), event.descriptor.end());
+                    items += 2;
+                }
+            put<uint32_t>(fields, length_at, uint32_t(fields.size() - length_at - 4));
+            put<uint32_t>(fields, length_at + 4, items);
+            key("initial-load-completed"); word(0x2000); word(1);
+            count = 2;
+            if (cpu.proc.opts.trace_kernel)
+                std::fprintf(stderr, "[bootstrap] event publisher %s for %s: %u subscriptions\n", request->stream.c_str(),
+                             job->second.label.c_str(), items / 2);
+        }
+        auto answer = reply_message(false, count, fields.size());
+        std::memcpy(answer.bytes.data() + 44, fields.data(), fields.size());
+        enqueue(cpu, reply_port, std::move(answer));
+        return KERN_SUCCESS;
+    }
     if (signal_service) {
         // 21D61 launchd dispatch table at 0x10002ebf8, routine 812 ->
         // 0x10003365c. The handler requires a name and signal 1..31,
@@ -2206,13 +2740,18 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
         put<uint32_t>(out, pos, 1);
         pos += 4;
         key("foreground_uid", 0x4000);
-        // launchd 0x10002984c checks the real uid against the user-domain
-        // handle for operation 6. 0x10003d198 looks up the job by sender pid.
+        // launchd 0x10003d16c..0x10003d180 checks operation 6 on the
+        // foreground domain (0x10002ffdc) and then answers its handle. The
+        // domain is an iOSUser session: 0x1000403c4 matches its vtable and
+        // session type, 0x1000296c8 sends it to 0x10002942c, and that table
+        // permits operation 6 for every caller (0x100029518). The real-uid
+        // comparison at 0x10002984c is only for other user domains.
+        // 0x10003d198 looks up the job by sender pid.
         // Audit word indices: xnu-10002.81.5 bsd/kern/kern_prot.c set_security_token.
         const auto& sender = process_.audit_token;
         uint32_t foreground_uid = uint32_t(-101), session_uid = 0;
         if (foreground_domain_) {
-            if (foreground_domain_->handle == sender[3]) foreground_uid = foreground_domain_->handle;
+            foreground_uid = foreground_domain_->handle;
             if (foreground_domain_->job_pid == sender[5]) session_uid = foreground_domain_->session_uid;
         }
         put<uint64_t>(out, pos, foreground_uid);
@@ -2339,7 +2878,20 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
             if (key == "flags") flags = v;
             else if (key == "type") domain_type = v;
             else if (key == "handle") domain_handle = v;
-            else if (v != 0)
+            else if (v != 0 && key == "lookup-handle") {
+                // libxpc _xpc_event_publisher_fire_impl connects with the
+                // subscription's token: launchd resolves it to the subscribed
+                // job's event endpoint and starts that job on demand.
+                if (auto failure = load_launchd_daemons(); !failure.empty())
+                    return unsupported("LaunchDaemons index: " + failure);
+                uint64_t token = 0;
+                for (const auto& loaded : domain_->loaded_daemons)
+                    for (const auto& event : loaded->events)
+                        if (++token == v)
+                            return unsupported("delivery of event " + event.name + " on stream " + event.stream +
+                                               " to job " + loaded->label);
+                return unsupported("domain field " + key + "=" + std::to_string(v));
+            } else if (v != 0)
                 return unsupported("domain field " + key + "=" + std::to_string(v));
             at += 8;
         } else if ((connection_lookup || bootstrap_lookup) && key == "instance" && type == 0xa000) {
@@ -2360,12 +2912,13 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
         (complex != keys.contains("port"))) return unsupported("XPC dictionary");
     // 21D61 libxpc 0x1f1f2a538..0x1f1f2a550 sends type and handle.
     // launchd 804 (0x100032a60..0x100032a8c) checks operation 6 on an
-    // explicitly selected domain. The iOSUser authorization at 0x10002984c
-    // compares the sender real uid (audit word 3) to the domain handle.
+    // explicitly selected domain. For the iOSUser session domain
+    // 0x1000296c8 dispatches to 0x10002942c, which permits operation 6
+    // for any caller (0x100029518); root daemons look up services there too.
     // 21D61 launchd 207 at 0x100038998 checks the same domain operation
     // 6 at 0x100038a04..0x100038a28 before invoking the common lookup.
     const bool current_user_lookup = (connection_lookup || bootstrap_lookup) && domain_type == 2 && foreground_domain_ &&
-        domain_handle == foreground_domain_->handle && domain_handle == msg.audit[3];
+        domain_handle == foreground_domain_->handle;
     // 21D61 launchd 804 resolves the explicitly selected domain before
     // walking its parent chain (0x100032a60, 0x100035d34..0x100035d68).
     // Bind type 5 to the initialized job and its original audit generation.
@@ -2377,15 +2930,18 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
     const bool instance_lookup = own_process_lookup && (flags == 4 || flags == 32);
     if (instance_id && !instance_lookup)
         return unsupported("instance lookup flags " + std::to_string(flags) + " for " + name);
-    if (!current_user_lookup && !own_process_lookup && (domain_type != (check_in ? 6 : 7) || domain_handle != 0))
+    if (!current_user_lookup && !own_process_lookup &&
+        (domain_type != (check_in && !bootstrap_check_in ? 6 : 7) || domain_handle != 0))
         return unsupported("domain type=" + std::to_string(domain_type) + " handle=" + std::to_string(domain_handle) +
                            " for " + name + " (flags=" + std::to_string(flags) + ")");
     if (check_in) {
         // launchd 0x100036bec: bit 9 suppresses the non-launching attribute check.
         // All configured services here are ordinary, launching Mach endpoints.
-        if (flags & ~uint64_t(0x200)) return unsupported("check-in flags " + std::to_string(flags));
+        // Bit 4 is a check-in of an endpoint the job did not declare (below).
+        // Bit 1 is a pid-local registration (below); it takes no other bit.
+        if (flags & ~uint64_t(0x210) && flags != 2) return unsupported("check-in flags " + std::to_string(flags) + " for " + name);
     } else if (flags && !instance_lookup && !((connection_lookup || bootstrap_lookup) && flags == 0x200) &&
-               !(connection_lookup && (flags & ~uint64_t(0x300)) == 0) && (registration || flags != 8)) {
+               !(connection_lookup && (flags & ~uint64_t(0x380)) == 0) && (registration || flags != 8)) {
         return unsupported("flags " + std::to_string(flags) + " for " + name +
                            " (request " + std::to_string(h.id) + ")");
     }
@@ -2420,13 +2976,67 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
     // launchd 0x1000362a8..0x1000362dc searches from the selected domain.
     // This registration table predates domain-scoped names. We can resolve
     // absence across all domains. For a live name we need its owning domain.
-    const bool in_system_domain = service != domain_->services.end() && service->second->system_domain;
+    bool in_system_domain = service != domain_->services.end() && service->second->system_domain;
     if (current_user_lookup && service != domain_->services.end() && service->second->active && !in_system_domain)
         return unsupported("user-domain owner for registered service " + name);
     if (service != domain_->services.end() && !service->second->active) {
         if (service->second->service_job_pid) return unsupported("managed service relaunch");
         domain_->services.erase(service);
         service = domain_->services.end();
+    }
+    // launchd loads every LaunchDaemons job at boot with its MachServices
+    // endpoints and starts the job on demand. Here a job starts at the first
+    // lookup of one of its names, before the reply, which is when the client
+    // would first message it. Only jobs whose needs this device has been
+    // brought up for are started (startable_daemon); the others stay
+    // unregistered, as before this index existed.
+    if (service == domain_->services.end() && shim_service == shim_services_.end() && !local_bundle && !system_bundle &&
+        !check_in && !registration && !instance_lookup && (connection_lookup || bootstrap_lookup)) {
+        if (auto failure = load_launchd_daemons(); !failure.empty())
+            return unsupported("LaunchDaemons index: " + failure);
+        const auto found = domain_->daemons->find(name);
+        const auto daemon = found == domain_->daemons->end() ? nullptr : found->second;
+        if (daemon && !startable_daemon(daemon->label) && held_endpoint(name)) {
+            auto port = std::make_shared<Port>();
+            port->send_rights = port->make_send_count = 1; // the registry's
+            port->system_domain = true;
+            service = domain_->services.emplace(name, std::move(port)).first;
+            in_system_domain = true;
+            if (cpu.proc.opts.trace_kernel)
+                std::fprintf(stderr, "[bootstrap] %s is held for LaunchDaemon %s, which is not started here\n",
+                             name.c_str(), daemon->label.c_str());
+        } else if (daemon && !startable_daemon(daemon->label)) {
+            if (cpu.proc.opts.trace_kernel)
+                std::fprintf(stderr, "[bootstrap] %s belongs to LaunchDaemon %s, which is not started here\n",
+                             name.c_str(), daemon->label.c_str());
+        } else if (daemon) {
+            if (!daemon->unsupported.empty())
+                return unsupported("LaunchDaemon " + daemon->label + ": " + daemon->unsupported);
+            if (!domain_->start_daemon) return unsupported("LaunchDaemon " + daemon->label + " without a launcher");
+            // The first lookup starts the job; concurrent lookups wait for it.
+            // Entries are never erased, so the iterator survives the unlock.
+            const auto [job, first] = domain_->daemon_jobs.try_emplace(daemon->label);
+            if (first) {
+                lock.unlock();
+                std::string failure;
+                try {
+                    failure = domain_->start_daemon(process_, *daemon);
+                } catch (const std::exception& e) { failure = e.what(); }
+                lock.lock();
+                job->second.error = std::move(failure);
+                job->second.preparing = false;
+                cv_.notify_all();
+            } else {
+                cv_.wait(lock, [&] { return !job->second.preparing || process_.exiting.load(); });
+            }
+            if (process_.exiting) return MACH_SEND_INVALID_DEST;
+            if (!job->second.error.empty())
+                return unsupported("LaunchDaemon " + daemon->label + " startup: " + job->second.error);
+            service = domain_->services.find(name);
+            if (service == domain_->services.end() || !service->second->active)
+                return unsupported("LaunchDaemon " + daemon->label + " did not provide " + name);
+            in_system_domain = service->second->system_domain;
+        }
     }
     int64_t error = 0;
     std::shared_ptr<Port> service_right;
@@ -2477,6 +3087,51 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
         else if (check_in && !shim_service->second->service_checkin.expired()) error = 37;
         else service_right = shim_service->second;
         if (registration && port_name) port_deallocate(task_port_, port_name);
+    } else if (check_in && flags == 2) {
+        // 21D61 launchd 0x100036978: bit 1 is a pid-local registration of a
+        // name for the requesting job (0x1000369c8). The Seatbelt check for
+        // "mach-register" (0x100018fb0) passes, since no process here runs
+        // under a sandbox profile. A name the job already registered this way
+        // ([job+0xa0], 0x1000369e4..a00) is EALREADY; otherwise launchd
+        // constructs a port with a send right (0x100036aac: MPO_QLIMIT |
+        // MPO_INSERT_SEND_RIGHT), keeps the send right in the job's endpoint
+        // (0x100047928) and hands out the receive right.
+        if (!system_job_) return unsupported("pid-local check-in outside a LaunchDaemon job for " + name);
+        auto& local = pid_local_services_[name];
+        if (local) error = 37;
+        else {
+            local = std::make_shared<Port>();
+            local->service_job_pid = process_.audit_token[5];
+            local->send_rights = local->make_send_count = 1; // the job endpoint's
+            service_right = local;
+        }
+    } else if (check_in && (flags & 0x10)) {
+        // 21D61 launchd 0x10003697c: bit 4 takes 0x100036a14. A job that
+        // launchd made for a process it did not start (0x1000367fc stores
+        // the PID at +0x120) gets ENOTSUP; a launched job looks the name up
+        // among the endpoints it created this way (+0xa8, 0x100036a5c) or
+        // creates one (0x10002fe80: 0x1000478b4, flag 8 on the endpoint),
+        // then checks it in as for a declared one (0x10004797c; 0x100036cb0
+        // hands out the receive right). 0x10002c064 with flags 0x10 only
+        // links the endpoint into the job's list (0x10002c180); the domain's
+        // name table is reached with flag 4 (0x10002c0b4), so these
+        // endpoints are the job's own and no lookup finds them. Event
+        // streams (xpc_set_event_stream_handler) use them, and several jobs
+        // may each have one of the same name.
+        // Launched jobs here: LaunchDaemons, XPC services and the App
+        // (RunningBoard submits it to launchd in the user domain).
+        if (!system_job_ && !service_job_ && !process_.foreground_application)
+            return unsupported("check-in flags 16 outside a launchd job for " + name);
+        auto& endpoint = job_endpoints_[name];
+        if (!endpoint) {
+            endpoint = std::make_shared<Port>();
+            endpoint->service_job_pid = process_.audit_token[5];
+            endpoint->send_rights = endpoint->make_send_count = 1; // the job's
+            endpoint->system_domain = system_job_;
+            endpoint->checked_in_dynamically = true;
+        }
+        if (!endpoint->service_checkin.expired()) error = 37;
+        else service_right = endpoint;
     } else if (check_in) {
         // 21D61 launchd 0x100036954 resolves the sender by audit PID.
         // Without a declared service and with dynamic registration disabled
@@ -2529,6 +3184,10 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
     // bit 7 and the endpoint attribute after successful name lookup.
     // It never creates a service. Bit 3 at 0x100036438 is the privilege check.
     else service_right = service->second;
+    // Bit 7 is compared with an attribute of the endpoint that was found; a
+    // name that resolves to nothing has already failed above.
+    if (connection_lookup && (flags & 0x80) && !(flags & 0x200) && service_right)
+        return unsupported("lookup flags " + std::to_string(flags) + " compared with the endpoint attribute of " + name);
     const bool with_port = bool(service_right);
     const bool receive_right = check_in && with_port;
     auto answer = reply_message(with_port, with_port ? (receive_right ? 1 : 3) : error ? 1 : 0,
@@ -2566,10 +3225,10 @@ uint64_t Kernel::bootstrap_request(Cpu& cpu, const SendHeader& h, const MachMess
     if (cpu.proc.opts.trace_kernel) {
         if (check_in) std::fprintf(stderr, "[bootstrap] check-in %s flags=%#llx error=%lld receive=%d\n",
             name.c_str(), (unsigned long long)flags, (long long)error, int(receive_right));
-        else std::fprintf(stderr, "[bootstrap] %s %s -> %s (error=%lld)\n",
+        else std::fprintf(stderr, "[bootstrap] %s %s -> %s (error=%lld) pid=%d\n",
             registration ? "register" : connection_lookup ? "connection lookup" : "lookup", name.c_str(),
             error == 3 || error == 124 || error == 1102 ? "unknown service" :
-            error == 1103 ? "active service" : error ? "error" : "ok", (long long)error);
+            error == 1103 ? "active service" : error ? "error" : "ok", (long long)error, int(cpu.proc.pid));
     }
     enqueue(cpu, reply_port, std::move(answer));
     return KERN_SUCCESS;
@@ -2915,7 +3574,11 @@ void Kernel::register_job(const std::string& program) {
     const auto& bundle = process_.bundle_identifier;
     std::array<uint32_t, 8> token{};
     std::copy_n(std::begin(process_.audit_token), 8, token.begin());
-    domain_->jobs[process_.audit_token[5]] = {bundle.empty() ? program : bundle, bundle, program, token};
+    auto& job = domain_->jobs[process_.audit_token[5]];
+    job = {bundle.empty() ? program : bundle, bundle, program, token};
+    if (system_job_)
+        for (const auto& daemon : domain_->loaded_daemons)
+            if (daemon->label == job.label) job.events = daemon->events;
 }
 
 void Kernel::attach_service(const LaunchdServiceBundle& service, const std::shared_ptr<Port>& listener,
@@ -2934,6 +3597,82 @@ void Kernel::declare_shim_service(const std::string& name) {
     port = std::make_shared<Port>();
     port->service_job_pid = process_.audit_token[5];
     port->send_rights = port->make_send_count = 1; // the registry's, as below
+    // These are system daemons' endpoints (mDNSResponder's
+    // com.apple.dnssd.service, configd's network information), one for the
+    // whole device. The App's shim serves them; daemons started here look
+    // them up in the system domain and reach the same listener. The first
+    // declaring task keeps the name.
+    port->system_domain = true;
+    domain_->services.try_emplace(name, port);
+}
+
+// The render server's slot table (QuartzCore CA::Render::Context::_slot_table,
+// keyed by the arc4random numbers of CA::Render::Context::new_slot at
+// 0x1894df124) is one for all of its clients. A slot published here holds the
+// memory entry of a CAImageQueue's shared memory; the publisher's reference
+// to the send right moves to the registry.
+uint64_t Kernel::publish_render_slot(uint32_t slot, uint32_t name, uint64_t size) {
+    std::lock_guard lock(mutex_);
+    auto* e = entry(name);
+    if (!slot || !e || !e->send_refs || !e->port || !e->port->active || e->port->kind != PortKind::MemoryEntry ||
+        !size || size > e->port->memory_size)
+        return KERN_INVALID_ARGUMENT;
+    auto memory = e->port;
+    if (memory->counts_send_rights()) ++memory->send_rights;
+    port_deallocate(task_port_, name);
+    auto& registered = domain_->render_slots[slot];
+    if (registered.memory) release_send(*registered.memory);
+    registered = {std::move(memory), size, process_.pid};
+    return KERN_SUCCESS;
+}
+
+uint32_t Kernel::copy_render_slot(uint32_t slot, uint64_t& size) {
+    std::lock_guard lock(mutex_);
+    const auto found = domain_->render_slots.find(slot);
+    if (found == domain_->render_slots.end() || !found->second.memory->active) return 0;
+    const uint32_t name = copyout_send_right(found->second.memory, PORT_SEND);
+    if (name == UINT32_MAX) return 0;
+    size = found->second.size;
+    return name;
+}
+
+// A surface of an image in a published slot's queue. The render server gets
+// the producer's surfaces as send rights (CAImageQueue registered buffers);
+// here the app's compositor asks for one by the ID the queue's image carries,
+// and gets an IOSurfaceCreateMachPort-style right only to a surface that the
+// slot's publisher holds through one of its own IOSurface connections.
+uint32_t Kernel::copy_render_slot_surface(uint32_t slot, uint32_t surface_id) {
+    std::lock_guard lock(mutex_);
+    const auto found = domain_->render_slots.find(slot);
+    if (found == domain_->render_slots.end() || !surface_id) return 0;
+    std::shared_ptr<SurfaceObject> object;
+    for (const auto& weak : domain_->surface_connections) {
+        const auto connection = weak.lock();
+        if (!connection || !connection->active || connection->io_connection_closed ||
+            connection->io_owner_pid != found->second.pid) continue;
+        const auto surface = connection->surfaces.find(surface_id);
+        if (surface != connection->surfaces.end() && !surface->second.released && surface->second.object) {
+            object = surface->second.object;
+            break;
+        }
+    }
+    if (!object) return 0;
+    auto exported = std::make_shared<Port>();
+    exported->kind = PortKind::IOSurfaceSendRight;
+    exported->surface_send_right = std::make_shared<SurfaceSendRight>();
+    exported->surface_send_right->surface = object;
+    exported->surface_send_right->holds_use = true;
+    change_surface_use(*object, 0, true);
+    const uint32_t name = copyout_send_right(exported, PORT_SEND);
+    return name == UINT32_MAX ? 0 : name;
+}
+
+void Kernel::remove_render_slot(uint32_t slot) {
+    std::lock_guard lock(mutex_);
+    const auto found = domain_->render_slots.find(slot);
+    if (found == domain_->render_slots.end() || found->second.pid != process_.pid) return;
+    release_send(*found->second.memory);
+    domain_->render_slots.erase(found);
 }
 
 void Kernel::install_bootstrap_endpoint(const std::vector<std::string>& mach_services, const std::vector<std::string>& system_services) {
@@ -2961,6 +3700,7 @@ void Kernel::install_bootstrap_endpoint(const std::vector<std::string>& mach_ser
         };
         for (const auto& name : system_services) declare(name, true);
         for (const auto& name : mach_services) declare(name, false);
+        system_job_ = !system_services.empty();
         if (process_.opts.display.width_points && !domain_->services.contains("com.apple.backboard.display.services")) {
             auto display = std::make_shared<Port>();
             display->kind = PortKind::BackBoardDisplay;
@@ -3002,6 +3742,25 @@ std::optional<uint32_t> Kernel::resident_pid_version(uint64_t pid) {
     return it->second->pid_version;
 }
 
+void Kernel::remove_job_services(uint32_t pid) {
+    // launchd keeps the receive right of a job's MachServices while the job
+    // is not running, so requests wait for a relaunch. A job removed while
+    // launchd stops does not come back: its ports are destroyed, the queued
+    // requests with them, and each request's send-once reply right notifies
+    // its client (destroy_message_rights).
+    std::lock_guard lock(mutex_);
+    for (auto it = domain_->services.begin(); it != domain_->services.end();) {
+        const uint32_t job = it->second ? it->second->service_job_pid : 0;
+        if (job && (job == pid || (!pid && !domain_->live_tasks.contains(job)))) {
+            if (process_.opts.trace_kernel)
+                std::fprintf(stderr, "[launchd] remove %s of pid %u: %zu queued\n", it->first.c_str(), job,
+                             it->second->queue.size());
+            if (it->second->active) discard_port(*it->second);
+            it = domain_->services.erase(it);
+        } else ++it;
+    }
+}
+
 bool Kernel::terminate_space() {
     // xnu-10002.81.5 ipc_space.c ipc_space_terminate, ipc_right.c
     // ipc_right_terminate: destroy the receiver or hand it to its backup.
@@ -3020,6 +3779,10 @@ bool Kernel::terminate_space() {
     }
     if (domain_->live_tasks.erase(process_.pid))
         process_.mem.add_vm_events(domain_->retired_zero_fills, domain_->retired_purges);
+    // kern_exit.c proc_exit -> proc_knote(p, NOTE_EXIT): the EVFILT_PROC
+    // knotes other tasks attached to this one become active.
+    for (const auto& [pid, task] : domain_->live_tasks)
+        if (task->kernel.proc_notes_ && !task->kernel.notify_event_queues() && !task->exiting) delivered = false;
     for (auto& [name, e] : space_) {
         if (!e.receive) continue;
         delete_name_request(e);
@@ -3059,6 +3822,16 @@ void Kernel::ensure_task() {
 }
 
 bool Kernel::handle(Cpu& cpu, int64_t number) {
+    number = arm64_svc_number(uint64_t(number));
+    if (number == -3 || number == -4) {
+        // XNU arm64/sleh.c handle_mach_{absolute,continuous}_time_trap:
+        // replace only saved x0, leaving x1..x30 and CPSR/NZCV untouched.
+        // libsyscall/wrappers/mach_{absolute_time.s,continuous_time.c} use
+        // CNTVCT plus commpage offsets. map_commpage sets both offsets to 0
+        // (no guest sleep), so both traps use the very same counter read.
+        cpu.set_x(0, cpu.GetCNTPCT());
+        return true;
+    }
     if (number == kTimebaseInfoTrap) {
         // xnu-10002.81.5 kern/clock.c mach_timebase_info_trap() calls
         // arm/rtclock.c clock_timebase_info(), ignores copyout's error, and
@@ -3088,6 +3861,18 @@ bool Kernel::handle(Cpu& cpu, int64_t number) {
     }
     // Zero is BSD's indirect syscall entry, not a Mach trap.
     if (number >= 0) return bsd(cpu, number);
+    // XNU kern/syscall_sw.c mach_trap_table (128 slots), and arm64/bsd_arm64.c
+    // mach_syscall bad: reserved/out-of-range entries raise EXC_SYSCALL with
+    // the positive trap number. They must not fall through to BSD/ENOSYS.
+    const auto trap = -number;
+    const bool exists = (trap >= 10 && trap <= 16) || (trap >= 18 && trap <= 29) ||
+        (trap >= 31 && trap <= 53) || (trap >= 58 && trap <= 62) || trap == 70 || trap == 72 ||
+        trap == 76 || trap == 77 || (trap >= 88 && trap <= 96) || trap == 100;
+    if (!exists) {
+        cpu.fault("EXC_SYSCALL (7) code=" + std::to_string(trap) +
+                  ": exception delivery is not implemented", cpu.pc() - 4, 0);
+        return true;
+    }
     if (number == -59 || number == -60) return scheduler_yield(cpu, number == -59);
     if (number == -61) return thread_switch(cpu);
     std::unique_lock lock(mutex_);
@@ -3097,9 +3882,25 @@ bool Kernel::handle(Cpu& cpu, int64_t number) {
         const auto* e = entry(uint32_t(cpu.x(0)));
         if (e && e->send_refs && e->port && e->port->kind == PortKind::IOSurfaceConnection) {
             std::string missing;
-            auto kr = surface_trap(cpu, *e->port, missing);
+            auto port = e->port; // IOSurfaceLock may drop the IPC lock for a GPU fence.
+            auto kr = surface_trap(cpu, *port, lock, missing);
             if (!missing.empty()) cpu.fault(missing, cpu.pc()-4, 0);
             else cpu.set_x(0, kr);
+        } else if (e && e->send_refs && e->port && e->port->kind == PortKind::IOAudio2Connection) {
+            // IOUserClient.cpp iokit_user_client_trap: index in x1, then six
+            // arguments. HALS_IOA2UCDevice::DoIO (21D61 CoreAudio 0x1b8d30d34)
+            // is trap 0: is input, frame count, and the sample time and host
+            // time of the cycle as a high and a low word each.
+            auto& client = *e->port;
+            if (cpu.x(1) != 0) cpu.fault("IOAudio2Device trap " + std::to_string(cpu.x(1)), cpu.pc()-4, 0);
+            else if (!client.io_audio || client.io_connection_closed) cpu.set_x(0, 0xe00002cdu); // kIOReturnNotOpen
+            else {
+                std::string missing;
+                const auto kr = client.io_audio->do_io(cpu.x(2), uint32_t(cpu.x(3)), cpu.x(4) << 32 | uint32_t(cpu.x(5)),
+                                                       cpu.x(6) << 32 | uint32_t(cpu.x(7)), missing);
+                if (!missing.empty()) cpu.fault(missing, cpu.pc()-4, 0);
+                else cpu.set_x(0, uint32_t(kr));
+            }
         } else if (!e || !e->send_refs) cpu.set_x(0, 0xe00002c2u);
         else cpu.fault("IOKit trap on unsupported user client", cpu.pc()-4, 0);
         return true;
@@ -3126,14 +3927,19 @@ bool Kernel::handle(Cpu& cpu, int64_t number) {
     case -44: {
         // xnu-10002.81.5 bsd/vm/vm_unix.c task_name_for_pid: the caller's task
         // port, then a live process that is the caller or has the same
-        // uid/ruid (every job here runs as mobile, 501), yields a send right
-        // to its task name port; otherwise MACH_PORT_NULL and KERN_FAILURE.
-        // These tasks carry no Seatbelt policy for mac_proc_check_get_task.
+        // uid or ruid as the caller's, or any process for the superuser,
+        // yields a send right to its task name port; otherwise MACH_PORT_NULL
+        // and KERN_FAILURE. These tasks carry no Seatbelt policy for
+        // mac_proc_check_get_task.
         const auto* target = entry(uint32_t(cpu.x(0)));
         const auto pid = uint32_t(cpu.x(1));
         uint32_t name = 0;
         const bool task_ok = target && target->send_refs && target->port && target->port->kind == PortKind::Task;
-        if (task_ok && domain_->jobs.contains(pid)) {
+        const auto job = domain_->jobs.find(pid);
+        const bool same_user = job != domain_->jobs.end() &&
+            (cpu.proc.euid() == 0 || job->second.audit_token[1] == cpu.proc.euid() ||
+             job->second.audit_token[3] == cpu.proc.audit_token[3]);
+        if (task_ok && same_user) {
             auto& port = domain_->task_names[pid];
             if (!port) {
                 port = std::make_shared<Port>();

@@ -2,6 +2,7 @@
 import argparse
 import ctypes
 import csv
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 from verify_text_input import find_picture
+from overlay_timing import summarize_drag, summarize_metal_intervals
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -106,6 +108,19 @@ def run(directory, pixels, runner=None, shim=None, offset_window=False, landscap
         environment.pop("IPA_D3D12_WARP", None)
     else:
         environment["IPA_D3D12_WARP"] = "1"
+    def file_hash(path):
+        with Path(path).open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest()
+    metadata = {
+        "command_prefix": [str(arg) for arg in args],
+        "runner_sha256": file_hash(args[0]),
+        "shim_sha256": file_hash(shim or build / "native-guest/IPAShim.dylib"),
+        "app_sha256": file_hash(app / name),
+        "display": json.loads(settings.read_text()),
+        "environment": {key: environment.get(key) for key in
+                        ("IPA_D3D12_WARP", "IPA_D3D12_DEBUG", "IPA_METAL_LOCK_TIMING")},
+    }
+    (directory / "metadata.json").write_text(json.dumps(metadata, indent=2))
     with tempfile.TemporaryDirectory() as tmp, log.open("wb") as stream:
         proc = subprocess.Popen([*args, "--device-state", tmp, "--", "dev.ipaworkbench.native."+name.lower()],
                                 env=environment, stdout=stream, stderr=subprocess.STDOUT,
@@ -180,11 +195,13 @@ def run(directory, pixels, runner=None, shim=None, offset_window=False, landscap
                         time.sleep(0.004)
                 else:
                     time.sleep(0.1)
+                posts = []
                 start = time.perf_counter_ns()//1000
                 for sweep in range(sweeps):
                     for step in range(240):
                         x = (169-step//2) if sweep%2 else (51+step//2)
                         post(0x200, x, 80)
+                        posts.append(time.perf_counter_ns()//1000)
                         time.sleep(1/60)
                 end = time.perf_counter_ns()//1000
                 time.sleep(0.15)
@@ -254,6 +271,24 @@ def run(directory, pixels, runner=None, shim=None, offset_window=False, landscap
                     "p95_gap_ms": sorted(gaps)[int(0.95*(len(gaps)-1))]/1000,
                     "max_gap_ms": max(gaps)/1000, "over100ms": sum(g>100000 for g in gaps)}
         (directory/"drag.json").write_text(json.dumps(observed,indent=2))
+        # Keep the legacy window-inclusive P95 above for past comparisons.
+        # Store the exact window and post times separately from guest callbacks.
+        try:
+            timing = summarize_drag(submissions, posts, start, end, data,
+                                    busy=busy, hardware=hardware, live=live)
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid drag measurements in {directory}: {exc}") from exc
+        (directory/"drag-timing.json").write_text(json.dumps(timing, indent=2))
+        full_log = log.read_text(encoding="utf8", errors="replace")
+        adapter = re.search(r"overlay adapter=(.*?) registry=(\d+)", full_log)
+        metadata["adapter"] = {"name": adapter[1], "registry": int(adapter[2])} if adapter else None
+        (directory / "metadata.json").write_text(json.dumps(metadata, indent=2))
+        if environment.get("IPA_METAL_LOCK_TIMING") is not None:
+            windows = list(timing["long_intervals"])
+            if timing["max_interval"] not in windows:
+                windows.append(timing["max_interval"])
+            interval_summary = summarize_metal_intervals(full_log, windows)
+            (directory / "metal-intervals.json").write_text(json.dumps(interval_summary, indent=2))
         print(observed)
 
 

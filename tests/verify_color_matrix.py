@@ -28,7 +28,7 @@ def main():
     parser.add_argument("--shim", type=Path, default=ROOT / ".build/native-guest/IPAShim-staged.dylib")
     parser.add_argument("--out", type=Path, default=ROOT / ".build/reports/color-matrix")
     parser.add_argument("--sections", default="descriptor,bridge,pixels")
-    parser.add_argument("--cases", default="none,identity,asymmetric,bias,coverage-identity,coverage-bias,swap,negative,overrange,nil,flag-true,keyboard,blur-bias,dynamic,toggle,background,shared,reset")
+    parser.add_argument("--cases", default="none,identity,asymmetric,bias,coverage-identity,coverage-bias,swap,negative,overrange,nil,flag-true,keyboard,blur-bias,dynamic,toggle,background,shared,reset,saturate,dark-keyboard")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     rows = []
@@ -66,6 +66,16 @@ def main():
             except subprocess.TimeoutExpired:
                 code = -1
         text = (folder / "run.log").read_text(encoding="utf8", errors="replace")
+        # The App's stdout and the host's stderr share run.log, so a host line
+        # can land inside a sample line. The report keeps the App's stdout
+        # whole: take the sample lines from there.
+        try:
+            client = json.loads((folder / "run.json").read_text(encoding="utf8")).get("client") or {}
+        except (OSError, ValueError):
+            client = {}
+        if scene and client.get("stdout"):
+            host = [line for line in text.splitlines() if "matrix_render" not in line]
+            text = client["stdout"] + "\n" + "\n".join(host) + "\n"
         return folder, code, text, time.monotonic() - started
 
     if "descriptor" in args.sections.split(","):
@@ -102,14 +112,22 @@ def main():
         def number(path):
             match = re.search(r"-(\d+)\.bmp$", path.name)
             return int(match[1]) if match else 1
-        for mode in ("software", "metal"):
+        # software: the window in a bitmap. gpu: the window drawn by CARenderer, on
+        # an opaque display. QuartzCore commits nothing when a filter of a layer
+        # changes in place, so the cases that do it belong to the first one, which
+        # reads the layers themselves.
+        static = ("none", "asymmetric", "coverage-bias", "swap", "negative", "overrange", "keyboard", "saturate", "dark-keyboard")
+        for mode in ("software", "gpu", "metal"):
             baseline = None
             points = []
             outside = []
             for case in args.cases.split(","):
+                if mode == "gpu" and case not in static:
+                    continue
                 folder = args.out / f"{mode}-{case}"
                 extras = ["--capture-frame", folder / "frame.bmp", "--capture-frame-count", "32",
-                          "--diag-env", f"MATRIX_MODE={mode}", "--diag-env", f"MATRIX_CASE={case}",
+                          "--diag-env", "MATRIX_MODE=" + ("metal" if mode == "metal" else "software"),
+                          "--diag-env", f"IPA_GPU_WINDOWS={int(mode != 'software')}", "--diag-env", f"MATRIX_CASE={case}",
                           "--", "dev.ipaworkbench.native.nativecolormatrixrender"]
                 folder, code, text, seconds = run(f"{mode}-{case}", app, extras, scene=True)
                 files = sorted(folder.glob("frame*.bmp"), key=number)
@@ -129,6 +147,8 @@ def main():
                     baseline = [last(x,y) for x,y in points]
                     nominal = [[160,32,16,255],[32,144,48,255],[32,64,160,255],[64,96,128,255],
                                [80,16,8,128],[16,72,24,128],[16,32,80,128],[32,48,64,128],*([[0,0,0,0]]*4)]
+                    if mode == "gpu":
+                        nominal = [[*color[:3], 255] for color in nominal]
                     calibrated = all(b == nominal[i//25] for i,b in enumerate(baseline))
                     outside = [(x,y,last(x,y)) for x in (0,width-1) for y in (height//6,height//2,5*height//6)]
                     row.update(passed=calibrated, size=[width,height], alpha_rows=[baseline[i*100][3] for i in range(3)],
@@ -161,12 +181,22 @@ def main():
                     row["error"] = "missing or malformed matrix, phase sequence or thread evidence"
                     record(row)
                     continue
+                saturation = re.search(r"^matrix_render_saturation (\S+)$", text, re.M)
                 previous_frame = 0
                 for phase, m in matrices:
                     expected = []
                     for (x,y), b in zip(points,baseline):
                         coeff=secondary[phase] if case=="shared" and x>=width/2 else m
-                        f = [sum(coeff[i*5+j]*b[j] for j in range(3)) + coeff[i*5+4]*b[3] for i in range(3)] + [b[3]]
+                        rgb, before_alpha, alpha = b[:3], b[3], b[3]
+                        if saturation:
+                            grey = 0.2126*rgb[0] + 0.7152*rgb[1] + 0.0722*rgb[2]
+                            rgb = [grey + (v-grey)*float(saturation[1]) for v in rgb]
+                        if (coeff[18], coeff[19]) != (1, 0):  # QuartzCore's shader 20: premultiplied by the new alpha
+                            alpha = coeff[18]*before_alpha + coeff[19]*255
+                            rgb = [v*alpha/max(before_alpha, .005*255) for v in rgb]
+                        f = [sum(coeff[i*5+j]*rgb[j] for j in range(3)) + coeff[i*5+4]*alpha for i in range(3)] + [alpha]
+                        if mode == "gpu": # CA::OGL keeps a filtered group in an 8-bit surface before its opacity
+                            f = [min(255,max(0,v)) for v in f]
                         expected.append([min(255,max(0,b[i]+coverage*(f[i]-b[i]))) for i in range(4)])
                     best = None
                     # Require the last phase to match the final displayed image too.

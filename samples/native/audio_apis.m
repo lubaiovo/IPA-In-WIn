@@ -2,7 +2,10 @@
 // WAV, an AudioQueue output queue, an OpenAL source, and AVPlayer with a WAV
 // file. Each must advance its playback position; argv[1] selects one
 // ("player", "queue", "openal", "avplayer", "engine"),
-// and AVAudioEngine playing a PCM buffer.
+// and AVAudioEngine playing a PCM buffer. "queue-reset" plays a queue, kills
+// audiomxd through launchd and plays again once media services were reset.
+#include <dlfcn.h>
+#include <unistd.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #define OPENAL_DEPRECATED
@@ -80,6 +83,49 @@ static int queue(void) {
     AudioQueueDispose(queue, true);
     // 1 s of 2048-frame buffers at 44.1 kHz is about 21 callbacks.
     return !(queue_callbacks >= 10 && !timed && time.mSampleTime > RATE / 2);
+}
+
+// The local iOS SDK exports libxpc through libSystem but omits xpc/xpc.h.
+typedef struct _xpc_object_s *xpc_object_t;
+extern xpc_object_t xpc_dictionary_create(const char *const *, const xpc_object_t *, size_t);
+extern void xpc_dictionary_set_uint64(xpc_object_t, const char *, uint64_t);
+extern void xpc_dictionary_set_int64(xpc_object_t, const char *, int64_t);
+extern void xpc_dictionary_set_string(xpc_object_t, const char *, const char *);
+extern void xpc_release(xpc_object_t);
+
+// launchd routine 812 (xpc_connection_kill): signal the job of a service.
+static int signal_job(const char *name, int64_t signal) {
+    int (*call)(int, xpc_object_t, xpc_object_t *) = dlsym(RTLD_DEFAULT, "_xpc_domain_routine");
+    if (!call) return -1;
+    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0), reply = NULL;
+    xpc_dictionary_set_uint64(request, "type", 5);
+    xpc_dictionary_set_uint64(request, "handle", getpid());
+    xpc_dictionary_set_string(request, "name", name);
+    xpc_dictionary_set_int64(request, "signal", signal);
+    int result = call(812, request, &reply);
+    if (reply) xpc_release(reply);
+    xpc_release(request);
+    return result;
+}
+
+// When the media server dies, AVAudioSession posts "were lost", then "were
+// reset" once a new one runs; the app then builds its audio objects again.
+static int queue_reset(void) {
+    if (queue()) return 1;
+    __block volatile int lost = 0, reset = 0;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    id lost_observer = [center addObserverForName:AVAudioSessionMediaServicesWereLostNotification object:nil queue:nil
+                                       usingBlock:^(NSNotification *note) { lost = 1; }];
+    id reset_observer = [center addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:nil
+                                        usingBlock:^(NSNotification *note) { reset = 1; }];
+    const int killed = signal_job("com.apple.audio.AudioQueueServer", 9);
+    // The session posts on the main queue: keep the main run loop turning.
+    for (int i = 0; i < 300 && !reset; ++i) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    printf("audiomxd killed %d, media services lost %d reset %d\n", killed, lost, reset);
+    [center removeObserver:lost_observer];
+    [center removeObserver:reset_observer];
+    if (killed || !reset) return 1;
+    return queue();
 }
 
 static int openal(void) {
@@ -162,8 +208,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(which, "avplayer")) failed = avplayer();
         else if (!strcmp(which, "player")) failed = player();
         else if (!strcmp(which, "queue")) failed = queue();
+        else if (!strcmp(which, "queue-reset")) failed = queue_reset();
         else if (!strcmp(which, "openal")) failed = openal();
-        else printf("usage: player | queue | openal | avplayer | engine\n");
+        else printf("usage: player | queue | queue-reset | openal | avplayer | engine\n");
         if (!failed) printf("%s verified\n", which);
         return failed;
     }

@@ -94,7 +94,7 @@ bool Kernel::psynch_rwlock(Cpu& c, int64_t syscall) {
         }
         if (l & reset_bit) q.init_seen = false;
         const uint32_t update = q.grant(state);
-        cv_.notify_all();
+        cv_.notify_all(WaitSet::Source::Sync);
         return reply(update);
     }
     const bool writer = syscall == 307;
@@ -108,17 +108,20 @@ bool Kernel::psynch_rwlock(Cpu& c, int64_t syscall) {
     auto pos = std::find_if(q.waiters.begin(), q.waiters.end(),
         [&](auto* w) { return !earlier(w->sequence, sequence); });
     if (pos != q.waiters.end() && (*pos)->sequence == sequence) return reply(16, true); // ksyn_queue_insert: EBUSY
-    q.waiters.insert(pos, &waiter);
+    const auto queued = q.waiters.insert(pos, &waiter);
+    WaitCleanup cleanup{[&] {
+        if (!waiter.grant) q.waiters.erase(queued);
+    }};
     // _kwq_handle_preposted_wakeup: the final missing ticket triggers the
     // stored unlock, including the calling thread in the choice of grantees.
     if (q.missing && !earlier(q.prepost_limit, sequence) && --q.missing == 0) {
         q.init_seen = false;
         q.grant(q.prepost_state);
-        cv_.notify_all();
+        cv_.notify_all(WaitSet::Source::Sync);
     }
-    cv_.wait(lock, [&] { return waiter.grant || c.proc.exiting.load(); });
+    // bsd/pthread/pthread_shims.c psynch_wait_prepare: THREAD_ABORTSAFE.
+    cv_.wait(lock, [&] { return waiter.grant || c.proc.exiting.load() || c.thread.safe_abort_pending(); });
     if (waiter.grant) return reply(waiter.grant);
-    q.waiters.remove(&waiter);
     return reply(4, true); // psynch_rw_{rd,wr}continue: interrupted wait -> EINTR
 }
 } // namespace ipa

@@ -25,7 +25,8 @@ Theme darkTheme() {
             QColor(255, 255, 255, 42),
             QColor(255, 255, 255, 30),
             QColor(255, 122, 112),
-            QColor(95, 214, 140)};
+            QColor(95, 214, 140),
+            QColor(246, 186, 66)};
 }
 Theme lightTheme() {
     return {false,
@@ -38,7 +39,8 @@ Theme lightTheme() {
             QColor(255, 255, 255, 215),
             QColor(17, 21, 28, 28),
             QColor(196, 39, 45),
-            QColor(20, 134, 74)};
+            QColor(20, 134, 74),
+            QColor(176, 104, 0)};
 }
 
 double linear(double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); }
@@ -231,10 +233,93 @@ void drawGlyph(QPainter &p, const QString &name, const QRectF &rect, const QColo
         line({{14.5, 5}, {7.5, 12}, {14.5, 19}});
     } else if (name == "check") {
         line({{5, 12.5}, {10, 17.5}, {19.5, 7}});
+    } else if (name == "close") {
+        line({{6, 6}, {18, 18}});
+        line({{18, 6}, {6, 18}});
+    } else if (name == "warn") {
+        line({{12, 4}, {21, 19.5}, {3, 19.5}, {12, 4}});
+        line({{12, 10}, {12, 14}});
+        p.drawPoint(QPointF(12, 16.8));
     } else if (name == "import") {
         line({{12, 3.5}, {12, 14.5}});
         line({{7.5, 10}, {12, 14.5}, {16.5, 10}});
         line({{4, 16.5}, {4, 20}, {20, 20}, {20, 16.5}});
+    } else if (name == "next") {
+        line({{9.5, 6}, {15.5, 12}, {9.5, 18}});
+    } else if (name == "up") {
+        line({{12, 19}, {12, 5}});
+        line({{6, 11}, {12, 5}, {18, 11}});
+    } else if (name == "device") {
+        p.drawRoundedRect(QRectF(7, 3, 10, 18), 2.4, 2.4);
+        line({{10.8, 18.2}, {13.2, 18.2}});
+    } else if (name == "wifi") {
+        for (double r : {4.6, 9.2})
+            p.drawArc(QRectF(12 - r, 17.5 - r, 2 * r, 2 * r), 45 * 16, 90 * 16);
+        p.drawArc(QRectF(-1.6, 3.9, 27.2, 27.2), 48 * 16, 84 * 16);
+        p.setBrush(color);
+        p.drawEllipse(QPointF(12, 17.5), .9, .9);
+    } else if (name == "sun") {
+        p.drawEllipse(QPointF(12, 12), 4, 4);
+        for (int i = 0; i < 8; ++i) {
+            const QPointF way(std::cos(i * M_PI / 4), std::sin(i * M_PI / 4));
+            line({QPointF(12, 12) + way * 7.2, QPointF(12, 12) + way * 9.2});
+        }
+    } else if (name == "person") { // the figure of the accessibility settings
+        p.drawEllipse(QPointF(12, 12), 9.5, 9.5);
+        line({{7.6, 9.6}, {12, 10.6}, {16.4, 9.6}});
+        line({{9.4, 17.4}, {11, 13.6}, {11, 10.5}});
+        line({{14.6, 17.4}, {13, 13.6}, {13, 10.5}});
+        p.setBrush(color);
+        p.drawEllipse(QPointF(12, 7), .9, .9);
+    } else if (name == "globe") {
+        p.drawEllipse(QPointF(12, 12), 9, 9);
+        p.drawEllipse(QPointF(12, 12), 3.9, 9);
+        line({{3, 12}, {21, 12}});
+    } else if (name == "clock") {
+        p.drawEllipse(QPointF(12, 12), 9, 9);
+        line({{12, 6.8}, {12, 12}, {15.6, 14}});
+    } else if (name == "pin") {
+        QPainterPath drop({12, 21.2});
+        drop.cubicTo({7.4, 16.6}, {5.2, 13.2}, {5.2, 9.8});
+        drop.arcTo(QRectF(5.2, 3, 13.6, 13.6), 180, -180);
+        drop.cubicTo({18.8, 13.2}, {16.6, 16.6}, {12, 21.2});
+        p.drawPath(drop);
+        p.drawEllipse(QPointF(12, 9.8), 2.5, 2.5);
+    } else if (name == "photo") {
+        p.drawRoundedRect(QRectF(3, 4.5, 18, 15), 3, 3);
+        p.drawEllipse(QPointF(8.4, 9.6), 1.5, 1.5);
+        line({{3.6, 17.6}, {8.6, 13.4}, {11.4, 15.8}, {15.6, 11}, {20.6, 16}});
+    } else if (name == "mic") {
+        p.drawRoundedRect(QRectF(9, 3, 6, 12), 3, 3);
+        p.drawArc(QRectF(5.5, 5, 13, 13), 180 * 16, 180 * 16);
+        line({{12, 18}, {12, 21}});
+        line({{9, 21}, {15, 21}});
+    } else if (name == "camera") {
+        QPainterPath body({3, 9.6});
+        body.arcTo(QRectF(3, 7, 5, 5), 180, -90);
+        body.lineTo(8, 7);
+        body.lineTo(9.6, 4.6);
+        body.lineTo(14.4, 4.6);
+        body.lineTo(16, 7);
+        body.arcTo(QRectF(16, 7, 5, 5), 90, -90);
+        body.arcTo(QRectF(16, 14.4, 5, 5), 0, -90);
+        body.arcTo(QRectF(3, 14.4, 5, 5), 270, -90);
+        body.closeSubpath();
+        p.drawPath(body);
+        p.drawEllipse(QPointF(12, 13), 3.5, 3.5);
+    } else if (name == "disk") {
+        p.drawRoundedRect(QRectF(3.5, 5, 17, 14), 3, 3);
+        line({{3.8, 13.5}, {20.2, 13.5}});
+        p.drawPoint(QPointF(16.6, 16.3));
+    } else if (name == "pulse") {
+        line({{2.8, 12.5}, {7.4, 12.5}, {10, 5.5}, {14, 18.5}, {16.6, 12.5}, {21.2, 12.5}});
+    } else if (name == "window") {
+        p.drawRoundedRect(QRectF(3, 4.5, 18, 15), 3, 3);
+        line({{3.4, 9}, {20.6, 9}});
+    } else if (name == "info") {
+        p.drawEllipse(QPointF(12, 12), 9, 9);
+        line({{12, 11}, {12, 16.4}});
+        p.drawPoint(QPointF(12, 7.7));
     }
     p.restore();
 }
@@ -360,7 +445,10 @@ void Artwork::drawIcon(QPainter &p, const QRectF &rect, double opacity) const {
     auto &pm = icons_[size];
     if (pm.isNull()) {
         // Two steps keep small sizes sharp without aliasing.
-        const QImage fitted = picture_.scaled(size, size, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+        // fillWithImage fits both axes to the square. Do not expand a narrow image to size * aspect first.
+        const QImage fitted = picture_.scaled(size, size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        if (fitted.isNull())
+            return;
         pm = QPixmap(size, size);
         pm.fill(Qt::transparent);
         QPainter icon(&pm);
@@ -417,8 +505,8 @@ QByteArray Artwork::windowsIcon() const {
     return directory + pictures;
 }
 
-Screen currentScreen(const Library &lib) {
-    const auto cfg = readObject(lib.settingsPath());
+Screen currentScreen(const Library &lib, const QString &id) {
+    const auto cfg = readObject(lib.displayPath(id));
     Screen s;
     s.key = cfg.value("profile").toString("iphone13");
     s.landscape = cfg.value("orientation").toString() == "landscape";
@@ -426,15 +514,16 @@ Screen currentScreen(const Library &lib) {
     s.name = a.isEmpty() ? s.key : a.at(0).toString().section(" · ", 0, 0);
     s.width = s.key == "custom" ? cfg.value("width").toInt(390) : a.at(1).toInt(390);
     s.height = s.key == "custom" ? cfg.value("height").toInt(844) : a.at(2).toInt(844);
+    // Keep preview arithmetic in the range accepted by native/src/display_settings.cpp.
+    s.width = std::clamp(s.width, 240, 2048);
+    s.height = std::clamp(s.height, 240, 2048);
     return s;
 }
 void drawDevice(QPainter &p, const QRectF &area, const Screen &screen, const Artwork *art, double iconScale) {
     const bool home = screen.key == "iphone_se", tablet = screen.key == "ipad", custom = screen.key == "custom";
-    double w = std::min(screen.width, screen.height), h = std::max(screen.width, screen.height);
-    if (custom) {
-        w = screen.width;
-        h = screen.height;
-    }
+    // The display reader treats width and height as two panel edges; the
+    // chosen orientation decides which one is horizontal, even for custom.
+    const double w = std::min(screen.width, screen.height), h = std::max(screen.width, screen.height);
     const double side = std::min(w, h) * (tablet ? .045 : .04), end = home ? h * .12 : side;
     QSizeF body(w + 2 * side, h + 2 * end);
     if (screen.landscape)

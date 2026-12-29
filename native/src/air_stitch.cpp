@@ -14,6 +14,9 @@ struct Imported { uint32_t types, values, functions, metadata; };
 // global. Metadata and constant-expression operands have their own remapping.
 Module merge(const std::vector<Module>& sources, std::vector<Imported>& ids) {
     Module m;
+    // Which constants of the functions are constexpr samplers (CoreImage's
+    // color cube filters). The other lists are read from the sources.
+    std::vector<uint32_t> samplers;
     uint32_t total = 0;
     for (const auto& s : sources) total += uint32_t(s.values.size());
     for (const auto& s : sources) {
@@ -56,7 +59,9 @@ Module merge(const std::vector<Module>& sources, std::vector<Imported>& ids) {
             for (auto& v : n.items) v = meta(v);
             m.metadata.push_back(std::move(n));
         }
+        if (const auto* states = s.find_named("air.sampler_states")) for (auto n : *states) samplers.push_back(meta(n));
     }
+    if (!samplers.empty()) m.named.push_back({"air.sampler_states", std::move(samplers)});
     return m;
 }
 }

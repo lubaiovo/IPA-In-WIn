@@ -47,7 +47,7 @@ class Layout:
 
 def layouts(source):
     types = {}
-    for base, size in (("float", 4), ("half", 2), ("int", 4), ("uint", 4), ("bool", 1)):
+    for base, size in (("float", 4), ("half", 2), ("int", 4), ("uint", 4), ("bool", 1), ("long", 8), ("ulong", 8)):
         for n in range(1, 5):
             width = size * (4 if n == 3 else n)
             types[base + (str(n) if n > 1 else "")] = Layout(width, width, {})
@@ -112,6 +112,185 @@ def constant_reads(body, binding, root_type, types):
     return "".join(parts)
 
 
+def wide_source(source):
+    source = re.sub(r"\bunsigned\s+long\b", "ulong", source)
+    source = re.sub(r"\bsigned\s+long\b", "long", source)
+    source = re.sub(r"\b(u?)int64(?:_t)?([234]?)\b", r"\1long\2", source)
+    source = re.sub(r"\bvec\s*<\s*(u?long)\s*,\s*([234])\s*>", r"\1\2", source)
+    source = re.sub(r"\bdevice\s+const\b", "const device", source)
+    source = re.sub(r"\bas_type\s*<\s*(u?long[234]?|(?:u?int|float)[24])\s*>\s*\(", r"ipa_as_\1(", source)
+    if re.search(r"\batomic_(?:u?long|u?int64_t)\b|\batomic\s*<\s*u?long\s*>", source):
+        raise Unsupported("64-bit Metal atomics")
+    # DXC's L is a 32-bit long. Metal has the LP64 integer model.
+    source = re.sub(r"\b(0[xX][\da-fA-F]+|0[bB][01]+|\d+)([uU]?[lL]{1,2}|[lL]{1,2}[uU])\b",
+                    lambda m: m[1] + ("ULL" if "u" in m[2].lower() else "LL"), source)
+    return source
+
+
+def structured_layout(before, body, types, root, binding, emitted):
+    """Make DXC's scalar-aligned fields land at the Metal byte offsets."""
+    def pad(at, end, field):
+        gap = end - at
+        if gap % 2:
+            raise Unsupported("byte padding in " + root)
+        result = []
+        while gap:
+            size, typ = (4, "uint") if (end-gap) % 4 == 0 and gap >= 4 else (2, "half")
+            # A half at offset 2 must precede the first aligned uint.
+            result.append(f"{typ} ipa_pad_{field}_{len(result)};")
+            gap -= size
+        return result
+
+    def wrap(t, prefix, access):
+        nonlocal before, body
+        wrapper = "ipa_record_" + prefix
+        before = f"struct {wrapper} {{ {t} value; {t[:-1]} padding; }};\n" + before
+        for hit in reversed(list(re.finditer(access + r"\s*\[", body))):
+            end = closing(body, hit.end()-1, "[", "]") + 1
+            body = body[:end] + ".value" + body[end:]
+        return wrapper
+
+    def visit(t):
+        nonlocal before
+        layout = types[t]
+        if not layout.fields:
+            if t.startswith("bool"):
+                raise Unsupported("structured buffer packing for " + t)
+            return layout.size * 3 // 4 if t.endswith("3") else layout.size
+        if t in emitted:
+            return layout.size
+        sizes = {member: visit(typ) for member, (_, typ, _) in layout.fields.items()}
+        fields, at = [], 0
+        for member, (offset, typ, count) in layout.fields.items():
+            fields.extend(pad(at, offset, len(fields)))
+            size = sizes[member]
+            if count and sizes[member] != types[typ].size:
+                # Avoid rewriting an unrelated structure's same-named field.
+                if sum(member in layout.fields for layout in types.values()) != 1:
+                    raise Unsupported("ambiguous three-lane array member " + member)
+                size = types[typ].size
+                typ = wrap(typ, t + "_" + member, r"\.\s*" + re.escape(member))
+            fields.append(f"{typ} {member}" + (f"[{count}]" if count else "") + ";")
+            at = offset + size * (count or 1)
+        fields.extend(pad(at, layout.size, len(fields)))
+        pattern = (r"(\bstruct\s+" + re.escape(t) + r"\s*\{)[^}]+(\}\s*;)|"
+                   r"(\btypedef\s+struct\s*\w*\s*\{)[^}]+(\}\s*" + re.escape(t) + r"\s*;)")
+        before, n = re.subn(pattern, lambda m: (m[1] or m[3]) + " ".join(fields) + (m[2] or m[4]), before)
+        if n != 1:
+            raise Unsupported("structured buffer definition " + t)
+        emitted.add(t)
+        return layout.size
+
+    if visit(root) == types[root].size:
+        return before, body, root
+    # A three-lane array has the stride of a four-lane array. Expose only
+    # the three value lanes, including on stores and compound assignments.
+    wrapper = wrap(root, binding, r"\b" + re.escape(binding))
+    return before, body, wrapper
+
+
+def integer_helpers(source):
+    # DXC's 32-bit bit intrinsics would silently discard the high word.
+    # Emit only the overload families called by this translation unit.
+    operations = {
+        "popcount": "countbits(lo) + countbits(hi)",
+        "clz": "hi ? 31 - firstbithigh(hi) : (lo ? 63 - firstbithigh(lo) : 64)",
+        "ctz": "lo ? firstbitlow(lo) : (hi ? 32 + firstbitlow(hi) : 64)",
+        "reverse_bits": "(ulong(reversebits(lo)) << 32) | ulong(reversebits(hi))",
+        "rotate": "(a << (b & 63)) | (a >> ((0ULL - b) & 63))",
+        "mul_hi": "upper", "mad_hi": "upper + ulong(z)", "mad": "a * b + ulong(z)",
+    }
+    source = re.sub(r"\bmulhi\s*\(", "mul_hi(", source)
+    helpers = []
+    for op, expr in operations.items():
+        if not re.search(r"\b" + op + r"\s*\(", source):
+            continue
+        name = "ipa_" + op
+        source = re.sub(r"\b" + op + r"\s*\(", name + "(", source)
+        args = "xyz" if op in ("mad", "mad_hi") else "xy" if op in ("mul_hi", "rotate") else "x"
+        if op == "mad":
+            for typ in ("float", "half"):
+                for suffix in ("", "2", "3", "4"):
+                    t = typ + suffix
+                    helpers.append(f"{t} {name}({t} x, {t} y, {t} z) {{ return mad(x, y, z); }}")
+        for typ in ("long", "ulong", "int", "uint"):
+            wide = typ.endswith("long")
+            code = "ulong a = ulong(x); uint lo = uint(a), hi = uint(a >> 32);"
+            result = expr
+            if len(args) > 1:
+                code += " ulong b = ulong(y);"
+            if op in ("mul_hi", "mad_hi"):
+                # The sums fit because each product is at most (2^32-1)^2.
+                code += """
+    ulong u = ulong(hi) * uint(b) + ((ulong(lo) * uint(b)) >> 32);
+    ulong v = ulong(lo) * (b >> 32) + uint(u);
+    ulong upper = ulong(hi) * (b >> 32) + (u >> 32) + (v >> 32);"""
+                if typ == "long":
+                    code += "\n    if (x < 0) upper -= b;\n    if (y < 0) upper -= a;"
+            if not wide:
+                code = "uint lo = uint(x);"
+                result = {"popcount": "countbits(lo)", "clz": "lo ? 31 - firstbithigh(lo) : 32",
+                          "ctz": "lo ? firstbitlow(lo) : 32", "reverse_bits": "reversebits(lo)",
+                          "rotate": "(lo << (y & 31)) | (lo >> ((0u - uint(y)) & 31))",
+                          "mul_hi": "(ulong(x) * ulong(y)) >> 32",
+                          "mad_hi": "((ulong(x) * ulong(y)) >> 32) + ulong(z)", "mad": "x * y + z"}[op]
+            for n in range(1, 5):
+                t = typ if n == 1 else typ + str(n)
+                params = ", ".join(f"{t} {a}" for a in args)
+                if n == 1:
+                    body = f"{code} return {t}({result});"
+                else:
+                    lanes = [name + "(" + ", ".join(f"{a}.{c}" for a in args) + ")" for c in "xyzw"[:n]]
+                    body = f"return {t}({', '.join(lanes)});"
+                helpers.append(f"{t} {name}({params}) {{ {body} }}")
+    return "\n".join(helpers + [source])
+
+
+def wide_bitcasts(source):
+    # Metal as_type preserves bits, with the lower word first. asuint on
+    # an i64 would implicitly narrow it, and a float cast is numeric.
+    helpers = []
+    for dest in sorted(set(re.findall(r"\bipa_as_(\w+)\(", source))):
+        wide = "long" in dest
+        n = int(dest[-1]) if dest[-1].isdigit() else 1
+        lanes = n if wide else n // 2
+        for base in ("long", "ulong"):
+            src = base + (str(lanes) if lanes > 1 else "")
+            if wide:
+                value = f"({dest})x"
+            else:
+                words = []
+                for i in range(lanes):
+                    x = "x" if lanes == 1 else f"x[{i}]"
+                    words.extend((f"uint({x})", f"uint(ulong({x}) >> 32)"))
+                value = f"as{dest[:-1]}(uint{n}({', '.join(words)}))"
+            helpers.append(f"{dest} ipa_as_{dest}({src} x) {{ return {value}; }}")
+        if lanes > 2:
+            continue
+        for base in ("float", "uint", "int"):
+            src = base + str(2 * lanes)
+            if wide:
+                values = [f"ulong(asuint(x[{k}])) | (ulong(asuint(x[{k+1}])) << 32)" for k in range(0, 2 * lanes, 2)]
+                value = f"{dest}({', '.join(values)})"
+            else:
+                value = f"as{dest[:-1]}(x)"
+            helpers.append(f"{dest} ipa_as_{dest}({src} x) {{ return {value}; }}")
+    return "\n".join(helpers + [source])
+
+
+def wide_hlsl(source):
+    source = wide_bitcasts(source)
+    source = integer_helpers(source)
+    # Keep a one-token type for constructors, vector casts and raw Load<T>.
+    aliases = []
+    for sign in ("", "u"):
+        for n in "234":
+            if re.search(rf"\b{sign}long{n}\b", source):
+                aliases.append(f"typedef vector<{sign}int64_t, {n}> {sign}long{n};")
+    source = re.sub(r"\b(u?)long\b", r"\1int64_t", source)
+    return "\n".join(aliases + [source])
+
+
 def calls(source, array_textures):
     # Metal as_type is a same-size bit cast. The 32-bit HLSL intrinsics
     # preserve each lane; a numeric cast would change the bits.
@@ -119,7 +298,7 @@ def calls(source, array_textures):
     source = re.sub(r"\bvec<\s*(\w+)\s*,\s*(\w+)\s*>\s*\(([^(),]+)\)",
                     r"((vector<\1, \2>)(\3))", source)
     source = re.sub(r"\bvec<", "vector<", source)
-    pattern = re.compile(r"(?:\b(\w+)\s*\.\s*(sample_compare|sample|write|read)|\b(select|(?:half|float|int|uint|bool)[234]))\s*\(")
+    pattern = re.compile(r"(?:\b(\w+)\s*\.\s*(sample_compare|sample|write|read)|\b(select|(?:half|float|int|uint|bool|u?long)[234]))\s*\(")
     pieces, end = [], 0
     while hit := pattern.search(source, end):
         stop = closing(source, hit.end() - 1)
@@ -195,6 +374,13 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
         while re.search(r"\b" + target + r"\b", source): target += "_"
         source = re.sub(r"\b" + keyword + r"\b", target, source)
     source = re.sub(r"^#include\s*<(?:metal_stdlib|metal_texture)>\s*$|^using namespace metal;\s*$", "", source, flags=re.M)
+    # A literal such as 1ul is 64 bits wide without any declaration naming the type.
+    wide = re.search(r"\b(?:u?long|u?int64(?:_t)?)[234]?\b|\batomic_(?:u?long|u?int64_t)\b|"
+                     r"\b(?:0[xX][\da-fA-F]+|0[bB][01]+|\d+)(?:[uU]?[lL]{1,2}|[lL]{1,2}[uU])\b",
+                     re.sub(r"/\*.*?\*/|//[^\n]*", " ", source, flags=re.S))
+    if wide:
+        source = wide_source(source)
+    padded = set()
     stage = re.search(r"\b(vertex|fragment|kernel)\s+(\w+)\s+(\w+)\s*\(", source)
     if not stage:
         raise Unsupported("Metal stage entry point")
@@ -275,7 +461,10 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
                             raise Unsupported(f"structured buffer padding in {t}")
                         total += packed_size(field_type) * (count or 1)
                     return total
-                if packed_size(m[3]) != layout.size:
+                if wide:
+                    before, body, record = structured_layout(before, body, types, m[3], ident, padded)
+                    prefix = ("RW" if rw else "") + f"StructuredBuffer<{record}>"
+                elif packed_size(m[3]) != layout.size:
                     raise Unsupported(f"structured buffer stride for {m[3]}")
             else:
                 raise Unsupported(decl)
@@ -432,4 +621,4 @@ def translate(source, threadgroup=None, *, nonuniform=False, wave_size=0):
         meta["buffer_strides"] = buffer_strides
     if comparison_samplers:
         meta["comparison_samplers"] = comparison_samplers
-    return hlsl, meta
+    return wide_hlsl(hlsl) if wide else hlsl, meta

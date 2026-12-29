@@ -72,12 +72,13 @@ int main(int argc, char **argv) {
     ERR(START(), EINVAL);
     ep.sae_dstaddrlen++;
     if (argc == 2) {
-        // A new TCP PCB with no configured interfaces (in_pcbbind).
+        // Only lo0 is attached: no route to TEST-NET-1 (in_pcbladdr).
         addr.sin_port = htons(80);
-        ERR(START(), EADDRNOTAVAIL);
+        addr.sin_addr.s_addr = htonl(0xc0000201);
+        ERR(START(), ENETUNREACH);
         CHECK(!cid);
         close(fd);
-        puts("multipath: offline EADDRNOTAVAIL");
+        puts("multipath: offline ENETUNREACH");
         return 0;
     }
     CHECK(!START() && cid == 1);

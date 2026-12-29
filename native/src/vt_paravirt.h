@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include "ipc_mutex.h"
 #include <set>
 #include <string>
 #include <vector>
@@ -35,7 +36,7 @@ struct SurfaceObject;
 class VideoToolboxConnection : public std::enable_shared_from_this<VideoToolboxConnection> {
 public:
     struct Host {
-        std::mutex* domain_mutex = nullptr;   // the IPC domain lock
+        IpcMutex* domain_mutex = nullptr;   // the IPC domain lock
         std::shared_ptr<void> keep_domain;    // keeps the lock alive for decoder threads
         // Called with the domain mutex held.
         std::function<void()> notify;          // send the data-available message
@@ -58,11 +59,18 @@ public:
     void close();
 
     struct Decoder;
+    struct Encoder;
     struct Message;
-    // Used by decoder threads: takes the domain mutex.
-    bool post(const Message&);
-
 private:
+#ifdef IPA_VT_LIFECYCLE_PROBE
+    friend struct VideoLifecycleProbe;
+#endif
+    // Used by decoder threads: takes the domain mutex.
+    bool post_from_decoder(const Message&,const Decoder&);
+    bool is_current_decoder(const Decoder&) const; // domain mutex held
+    // Session actions, with the domain mutex held.
+    void dispose_decoder(Message&&);
+    void route_buffer_reply(Message&&);
     bool post_locked(const Message&, std::string& why); // domain mutex held
     bool reply_now(const Message& reply, std::string& unsupported);
 
@@ -70,7 +78,8 @@ private:
     SharedRegion send_buffer_, queue_;
     std::set<std::array<uint8_t, 16>> guests_;
     std::map<std::array<uint8_t, 16>, std::shared_ptr<Decoder>> decoders_;
-    std::condition_variable space_;
+    std::map<std::array<uint8_t, 16>, std::shared_ptr<Encoder>> encoders_;
+    std::condition_variable_any space_;
     bool closed_ = false;
 };
 

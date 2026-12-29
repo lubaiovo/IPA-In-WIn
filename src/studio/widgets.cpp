@@ -30,6 +30,13 @@ void aim(QVariantAnimation *a, double target) {
     a->setEndValue(target);
     a->start();
 }
+// Whether a control lies on a plate, where one of the same color would not be seen.
+bool onPlate(const QWidget *w) {
+    for (; w; w = w->parentWidget())
+        if (w->property("plate").toBool() || dynamic_cast<const Dialog *>(w))
+            return true;
+    return false;
+}
 void focusRing(QPainter &p, const QRectF &r, double radius) {
     p.setPen(QPen(theme().dark ? QColor(126, 188, 255) : QColor(24, 104, 214), 2));
     p.setBrush(Qt::NoBrush);
@@ -88,13 +95,12 @@ void Button::paintEvent(QPaintEvent *) {
         front = ink.isValid() ? ink : t.base;
         back = mixed(back, t.dark ? QColor(Qt::white) : QColor(Qt::black), over * .14);
     } else if (kind == Plate)
-        back = dynamic_cast<Dialog *>(window()) ? mixed(faded(t.ink, .07), faded(t.ink, .12), over)
-                                                : mixed(t.plate, t.plateHover, over);
+        back = onPlate(this) ? mixed(faded(t.ink, .07), faded(t.ink, .12), over) : mixed(t.plate, t.plateHover, over);
     else if (kind == Danger) {
         back = mixed(faded(t.danger, .16), faded(t.danger, .28), over);
         front = t.danger;
     } else if (kind == Ghost) {
-        back = faded(dynamic_cast<Dialog *>(window()) ? faded(t.ink, .07) : t.plateHover, over);
+        back = faded(onPlate(this) ? faded(t.ink, .07) : t.plateHover, over);
         front = mixed(t.soft, t.ink, over);
     } else {
         back = isChecked() ? t.plateHover : faded(t.plate, over);
@@ -161,7 +167,9 @@ Segments::Segments(const QList<QPair<QString, QString>> &c, const QString &s, bo
     setCursor(Qt::PointingHandCursor);
     if (index() < 0)
         selected = choices.first().first;
-    at = index();
+    const auto initial = index();
+    at = initial;
+    setAccessibleDescription(choices[initial].second);
     glide = animation(this, 190);
     connect(glide, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) { at = v.toDouble(); });
 }
@@ -240,6 +248,8 @@ Stepper::Stepper(const QString &name, int low, int high, int step, const QString
     box->setAlignment(Qt::AlignCenter);
     box->setKeyboardTracking(false);
     box->setFixedWidth(82);
+    box->setFocusPolicy(Qt::StrongFocus);
+    box->installEventFilter(this);
     for (int direction : {-1, 1}) {
         auto *b = new Button({}, Button::Ghost, direction < 0 ? "minus" : "plus");
         b->setFixedSize(32, 32);
@@ -257,6 +267,14 @@ Stepper::Stepper(const QString &name, int low, int high, int step, const QString
     });
 }
 int Stepper::value() const { return box->value(); }
+// Scrolling the page must not change a number that passes under the pointer.
+bool Stepper::eventFilter(QObject *object, QEvent *e) {
+    if (object == box && e->type() == QEvent::Wheel && !box->hasFocus()) {
+        e->ignore();
+        return true;
+    }
+    return QWidget::eventFilter(object, e);
+}
 void Stepper::paintEvent(QPaintEvent *) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
@@ -266,9 +284,10 @@ void Stepper::paintEvent(QPaintEvent *) {
     p.drawRoundedRect(rect(), 11, 11);
 }
 
-Toast::Toast(QWidget *window) : QWidget(window) {
+Toast::Toast(QWidget *window, QWidget *a) : QWidget(window), area(a) {
     setAttribute(Qt::WA_TransparentForMouseEvents);
     hide();
+    area->installEventFilter(this);
     fade = animation(this, 220);
     timer = new QTimer(this);
     timer->setSingleShot(true);
@@ -279,10 +298,20 @@ Toast::Toast(QWidget *window) : QWidget(window) {
     });
     connect(timer, &QTimer::timeout, this, [this] { aim(fade, 0); });
 }
+void Toast::place() {
+    const QRect at(area->mapTo(parentWidget(), QPoint()), area->size());
+    const int width = std::min(QFontMetrics(type(14, 500)).horizontalAdvance(text) + 48, at.width() - 60);
+    setGeometry(at.center().x() - width / 2, at.bottom() - 75, width, 56);
+}
+bool Toast::eventFilter(QObject *, QEvent *e) {
+    if (e->type() == QEvent::Resize && isVisible())
+        place();
+    return false;
+}
 void Toast::say(const QString &words, int milliseconds) {
     text = words;
-    const int width = std::min(QFontMetrics(type(14, 500)).horizontalAdvance(text) + 48, parentWidget()->width() - 60);
-    setGeometry((parentWidget()->width() - width) / 2, parentWidget()->height() - 76, width, 56);
+    setAccessibleName(text);
+    place();
     show();
     raise();
     aim(fade, 1);
@@ -311,12 +340,19 @@ namespace {
 constexpr int shadow = 30;
 class Scrim final : public QWidget {
   public:
-    using QWidget::QWidget;
+    explicit Scrim(QWidget *parent) : QWidget(parent) {
+        in = animation(this, 180);
+        aim(in, 1);
+    }
 
   protected:
     void paintEvent(QPaintEvent *) override {
-        QPainter(this).fillRect(rect(), theme().dark ? QColor(4, 6, 9, 130) : QColor(28, 34, 44, 84));
+        const double shown = in->state() == QVariantAnimation::Running ? in->currentValue().toDouble() : 1;
+        QPainter(this).fillRect(rect(), faded(theme().dark ? QColor(4, 6, 9, 130) : QColor(28, 34, 44, 84), shown));
     }
+
+  private:
+    QVariantAnimation *in;
 };
 } // namespace
 
@@ -374,7 +410,14 @@ QString Dialog::text() const {
 }
 void Dialog::notify(QWidget *parent, const QString &title, const QString &text) {
     Dialog d(parent && parent->isVisible() ? parent->window() : nullptr, title);
-    d.say(text);
+    if (text.size() > 400) { // stays on the screen whatever its length
+        auto *whole = new QPlainTextEdit(text);
+        whole->setReadOnly(true);
+        whole->setAccessibleName(title);
+        whole->setFixedHeight(220);
+        d.body->addWidget(whole);
+    } else
+        d.say(text);
     d.addButton("知道了", Button::Primary, QDialog::Accepted);
     d.exec();
 }
@@ -392,13 +435,32 @@ void Dialog::paintEvent(QPaintEvent *) {
     p.setPen(QPen(t.line, 1));
     p.drawRoundedRect(r.adjusted(.5, .5, -.5, -.5), 20, 20);
 }
-void Dialog::showEvent(QShowEvent *e) {
-    QDialog::showEvent(e);
+void Dialog::fit() {
     layout()->activate();
     setFixedHeight(layout()->hasHeightForWidth() ? layout()->totalHeightForWidth(width()) : layout()->totalSizeHint().height());
     if (auto *parent = parentWidget()) {
-        const QRect frame = parent->window()->geometry();
-        move(frame.center() - rect().center());
+        // Use logical coordinates on the owner's screen, including negative monitor origins.
+        auto *owner = parent->window();
+        QPoint at = owner->geometry().center() - rect().center();
+        if (const auto *display = owner->screen()) {
+            const auto room = display->availableGeometry();
+            at.setX(std::clamp(at.x(), room.x(), room.x() + std::max(0, room.width() - width())));
+            at.setY(std::clamp(at.y(), room.y(), room.y() + std::max(0, room.height() - height())));
+        }
+        move(at);
+    }
+}
+void Dialog::showEvent(QShowEvent *e) {
+    QDialog::showEvent(e);
+    fit();
+    if (const int time = motion(180)) {
+        auto *in = new QPropertyAnimation(this, "windowOpacity", this);
+        in->setDuration(time);
+        in->setStartValue(0.);
+        in->setEndValue(1.);
+        in->start(QAbstractAnimation::DeleteWhenStopped);
+    }
+    if (auto *parent = parentWidget()) {
         if (isModal()) {
             scrim = new Scrim(parent->window());
             scrim->setGeometry(parent->window()->rect());
@@ -440,8 +502,10 @@ QString themeSheet() {
         QLabel {background:transparent;color:@ink;}
         QLabel#soft {color:@soft;}
         QLabel#faint {color:@faint;}
-        QLineEdit#search {background:@plate;border:1px solid transparent;border-radius:11px;padding:0 12px 0 6px;color:@ink;font-size:14px;}
-        QLineEdit#search:focus {background:@hover;border:1px solid @line;}
+        QLineEdit#search, QLineEdit#filter {background:@plate;border:1px solid transparent;border-radius:11px;padding:0 12px 0 6px;color:@ink;font-size:14px;}
+        QLineEdit#search:focus, QLineEdit#filter:focus {background:@hover;border:1px solid @line;}
+        QLineEdit#value {background:@field;border:1px solid transparent;border-radius:11px;padding:0 10px;color:@ink;font-size:14px;}
+        QLineEdit#value:focus {background:@hover;border:1px solid @line;}
         QSpinBox {background:transparent;border:none;color:@ink;font-size:14px;font-weight:600;}
         QSpinBox:disabled {color:@faint;}
         QListWidget {background:transparent;border:none;outline:none;color:@ink;}

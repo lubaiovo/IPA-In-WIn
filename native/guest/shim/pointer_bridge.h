@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 enum { IPAPointerEnabled = 7, IPAPointerSubscribe, IPAPointerNext };
@@ -55,9 +56,21 @@ enum {
     IPAPresentTracePlanesAccepted,  // presentOverlayPlanes returned YES
     IPAPresentTraceFallbackSubmitted,
 };
-enum { IPAPointerDown = 1, IPAPointerMove, IPAPointerUp, IPAPointerCancel };
+enum { IPAPointerDown = 1, IPAPointerMove, IPAPointerUp, IPAPointerCancel, IPAPointerStationary };
+// WebKit HIDEventGenerator.mm, HIDMaxTouchCount. Slots do not move when
+// another finger leaves. A zero phase is an unused slot.
+enum { IPAMaxFingers = 5 };
+typedef struct {
+    double x, y;
+    float pressure, majorRadius, minorRadius;
+    uint32_t phase;
+} IPAFinger;
 typedef struct {
     double x, y; // normalized to the DXGI client area, origin at top left
     uint64_t timestamp; // guest mach_absolute_time units
-    uint32_t phase, reserved;
+    uint32_t phase, reserved; // zero for the original single contact, otherwise a slot bitmap
+    IPAFinger fingers[IPAMaxFingers];
 } IPAPointerEvent;
+// IPAPointerNext still takes the original size. A caller can offer extra
+// space in its third argument. Old hosts ignore it and return only the prefix.
+#define IPA_POINTER_PREFIX offsetof(IPAPointerEvent, fingers)

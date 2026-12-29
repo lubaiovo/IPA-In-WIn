@@ -8,6 +8,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -43,14 +44,29 @@ public:
     void ReleaseOne();
     void ReleaseAll();
 
-    bool ContainsValue(const IR::Inst* inst) const;
+    void Relocate(HostLoc location);
     size_t GetMaxBitWidth() const;
 
     void AddValue(IR::Inst* inst);
 
     void EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const;
 
+    // ipa-runner: back to the state of a new location; keeps the value storage.
+    void Reset() {
+        is_being_used_count = 0;
+        is_scratch = false;
+        is_set_last_use = false;
+        current_references = accumulated_uses = total_uses = 0;
+        ClearValues();
+        max_bit_width = 0;
+    }
+
 private:
+    void ClearValues() {
+        for (auto* value : values) value->SetHostLocation(IR::Inst::Unplaced);
+        values.clear();
+    }
+
     // Current instruction state
     size_t is_being_used_count = 0;
     bool is_scratch = false;
@@ -107,7 +123,11 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order);
+    // The emitter owns both candidate lists for the whole allocation.
+    explicit RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::span<const HostLoc> xmm_order);
+    ~RegAlloc();
+    RegAlloc(const RegAlloc&) = delete;
+    RegAlloc& operator=(const RegAlloc&) = delete;
 
     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
     void RegisterPseudoOperation(IR::Inst* inst);
@@ -159,15 +179,19 @@ public:
 private:
     friend struct Argument;
 
-    std::vector<HostLoc> gpr_order;
-    std::vector<HostLoc> xmm_order;
+    std::span<const HostLoc> gpr_order;
+    std::span<const HostLoc> xmm_order;
 
-    HostLoc SelectARegister(const std::vector<HostLoc>& desired_locations) const;
-    std::optional<HostLoc> ValueLocation(const IR::Inst* value) const;
+    HostLoc SelectARegister(std::span<const HostLoc> desired_locations) const;
+    std::optional<HostLoc> ValueLocation(const IR::Inst* value) const {
+        const auto index = value->HostLocation();
+        if (index == IR::Inst::Unplaced) return std::nullopt;
+        return static_cast<HostLoc>(index);
+    }
 
-    HostLoc UseImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations);
-    HostLoc UseScratchImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations);
-    HostLoc ScratchImpl(const std::vector<HostLoc>& desired_locations);
+    HostLoc UseImpl(IR::Value use_value, std::span<const HostLoc> desired_locations);
+    HostLoc UseScratchImpl(IR::Value use_value, std::span<const HostLoc> desired_locations);
+    HostLoc ScratchImpl(std::span<const HostLoc> desired_locations);
     void DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc);
     void DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst);
 
@@ -181,6 +205,13 @@ private:
     HostLoc FindFreeSpill() const;
 
     std::vector<HostLocInfo> hostloc_info;
+    // ipa-runner: locations below this index are all that were ever changed in
+    // this block (registers, then the spill slots in use). The scans of every
+    // IR instruction stop here instead of visiting all 96 spill slots.
+    size_t used_locations = NonSpillHostLocCount;
+    // Locations changed through LocInfo since the last EndOfAllocScope, one
+    // bit each: only those can have references or locks to release.
+    std::array<u64, 4> touched{};
     HostLocInfo& LocInfo(HostLoc loc);
     const HostLocInfo& LocInfo(HostLoc loc) const;
 

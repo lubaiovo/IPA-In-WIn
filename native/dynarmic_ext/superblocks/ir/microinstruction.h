@@ -6,10 +6,12 @@
 #pragma once
 
 #include <array>
+#include <initializer_list>
 
 #include <mcl/container/intrusive_list.hpp>
 #include <mcl/stdint.hpp>
 
+#include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/value.h"
 
 namespace Dynarmic::IR {
@@ -19,6 +21,24 @@ enum class Type;
 
 constexpr size_t max_arg_count = 4;
 
+// One read-only record per opcode. Keep the arity and argument types
+// together for checked access even in a Release build.
+namespace OpcodeInfo {
+struct Meta {
+    const char* name;
+    Type type;
+    unsigned count;
+    std::array<Type, max_arg_count> args{};
+
+    constexpr Meta(const char* name, Type type, std::initializer_list<Type> types)
+            : name(name), type(type), count(static_cast<unsigned>(types.size())) {
+        size_t i = 0;
+        for (auto arg : types) args.at(i++) = arg;
+    }
+};
+extern const std::array<Meta, OpcodeCount> opcode_info;
+}  // namespace OpcodeInfo
+
 /**
  * A representation of a microinstruction. A single ARM/Thumb instruction may be
  * converted into zero or more microinstructions.
@@ -27,6 +47,7 @@ class Inst final : public mcl::intrusive_list_node<Inst> {
 public:
     explicit Inst(Opcode op)
             : op(op) {}
+    Inst(Opcode op, std::initializer_list<Value> initial);
 
     /// Determines whether or not this instruction performs an arithmetic shift.
     bool IsArithmeticShift() const;
@@ -136,9 +157,14 @@ public:
     /// Get the type this instruction returns.
     Type GetType() const;
     /// Get the number of arguments this instruction has.
-    size_t NumArgs() const;
+    size_t NumArgs() const { return Info().count; }
 
-    Value GetArg(size_t index) const;
+    Value GetArg(size_t index) const {
+        const auto& info = Info();
+        if (index >= info.count || (args[index].IsEmpty() && info.args[index] != Type::Opaque)) [[unlikely]]
+            BadArgument(index);
+        return args[index];
+    }
     void SetArg(size_t index, Value value);
 
     void Invalidate();
@@ -151,13 +177,23 @@ public:
     void SetName(unsigned value) { name = value; }
     unsigned GetName() const { return name; }
 
+    // Transient, owned by the allocator emitting this block. Instructions
+    // inserted after NamingPass have no unique name, but each has this slot.
+    static constexpr unsigned Unplaced = ~0u;
+    unsigned HostLocation() const { return host_location; }
+    void SetHostLocation(unsigned location) { host_location = location; }
+
 private:
+    friend class Value;
+    const OpcodeInfo::Meta& Info() const { return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)); }
+    [[noreturn]] void BadArgument(size_t index) const;
     void Use(const Value& value);
     void UndoUse(const Value& value);
 
     Opcode op;
     unsigned use_count = 0;
     unsigned name = 0;
+    unsigned host_location = Unplaced;
     std::array<Value, max_arg_count> args;
 
     // Linked list of pseudooperations associated with this instruction.

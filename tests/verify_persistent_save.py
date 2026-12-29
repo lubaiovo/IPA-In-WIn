@@ -31,7 +31,7 @@ def verify(runner, cache):
             (second, "first", "empty", "fresh isolated"),
             (app, "first", "read", "SQLite sum 42 and integrity"),
         ]:
-            result = subprocess.run([runner, fixture, "--dyld-cache", cache, "--dyld-start", "--device-state", base/device,
+            result = subprocess.run([runner, fixture, "--dyld-cache", cache, "--dyld-start", "--mute-audio", "--device-state", base/device,
                                      "--", action], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
             print(result.stdout + result.stderr, flush=True)
             match = re.search(r"^container (\S+)$", result.stdout, re.M)

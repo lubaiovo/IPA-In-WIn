@@ -39,6 +39,9 @@ struct VerifiedCode {
     std::vector<PageMismatch> decrypted;
     // F_ADDSIGS authenticates this directory, not the vnode's pages.
     std::vector<uint8_t> detached_directory;
+    // Host prediction only. Never substitute this for cdhash in guest APIs.
+    // Zero when detached, unverified, or prediction data was unavailable.
+    std::array<uint8_t, 20> history_id{};
 };
 
 // Darwin errno, or no result if evaluation needs an unimplemented policy.

@@ -13,7 +13,7 @@ class QWidget;
 
 struct Theme {
     bool dark = true;
-    QColor base, panel, ink, soft, faint, plate, plateHover, line, danger, good;
+    QColor base, panel, ink, soft, faint, plate, plateHover, line, danger, good, warn;
 };
 const Theme &theme();
 // "dark", "light" or anything else for the setting of Windows.
@@ -57,6 +57,6 @@ struct Screen {
     int width = 390, height = 844;
     bool landscape = false;
 };
-Screen currentScreen(const Library &lib);
+Screen currentScreen(const Library &lib, const QString &id = {}); // of one application, or the shared one
 // The device at its real proportions, showing the launch screen of an application.
 void drawDevice(QPainter &p, const QRectF &area, const Screen &screen, const Artwork *art, double iconScale = 1);

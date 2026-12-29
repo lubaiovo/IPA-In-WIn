@@ -1,10 +1,12 @@
 #include "window.h"
 #include "hero.h"
+#include "job_bar.h"
+#include "pages.h"
 #include "shelf.h"
-#include "widgets.h"
 #include <QtConcurrent>
 #include <QtWidgets>
 #include <cmath>
+#include <utility>
 #ifdef Q_OS_WIN
 #include <dwmapi.h>
 #include <windowsx.h>
@@ -14,6 +16,50 @@
 namespace {
 constexpr int barHeight = 64, margin = 40;
 
+QString foldedSearchText(const QString &text) {
+    // Archive filenames and query input may use different Unicode compositions.
+    return text.normalized(QString::NormalizationForm_C).toCaseFolded().normalized(QString::NormalizationForm_C);
+}
+
+QString visibleImportFailures(const QStringList &issues, const QStringList &inputs, const QString &workspace) {
+    QString details = issues.join("\n\n");
+    const auto hide = [&](const QString &path, const QString &label) {
+        if (path.isEmpty() || QDir(path).isRoot())
+            return;
+        details.replace(QDir::toNativeSeparators(path), label, Qt::CaseInsensitive);
+        details.replace(QDir::fromNativeSeparators(path), label, Qt::CaseInsensitive);
+    };
+    // Keep the name needed to retry, but don't copy the user's folders into the dialog.
+    for (const auto &input : inputs) {
+        const QFileInfo file(input);
+        hide(file.absoluteFilePath(), file.fileName());
+    }
+    hide(workspace, "应用库目录");
+    for (const auto &input : inputs)
+        hide(QFileInfo(input).absolutePath(), "来源目录");
+    return details;
+}
+
+void showImportFailures(QWidget *owner, const QString &title, const QStringList &issues,
+                        const QStringList &inputs, const QString &workspace) {
+    Dialog dialog(owner, title, 560);
+    dialog.say(QString("有 %1 条安装失败信息。").arg(issues.size()));
+    const QString text = visibleImportFailures(issues, inputs, workspace);
+    auto *details = new QPlainTextEdit(text);
+    details->setObjectName("importFailureDetails");
+    details->setAccessibleName("安装失败详情");
+    details->setReadOnly(true);
+    const auto *screen = owner->screen();
+    details->setFixedHeight(screen ? std::clamp(screen->availableGeometry().height() / 3, 120, 270) : 220);
+    dialog.body->addWidget(details);
+    auto *copy = dialog.addButton("复制全部", Button::Plate, -1);
+    QObject::connect(copy, &QAbstractButton::clicked, &dialog, [details, copy] {
+        QApplication::clipboard()->setText(details->toPlainText());
+        copy->setText("已复制");
+    });
+    dialog.setDefault(dialog.addButton("知道了", Button::Primary, QDialog::Accepted));
+    dialog.exec();
+}
 QString openedText(const QString &iso) {
     const auto when = QDateTime::fromString(iso, Qt::ISODate);
     if (!when.isValid())
@@ -24,6 +70,25 @@ QString openedText(const QString &iso) {
            : days == 1 ? "昨天 " + time + " 打开过"
                        : when.date().toString(when.date().year() == QDate::currentDate().year() ? "M月d日" : "yyyy年M月d日") +
                              " 打开过";
+}
+
+QStringList searchWords(const QString &sought) {
+    return foldedSearchText(sought.simplified()).split(u' ', Qt::SkipEmptyParts);
+}
+
+bool matches(const Entry &e, const QStringList &words) {
+    if (words.isEmpty())
+        return true;
+    const auto fields = foldedSearchText(e.title + u' ' + e.id + u' ' + QFileInfo(e.path).fileName() + u' ' + QFileInfo(e.source).fileName());
+    return std::all_of(words.cbegin(), words.cend(), [&](const auto &word) { return fields.contains(word); });
+}
+// The path of the application that was opened last and is still there.
+QString lastOpened(const QVector<Entry> &entries, const QJsonObject &state) {
+    for (const auto &id : state.value("recent").toArray())
+        for (const auto &e : entries)
+            if (e.key() == id.toString())
+                return e.path;
+    return {};
 }
 
 class WindowButton final : public QAbstractButton {
@@ -131,12 +196,9 @@ class Backdrop final : public QWidget {
         update();
     }
 
-  protected:
-    void paintEvent(QPaintEvent *e) override {
+    void draw(QPainter &p) {
         if (now.size() != (size() + QSize(1, 1)) / 2)
             now = compose();
-        QPainter p(this);
-        p.setClipRegion(e->region());
         p.setRenderHint(QPainter::SmoothPixmapTransform);
         const bool running = fade->state() == QVariantAnimation::Running && !before.isNull();
         if (running) {
@@ -150,6 +212,13 @@ class Backdrop final : public QWidget {
             p.setPen(theme().line);
             p.drawRect(rect().adjusted(0, 0, -1, -1));
         }
+    }
+
+  protected:
+    void paintEvent(QPaintEvent *e) override {
+        QPainter p(this);
+        p.setClipRegion(e->region());
+        draw(p);
     }
 
   private:
@@ -186,25 +255,105 @@ class Backdrop final : public QWidget {
     }
 };
 
+// One page gives way to another. Both are pictures, painted over the page that is already open and usable below, so
+// nothing has to be laid out while they move.
+class Curtain final : public QWidget {
+  public:
+    Curtain(Backdrop *room, const QRect &area, Turn how, QPixmap before, QPixmap after)
+        : QWidget(room), room(room), how(how), before(std::move(before)), after(std::move(after)) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        if (!this->after.isNull())
+            setAttribute(Qt::WA_OpaquePaintEvent);
+        setGeometry(area);
+        const bool deeper = how == Turn::Push || how == Turn::Pop;
+        curve = QEasingCurve(QEasingCurve::BezierSpline); // starts fast and settles softly, like pages of iOS
+        curve.addCubicBezierSegment({.3, .72}, {.1, 1}, {1, 1});
+        // The animation keeps the time; the timer paints more often than its 60 times a second.
+        time = new QVariantAnimation(this);
+        time->setStartValue(0.);
+        time->setEndValue(1.);
+        time->setDuration(motion(deeper ? 420 : 300));
+        connect(time, &QVariantAnimation::finished, this, [this] {
+            hide();
+            deleteLater();
+        });
+        auto *frames = new QTimer(this);
+        frames->setTimerType(Qt::PreciseTimer);
+        connect(frames, &QTimer::timeout, this, [this] { update(); });
+        frames->start(7);
+        clock.start();
+        time->start();
+        show();
+        raise();
+    }
+
+  protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        const double x = curve.valueForProgress(std::min(1., clock.elapsed() / double(std::max(1, time->duration()))));
+        if (after.isNull()) { // the former look of the window, over the new one
+            p.setOpacity(1 - x);
+            p.drawPixmap(0, 0, before);
+            return;
+        }
+        p.save();
+        p.translate(-pos());
+        room->draw(p);
+        p.restore();
+        const double w = width(), h = height();
+        const auto draw = [&](const QPixmap &page, double dx, double dy, double opacity) {
+            p.setOpacity(std::clamp(opacity, 0., 1.));
+            p.drawPixmap(QPointF(dx, dy), page);
+        };
+        if (how == Turn::Push || how == Turn::Pop) {
+            const bool push = how == Turn::Push;
+            const double edge = w * (push ? 1 - x : x), out = push ? x : 1 - x; // of the upper page
+            p.setClipRect(QRectF(0, 0, edge, h));
+            draw(push ? before : after, -w * .28 * out, 0, 1 - out);
+            p.setClipping(false);
+            draw(push ? after : before, edge, 0, 1 - .5 * (1 - out));
+            return;
+        }
+        const double away = how == Turn::Fade ? 0 : how == Turn::Left || how == Turn::Right ? 90 : 44;
+        const double sign = how == Turn::Right || how == Turn::Down ? -1 : 1;
+        const bool across = how == Turn::Left || how == Turn::Right;
+        const double leaves = -sign * away * x, enters = sign * away * (1 - x);
+        draw(before, across ? leaves : 0, across ? 0 : leaves, 1 - x * 1.7);
+        draw(after, across ? enters : 0, across ? 0 : enters, x * 1.3 - .3);
+    }
+
+  private:
+    Backdrop *room;
+    Turn how;
+    QPixmap before, after;
+    QEasingCurve curve;
+    QVariantAnimation *time;
+    QElapsedTimer clock;
+};
+
 class EmptyView final : public QWidget {
   public:
     Button *action;
     explicit EmptyView(QWidget *parent = nullptr) : QWidget(parent) {
-        action = new Button("选择 IPA 文件", Button::Primary, "plus", this);
-        action->adjustSize();
+        action = new Button({}, Button::Primary, {}, this);
     }
-    void say(const QString &g, const QString &h, const QString &d, bool offer) {
+    // Without a name for the button there is none.
+    void say(const QString &g, const QString &h, const QString &d, const QString &button = {}, const QString &sign = {}) {
         glyph = g;
         heading = h;
         detail = d;
-        action->setVisible(offer);
+        setAccessibleName(heading);
+        setAccessibleDescription(detail);
+        action->setText(button);
+        action->setGlyph(sign);
+        action->adjustSize();
+        action->setVisible(!button.isEmpty());
+        place();
         update();
     }
 
   protected:
-    void resizeEvent(QResizeEvent *) override {
-        action->move((width() - action->width()) / 2, height() / 2 + 72);
-    }
+    void resizeEvent(QResizeEvent *) override { place(); }
     void paintEvent(QPaintEvent *) override {
         const auto &t = theme();
         QPainter p(this);
@@ -215,7 +364,8 @@ class EmptyView final : public QWidget {
         drawGlyph(p, glyph, plate.adjusted(27, 27, -27, -27), t.soft);
         p.setFont(type(20, 600));
         p.setPen(t.ink);
-        p.drawText(QRectF(0, cy - 4, width(), 30), Qt::AlignCenter, heading);
+        p.drawText(QRectF(0, cy - 4, width(), 30), Qt::AlignCenter,
+                   QFontMetricsF(p.font()).elidedText(heading, Qt::ElideRight, width() - 40));
         p.setFont(type(14));
         p.setPen(t.soft);
         p.drawText(QRectF(0, cy + 30, width(), 24), Qt::AlignCenter, detail);
@@ -223,9 +373,15 @@ class EmptyView final : public QWidget {
 
   private:
     QString glyph, heading, detail;
+    void place() { action->move((width() - action->width()) / 2, height() / 2 + 72); }
 };
 
-Studio::Studio(Library library) : lib(std::move(library)), state(readObject(lib.statePath())) {
+Studio::Studio(Library library) : lib(std::move(library)) {
+    try {
+        state = lib.settled(readObject(lib.statePath()));
+    } catch (const std::exception &) {
+        damagedState = true; // persist rechecks the file before allowing a replacement
+    }
     setWindowFlag(Qt::FramelessWindowHint);
     setWindowTitle("IPA Studio");
     QPixmap mark(128, 128);
@@ -235,8 +391,13 @@ Studio::Studio(Library library) : lib(std::move(library)), state(readObject(lib.
         drawBrand(p, {4, 4, 120, 120});
     }
     setWindowIcon(mark);
+    setMinimumSize(880, 560);
     resize(1180, 800);
-    setMinimumSize(920, 620);
+    if (QGuiApplication::platformName() == "windows") { // a small notebook has less room than that
+        const QRect room = screen()->availableGeometry();
+        resize(size().boundedTo({room.width() * 23 / 25, room.height() * 23 / 25}).expandedTo(minimumSize()));
+        move(room.center() - rect().center());
+    }
     setAcceptDrops(true);
     applyTheme(state.value("appearance").toString());
     compact = state.value("listView").toBool();
@@ -279,7 +440,7 @@ Studio::Studio(Library library) : lib(std::move(library)), state(readObject(lib.
     importButton->setToolTip("导入 IPA 文件（Ctrl+O），也可以直接拖进窗口");
     top->addWidget(importButton);
     settingsButton = new Button({}, Button::Ghost, "settings");
-    settingsButton->setToolTip("设置");
+    settingsButton->setToolTip("设置（Ctrl+逗号）");
     settingsButton->setAccessibleName("设置");
     top->addWidget(settingsButton);
     top->addSpacing(14);
@@ -298,7 +459,7 @@ Studio::Studio(Library library) : lib(std::move(library)), state(readObject(lib.
     layout->setSpacing(0);
     hero = new Hero;
     hero->hide();
-    hero->chooseDevice = [this] { settings(); };
+    hero->chooseDevice = [this] { openPage("app"); };
     layout->addWidget(hero);
     auto *line = new QHBoxLayout;
     line->setContentsMargins(margin, 10, margin, 12);
@@ -322,20 +483,36 @@ Studio::Studio(Library library) : lib(std::move(library)), state(readObject(lib.
     empty = new EmptyView;
     shelf->addWidget(empty);
     layout->addLayout(shelf, 1);
+    preparationStatus = new QLabel;
+    preparationStatus->setObjectName("preparationStatus");
+    preparationStatus->setAlignment(Qt::AlignCenter);
+    preparationStatus->setFont(type(13, 400));
+    preparationStatus->setContentsMargins(0, 0, 0, 8);
+    preparationStatus->hide();
+    layout->addWidget(preparationStatus);
     pages->addWidget(home);
+    installBar = new JobBar("安装应用");
+    installBar->setObjectName("importBar");
+    setupBar = new JobBar("系统文件");
+    setupBar->setObjectName("setupBar");
+    shell->addWidget(installBar);
+    shell->addWidget(setupBar);
 
     veil = new Veil(this);
     veil->setAttribute(Qt::WA_TransparentForMouseEvents);
     veil->hide();
-    toast = new Toast(this);
+    toast = new Toast(this, pages);
 
     const auto choose = [this] {
         importPaths(QFileDialog::getOpenFileNames(this, "导入 IPA", {}, "iOS 应用 (*.ipa)"));
     };
     connect(importButton, &QAbstractButton::clicked, this, choose);
-    connect(empty->action, &QAbstractButton::clicked, this, choose);
+    // The empty library offers what comes first, see explainEmpty.
+    connect(empty->action, &QAbstractButton::clicked, this, [this, choose] {
+        systemFiles && systemFiles->state != SystemFiles::Ready && !setup.running() ? openPage("environment") : choose();
+    });
     connect(settingsButton, &QAbstractButton::clicked, this,
-            [this] { pages->currentIndex() ? chooseSection(section) : settings(); });
+            [this] { pages->currentIndex() && !pageName.startsWith("app") ? chooseSection(section) : settings(); });
     connect(search, &QLineEdit::textChanged, this, [this] {
         if (pages->currentIndex())
             chooseSection("library");
@@ -344,13 +521,47 @@ Studio::Studio(Library library) : lib(std::move(library)), state(readObject(lib.
     });
     connect(hero->open, &QAbstractButton::clicked, this, [this] { launch(); });
     connect(hero->favorite, &QAbstractButton::clicked, this, [this] { markFavorite(); });
+    connect(hero->reveal, &QAbstractButton::clicked, this, [this] { revealApp(); });
+    connect(hero->quit, &QAbstractButton::clicked, this, [this] { quitApp(); });
     connect(hero->more, &QAbstractButton::clicked, this,
-            [this] { contextMenu(grid->visualItemRect(grid->currentItem()).center()); });
+            [this] { appMenu(hero->more->mapToGlobal(QPoint(0, hero->more->height() + 6))); });
+    connect(installBar->action, &QAbstractButton::clicked, this, [this] {
+        queuedImports.clear();
+        if (installing)
+            installing->watch->stop = true;
+        renewInstall();
+    });
+    connect(setupBar->action, &QAbstractButton::clicked, this, [this] { openPage("environment"); });
+    setup.changed = [this] { renewSetup(); };
+    setup.finished = [this] { setupEnded(); };
+    trial.finished = [this] { trialEnded(); };
+    startupDelay.setInterval(4000);
+    resumeDelay.setInterval(10000);
+    for (auto *delay : {&startupDelay, &resumeDelay}) {
+        delay->setSingleShot(true);
+        delay->setTimerType(Qt::PreciseTimer);
+        connect(delay, &QTimer::timeout, this, &Studio::startPreparation);
+    }
+    // Power notifications can be missed across sleep. Poll only while there's work.
+    powerWatch.setInterval(2000);
+    connect(&powerWatch, &QTimer::timeout, this, [this] {
+        if (onBattery())
+            pausePreparation();
+        else
+            startPreparation();
+    });
+    lookout.setInterval(500);
+    connect(&lookout, &QTimer::timeout, this, [this] { lookAtRunning(); });
+    installClock.setInterval(200);
+    connect(&installClock, &QTimer::timeout, this, [this] { renewInstall(); });
     views->changed = [this](const QString &id) {
+        const QPixmap before = picture(grid);
         compact = id == "list";
         state["listView"] = compact;
         persist();
         layoutGrid();
+        grid->doItemsLayout();
+        turn(Turn::Fade, before, grid);
     };
     connect(grid, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *it, QListWidgetItem *) { present(it); });
     connect(grid, &QListWidget::itemActivated, this, [this] { launch(); });
@@ -362,23 +573,57 @@ Studio::Studio(Library library) : lib(std::move(library)), state(readObject(lib.
     });
     auto *open = new QShortcut(QKeySequence::Open, this);
     connect(open, &QShortcut::activated, this, choose);
+    auto *again = new QShortcut(Qt::Key_F5, this);
+    connect(again, &QShortcut::activated, this, [this] {
+        load();
+        if (systemFiles && !setup.running())
+            lookAtSystemFiles();
+    });
+    auto *adjust = new QShortcut(QKeySequence("Ctrl+,"), this);
+    connect(adjust, &QShortcut::activated, this, [this] { settings(); });
+    // From the search on to its results without the mouse.
+    connect(search, &QLineEdit::returnPressed, this, [this] {
+        if (grid->count())
+            grid->setFocus(Qt::ShortcutFocusReason);
+    });
     connect(qGuiApp->styleHints(), &QStyleHints::colorSchemeChanged, this, [this] { retheme(); });
     retheme();
     chooseSection("library");
-    updateDevice();
+}
+
+// Without what lies behind it.
+QPixmap Studio::picture(QWidget *part) const {
+    if (!isVisible() || !motion(1))
+        return {};
+    QPixmap image(part->size() * devicePixelRatioF());
+    image.setDevicePixelRatio(devicePixelRatioF());
+    image.fill(Qt::transparent);
+    part->render(&image, QPoint(), QRegion(), QWidget::DrawChildren);
+    return image;
+}
+void Studio::turn(Turn how, const QPixmap &before, QWidget *part) {
+    delete curtain;
+    if (how == Turn::None || before.isNull())
+        return;
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest); // a page that was just made has its places now
+    for (auto *a : part->findChildren<QVariantAnimation *>())
+        if (a->state() == QVariantAnimation::Running)
+            a->setCurrentTime(a->duration());
+    curtain = new Curtain(backdrop, {part->mapTo(backdrop, QPoint()), part->size()}, how, before, picture(part));
 }
 
 void Studio::retheme() {
+    const QPixmap before = isVisible() && motion(1) ? backdrop->grab() : QPixmap();
     applyTheme(state.value("appearance").toString());
     setStyleSheet(themeSheet());
     search->actions().first()->setIcon(glyphIcon("search", theme().soft));
     backdrop->retheme();
-    if (const auto *e = current())
-        hero->open->setColors(artwork(*e)->accent(), artwork(*e)->onAccent());
+    present(grid->currentItem()); // the colors of its buttons
     for (auto *w : findChildren<QWidget *>())
-        w->update();
-    if (pages->currentIndex())
-        settings();
+        w->update(); // everything looks its colors up while painting, so an open page can stay as it is
+    delete curtain;
+    if (!before.isNull())
+        curtain = new Curtain(backdrop, backdrop->rect(), Turn::Fade, before, {});
 }
 
 // --- The frame -----------------------------------------------------------------
@@ -401,6 +646,8 @@ void Studio::showEvent(QShowEvent *e) {
 bool Studio::nativeEvent(const QByteArray &kind, void *message, qintptr *result) {
 #ifdef Q_OS_WIN
     const auto *msg = static_cast<MSG *>(message);
+    if (msg->message == WM_POWERBROADCAST && msg->wParam == PBT_APMPOWERSTATUSCHANGE && powerWatch.isActive())
+        QTimer::singleShot(0, this, [this] { onBattery() ? pausePreparation() : startPreparation(); });
     if (framed && msg->message == WM_NCCALCSIZE && msg->wParam) {
         auto &area = reinterpret_cast<NCCALCSIZE_PARAMS *>(msg->lParam)->rgrc[0];
         if (IsZoomed(msg->hwnd)) { // Windows places the borders of a maximized window outside the screen
@@ -442,38 +689,235 @@ void Studio::changeEvent(QEvent *e) {
 void Studio::resizeEvent(QResizeEvent *e) {
     QMainWindow::resizeEvent(e);
     veil->setGeometry(rect());
+    delete curtain;
+    if ((e->oldSize().height() < roomForBars) != (height() < roomForBars))
+        renewSetup();
 }
 void Studio::keyPressEvent(QKeyEvent *e) {
     if (e->key() == Qt::Key_Escape && pages->currentIndex())
-        chooseSection(section);
+        leavePage();
     else if (e->key() == Qt::Key_Escape && !search->text().isEmpty())
         search->clear();
+    else if (e->key() == Qt::Key_Down && search->hasFocus() && grid->count())
+        grid->setFocus(Qt::ShortcutFocusReason);
     else
         QMainWindow::keyPressEvent(e);
 }
 
-void Studio::persist() {
+bool Studio::persist() {
+    state["workspace"] = lib.workspace; // see Library::settled
     try {
+        if (damagedState) {
+            // Preserve the original until the first ordinary save, even across a read-only session.
+            const auto path = lib.statePath();
+            if (QFileInfo::exists(path)) {
+                try {
+                    readObject(path);
+                    throw std::runtime_error("设置文件已在别处修复，请重新打开 IPA Studio。");
+                } catch (const InvalidJson &) {
+                    if (!QFile::copy(path, path + ".坏的-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")))
+                        throw std::runtime_error("无法备份损坏的设置文件，未覆盖原文件。请检查文件夹权限和磁盘空间后再试。");
+                }
+            }
+            damagedState = false;
+        }
         saveObject(lib.statePath(), state);
+        return true;
     } catch (const std::exception &e) {
-        Dialog::notify(this, "设置未保存", QString::fromUtf8(e.what()));
+        notifyLater("设置未保存", QString::fromUtf8(e.what()));
+        return false;
     }
 }
-void Studio::load(bool sync) {
+void Studio::notifyLater(const QString &title, const QString &text) {
+    QTimer::singleShot(0, this, [=, this] { Dialog::notify(this, title, text); });
+}
+Studio::~Studio() {
+    stopPreparation();
+}
+
+void Studio::queuePreparations(const InstallWatch &watch) {
+    if (!isVisible()) // an accepted import can outlive the window
+        return;
+    if (!watch.existing.isEmpty()) {
+        const auto recent = state.value("recent").toArray();
+        QHash<QString, int> order;
+        for (int i = 0; i < recent.size(); ++i)
+            order.insert(recent[i].toString(), i);
+        auto checks = watch.existing;
+        std::stable_sort(checks.begin(), checks.end(), [&](const auto &a, const auto &b) {
+            return order.value(a.id, recent.size()) < order.value(b.id, recent.size());
+        });
+        preparations.append(checks);
+        startupDelay.start();
+    }
+    for (const auto &item : watch.installed) {
+        // Keep new installations ahead of the startup sweep, even when that sweep is disabled.
+        stopPreparation(item.id);
+        auto at = std::find_if(preparations.begin(), preparations.end(), [](const auto &job) {
+            return job.kind != Preparation::Install && job.kind != Preparation::Graphics;
+        });
+        preparations.insert(at, item);
+    }
+    if (!preparations.isEmpty())
+        queueGraphics();
+}
+
+// Ahead of the applications, as the first page of each of them needs it.
+void Studio::queueGraphics() {
+    const auto graphics = [](const auto &job) { return job.kind == Preparation::Graphics; };
+    if ((preparation && graphics(preparing)) || std::any_of(preparations.cbegin(), preparations.cend(), graphics) ||
+        !lib.graphicsWanted())
+        return;
+    preparations.prepend({Preparation::Graphics, {}, {}, {}, [lib = lib](QProcess &process) { return lib.prepareGraphics(process); }});
+}
+
+bool Studio::onBattery() const {
+#ifdef IPA_STUDIO_LAUNCH_PROBE
+    if (batteryFixture)
+        return batteryFixture();
+#endif
+#ifdef Q_OS_WIN
+    SYSTEM_POWER_STATUS power{};
+    return GetSystemPowerStatus(&power) && power.ACLineStatus == 0;
+#else
+    return false;
+#endif
+}
+
+void Studio::updatePreparationStatus() {
+    if (!preparation || preparing.kind == Preparation::Check)
+        return preparationStatus->hide();
+    const bool english = QLocale::system().language() == QLocale::English;
+    if (preparing.kind == Preparation::Graphics) {
+        preparationStatus->setText(english ? QStringLiteral("Preparing the interface…") : QStringLiteral("正在准备系统界面…"));
+        return preparationStatus->show();
+    }
+    const int left = 1 + std::count_if(preparations.cbegin(), preparations.cend(), [this](const auto &job) {
+        return job.kind == Preparation::Install || (job.kind == Preparation::Upgrade && prepareExisting());
+    });
+    preparationStatus->setText(english
+                                   ? (left == 1 ? QStringLiteral("Preparing 1 app…") : QString("Preparing %1 apps…").arg(left))
+                                   : QString("正在准备 %1 个应用…").arg(left));
+    preparationStatus->show();
+}
+
+void Studio::startPreparation() {
+    if (preparation || loading || setup.running() || !isVisible() || !running.isEmpty() || resumeDelay.isActive())
+        return;
+    // Installations are at the front, after nothing but the graphics.
+    const bool installed = std::any_of(preparations.cbegin(), preparations.cend(),
+                                       [](const auto &job) { return job.kind == Preparation::Install; });
+    if (preparations.isEmpty() || (!installed && (!prepareExisting() || startupDelay.isActive())))
+        return powerWatch.stop();
+    if (!powerWatch.isActive())
+        powerWatch.start();
+    if (onBattery())
+        return;
+
+    preparing = preparations.takeFirst();
+    auto process = std::make_unique<QProcess>();
+    QDir().mkpath(lib.workspace + "/app/logs");
+    try {
+        preparationLease = preparing.configure(*process);
+    } catch (const std::exception &e) {
+        return finishPreparation(QString::fromUtf8(e.what()));
+    }
+    if (preparing.kind == Preparation::Check)
+        process->setArguments(process->arguments() << "--check");
+    preparation = process.release();
+    preparation->setParent(this);
+    connect(preparation, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            finishPreparation(preparation->errorString());
+    });
+    connect(preparation, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        if (preparing.kind == Preparation::Check && status == QProcess::NormalExit) {
+            // All versions of a bundle share a single receipt. Keep any matching version;
+            // otherwise repair at most one, after all the read-only checks have finished.
+            const auto key = preparing.id.toCaseFolded();
+            const auto match = [&](const auto &job) {
+                return job.kind == Preparation::Upgrade && job.id.toCaseFolded() == key;
+            };
+            if (code == 0) {
+                readyBundles.insert(key);
+                preparations.removeIf(match);
+            } else if (code == 1 && !readyBundles.contains(key) &&
+                       std::none_of(preparations.cbegin(), preparations.cend(), match)) {
+                auto repair = preparing;
+                repair.kind = Preparation::Upgrade;
+                preparations.append(repair);
+            }
+        }
+        if (preparing.kind == Preparation::Graphics)
+            lib.graphicsEnded(status == QProcess::NormalExit && code == 0);
+        finishPreparation(QString("exit %1").arg(code));
+    });
+    updatePreparationStatus();
+    preparation->start();
+}
+
+void Studio::finishPreparation(const QString &result) {
+    QFile log(lib.workspace + "/app/logs/first-open.log");
+    if (log.open(QIODevice::WriteOnly | QIODevice::Append))
+        log.write(QString("[studio] %1%2: %3\n")
+                      .arg(preparing.kind == Preparation::Check ? "check " : preparing.kind == Preparation::Graphics ? "graphics" : "",
+                           preparing.id, result).toUtf8());
+    preparationLease.reset();
+    if (preparation) // none when it could not even be configured
+        preparation->deleteLater();
+    preparation = nullptr;
+    preparing = {};
+    updatePreparationStatus();
+    if (preparations.isEmpty())
+        powerWatch.stop();
+    else
+        QTimer::singleShot(0, this, &Studio::startPreparation);
+}
+
+void Studio::pausePreparation() {
+    if (!preparation)
+        return;
+    // A new install might have arrived while an upgrade was running.
+    auto at = std::find_if(preparations.begin(), preparations.end(), [this](const auto &job) {
+        return preparing.kind == Preparation::Install || preparing.kind == Preparation::Graphics ||
+               (job.kind != Preparation::Install && job.kind != Preparation::Graphics);
+    });
+    preparations.insert(at, preparing);
+    terminatePreparation();
+}
+
+void Studio::stopPreparation(const QString &id) {
+    preparations.removeIf([&](const auto &job) { return id.isEmpty() || job.id.compare(id, Qt::CaseInsensitive) == 0; });
+    if (preparation && (id.isEmpty() || !preparing.id.compare(id, Qt::CaseInsensitive)))
+        terminatePreparation();
+    else
+        updatePreparationStatus();
+}
+
+void Studio::terminatePreparation() {
+    preparation->disconnect(this);
+    preparation->kill();
+    preparation->waitForFinished(-1); // release the runner's writer lock before the next operation
+    finishPreparation("stopped");
+}
+
+void Studio::load(bool sync, bool cancelledImport) {
     if (loading)
         return;
     if (sync) {
+        fresh = false;
         entries = lib.scan();
         art.clear();
         refresh();
         return;
     }
     loading = true;
-    importButton->setEnabled(false);
-    if (entries.isEmpty())
-        empty->say("grid", "正在读取应用库", "第一次安装会解压 IPA，可能要等一会儿", false);
+    beginInstall({}); // of packages that were put into app/apps by hand
+    installing->watch->collectExisting = fresh;
+    installing->watch->stop = cancelledImport; // list installed slots without retrying the same IPA
+    explainEmpty();
     auto watcher = new QFutureWatcher<QVector<Entry>>(this);
-    connect(watcher, &QFutureWatcher<QVector<Entry>>::finished, this, [this, watcher] {
+    connect(watcher, &QFutureWatcher<QVector<Entry>>::finished, this, [this, watcher, watch = installing->watch] {
         QString error;
         try {
             entries = watcher->result();
@@ -482,13 +926,27 @@ void Studio::load(bool sync) {
         }
         watcher->deleteLater();
         loading = false;
+        installing.reset();
+        queuePreparations(*watch);
+        renewInstall();
         art.clear();
-        importButton->setEnabled(true);
+        const bool first = std::exchange(fresh, false);
+        if (first && arrived.isEmpty())
+            arrived = lastOpened(entries, state);
         refresh();
+        if (first && !pages->currentIndex() && !search->hasFocus())
+            grid->setFocus(Qt::OtherFocusReason); // the arrows and Enter work at once
+        renewSetup();
+        if (pages->currentIndex() && pageName == "storage")
+            openPage("storage"); // what it lists may be installed again
+        if (watch->stop)
+            toast->say("已取消。已经装好的不受影响。");
         if (!error.isEmpty())
             Dialog::notify(this, "应用库读取失败", error);
+        startQueuedImports();
+        startPreparation();
     });
-    watcher->setFuture(QtConcurrent::run([lib = lib] { return lib.scan(); }));
+    watcher->setFuture(QtConcurrent::run([lib = lib, watch = installing->watch] { return lib.scan(watch.get()); }));
 }
 const Entry *Studio::current() const {
     auto item = grid->currentItem();
@@ -508,16 +966,29 @@ void Studio::present(QListWidgetItem *item) {
     const auto &e = entries[i];
     selected = e.path;
     backdrop->setArtwork(artwork(e));
-    hero->setEntry(e, artwork(e), item->data(Qt::UserRole + 1).toBool(), running.contains(e.key()),
-                   openedText(state.value("openedAt").toObject().value(e.key()).toString()));
+    Screen screen;
+    try {
+        screen = currentScreen(lib, e.id);
+    } catch (const std::exception &) { // the settings say what is wrong with their file
+    }
+    const auto live = running.constFind(e.key());
+    const auto detail = openedText(state.value("openedAt").toObject().value(e.key()).toString());
+    hero->setEntry(e, artwork(e), screen, item->data(Qt::UserRole + 1).toBool(), live == running.cend() ? nullptr : &live.value(), detail);
 }
 void Studio::refresh() {
-    const QString last = selected;
+    if (QApplication::activePopupWidget())
+        arrived.clear(); // an open menu is about the application that is selected now
+    const QString last = arrived.isEmpty() ? selected : arrived;
+    bool reached = false;
+    QHash<QString, int> versions;
+    for (const auto &e : entries)
+        ++versions[e.key()];
     const int scroll = grid->verticalScrollBar()->value();
     {
         const QSignalBlocker quiet(grid);
         grid->clear();
         const auto fav = state.value("favorites").toArray(), recent = state.value("recent").toArray();
+        const auto words = searchWords(search->text());
         QVector<int> indices;
         for (int i = 0; i < entries.size(); ++i) {
             const auto &e = entries[i];
@@ -525,10 +996,8 @@ void Studio::refresh() {
                 continue;
             if (section == "recent" && !recent.contains(e.key()))
                 continue;
-            if (!(e.title + " " + e.id + " " + QFileInfo(e.path).fileName())
-                     .contains(search->text().trimmed(), Qt::CaseInsensitive))
-                continue;
-            indices << i;
+            if (matches(e, words))
+                indices << i;
         }
         if (section == "recent") {
             auto order = recent.toVariantList();
@@ -542,9 +1011,12 @@ void Studio::refresh() {
             auto *item = new QListWidgetItem(e.title, grid);
             item->setData(Qt::UserRole, i);
             item->setData(Qt::UserRole + 1, fav.contains(e.key()));
+            item->setData(Qt::UserRole + 2, versions[e.key()] > 1);
             item->setToolTip(e.title + "\n" + (e.error.isEmpty() ? e.id : e.error));
-            if (e.path == last)
+            if (e.path == last) {
                 selection = grid->count() - 1;
+                reached = !arrived.isEmpty();
+            }
         }
         if (grid->count())
             grid->setCurrentRow(selection);
@@ -560,16 +1032,38 @@ void Studio::refresh() {
     const QString name = searching ? "搜索结果" : section == "library" ? "全部应用" : section == "favorites" ? "收藏" : "最近打开";
     count->setFont(type(18, 600));
     count->setText(name + "  " + QString::number(grid->count()));
-    if (searching)
-        empty->say("search", "没有找到“" + search->text().trimmed() + "”", "换个名字试试，也可以搜应用标识", false);
-    else if (section == "favorites")
-        empty->say("star", "还没有收藏", "选中应用后点星形按钮，就会出现在这里", false);
-    else if (section == "recent")
-        empty->say("play", "还没有打开过应用", "启动过的应用会按时间排在这里", false);
-    else if (!loading)
-        empty->say("import", "把 IPA 拖进来", "应用会安装到这台电脑，原文件不会改动", true);
+    explainEmpty();
     layoutGrid();
-    grid->verticalScrollBar()->setValue(scroll);
+    if (reached) {
+        arrived.clear();
+        grid->scrollToItem(grid->currentItem());
+    } else
+        grid->verticalScrollBar()->setValue(scroll);
+}
+// What an empty shelf says, and what its button offers.
+void Studio::explainEmpty() {
+    const QString sought = search->text().trimmed();
+    const bool missing = systemFiles && systemFiles->state != SystemFiles::Ready;
+    if (loading && installing && !installing->names.isEmpty())
+        empty->say("grid", "正在安装", "装好以后会出现在这里");
+    else if (loading)
+        empty->say("grid", "正在读取应用库", "第一次安装会解压 IPA，可能要等一会儿");
+    else if (!sought.isEmpty()) {
+        const auto words = searchWords(sought);
+        const auto elsewhere = section == "library" || grid->count() ? 0 :
+            std::count_if(entries.cbegin(), entries.cend(), [&](const Entry &e) { return matches(e, words); });
+        empty->say("search", "没有找到“" + sought + "”",
+                   elsewhere ? QString("应用库里有 %1 个，点上面的“应用库”就能看到").arg(elsewhere) : "可以搜应用名称、IPA 文件名或应用标识");
+    } else if (section == "favorites")
+        empty->say("star", "还没有收藏", "选中应用后点星形按钮，就会出现在这里");
+    else if (section == "recent")
+        empty->say("play", "还没有打开过应用", "打开过的应用会按时间排在这里");
+    else if (missing && !setup.running() && systemFiles->state == SystemFiles::Absent)
+        empty->say("folder", "先准备 iOS 系统文件", "应用要靠它们才能打开，只需要准备一次", "去准备");
+    else if (missing && !setup.running())
+        empty->say("folder", "系统文件不完整", QString("少了 %1 个文件，应用可能打不开").arg(systemFiles->missing.size()), "去处理");
+    else
+        empty->say("import", "把 IPA 拖进来", "应用会安装到这台电脑，原文件不会改动", "选择 IPA 文件", "plus");
 }
 void Studio::layoutGrid() {
     grid->compact = compact;
@@ -586,16 +1080,24 @@ bool Studio::eventFilter(QObject *obj, QEvent *event) {
     return QMainWindow::eventFilter(obj, event);
 }
 void Studio::chooseSection(const QString &id) {
+    const auto place = [this](const QString &name) {
+        return std::find_if(navigation.cbegin(), navigation.cend(), [&](Button *b) { return b->property("section") == name; }) - navigation.cbegin();
+    };
+    const Turn how = pages->currentIndex() ? Turn::Pop : id == section ? Turn::None : place(id) > place(section) ? Turn::Left : Turn::Right;
+    const QPixmap before = how == Turn::None ? QPixmap() : picture(pages->currentWidget());
+    const bool held = pages->currentIndex() && focusWidget() && pages->currentWidget()->isAncestorOf(focusWidget());
     section = id;
     for (auto b : navigation)
         b->setChecked(b->property("section").toString() == id);
     pages->setCurrentIndex(0);
-    while (pages->count() > 1) {
-        auto *page = pages->widget(1);
-        pages->removeWidget(page);
-        page->deleteLater();
-    }
+    closePage();
     refresh();
+    renewSetup();
+    if (held) // else it goes to a button of the bar, as if Tab had been pressed
+        grid->setFocus(Qt::OtherFocusReason);
+    if (!before.isNull())
+        grid->doItemsLayout();
+    turn(how, before, pages->currentWidget());
 }
 void Studio::markFavorite() {
     auto e = current();
@@ -614,12 +1116,23 @@ void Studio::markFavorite() {
     refresh();
 }
 namespace {
+// What the end of a successful import says. `before` is the library without the new applications.
+QString installedText(const InstallWatch &watch, const QVector<Entry> &before) {
+    const auto &items = watch.installed;
+    if (items.size() != 1)
+        return items.isEmpty() ? QStringLiteral("安装完成") : QString("已装好 %1 个应用").arg(items.size());
+    const auto &item = items.first();
+    const bool older = std::any_of(before.cbegin(), before.cend(), [&](const Entry &e) {
+        return e.path != item.path && e.key() == item.id;
+    });
+    return "已装好 " + item.title + (older ? "。旧版本还在，不需要可以卸载，存档会留着" : "");
+}
 class AppMenu final : public QMenu {
   public:
     explicit AppMenu(QWidget *parent) : QMenu(parent) {
         setWindowFlags(Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
         setAttribute(Qt::WA_TranslucentBackground);
-        setMinimumWidth(196);
+        setMinimumWidth(212);
     }
     QAction *removeAction = nullptr;
 
@@ -651,30 +1164,70 @@ class AppMenu final : public QMenu {
 
 void Studio::confirmUninstall(const Entry &entry) {
     if (loading)
-        return;
+        return toast->say("请等现在的操作完成");
+    if (running.contains(entry.key()))
+        return toast->say("先关闭“" + entry.title + "”，再卸载它");
+    QJsonObject pending; // the record of an uninstall that was interrupted; it ends the way it began
+    bool shared = false;
+    QStringList elsewhere; // more folders with saves of this application
+    try {
+        const QString slot = QFileInfo(entry.path).absolutePath();
+        pending = readRecord(lib.removalRecord(slot));
+        shared = !entry.id.isEmpty() && lib.installedBeside(entry.id, slot);
+        elsewhere = lib.savesElsewhere(entry.id, state);
+    } catch (const std::exception &e) {
+        return Dialog::notify(this, "没有卸载", QString::fromUtf8(e.what()));
+    }
     Dialog prompt(this, "卸载“" + entry.title + "”？", 480);
-    prompt.say("会永久删除：安装目录，以及这个应用的存档、缓存和钥匙串数据。同一应用标识的其他版本也用这些数据。");
-    prompt.say("会保留：原始 IPA、迁移备份，以及分不清归属的旧共享钥匙串条目。");
+    prompt.say("会删掉安装好的应用，原来的 IPA 文件不会动。");
+    Toggle *erase = nullptr;
+    QString everywhere = "存档和登录信息（钥匙串）会一起删掉，找不回来。";
+    if (!elsewhere.isEmpty())
+        everywhere += "它在别的存档位置里的存档和登录信息（钥匙串）也会一起删掉：\n" + QDir::toNativeSeparators(elsewhere.join('\n'));
+    if (!pending.isEmpty())
+        prompt.say("上次卸载没有完成，这次会接着删完。");
+    if (shared)
+        prompt.say("另一个版本还在，它和这个版本共用存档和登录信息（钥匙串），所以这些会留着。");
+    else if (!pending.isEmpty())
+        prompt.say(pending.value("keepsData").toBool() ? "存档和登录信息（钥匙串）会留着。" : everywhere);
+    else {
+        auto *fate = prompt.say({});
+        const auto tell = [fate, everywhere](bool gone) {
+            fate->setText(gone ? everywhere : "存档和登录信息（钥匙串）默认会留着，以后重新安装还能接着用。");
+        };
+        tell(false);
+        auto *line = new QHBoxLayout;
+        auto *words = new QLabel("同时删掉存档和登录信息（钥匙串）");
+        words->setFont(type(14, 500));
+        erase = new Toggle(words->text(), false);
+        line->addWidget(words, 1);
+        line->addWidget(erase);
+        prompt.body->addSpacing(4);
+        prompt.body->addLayout(line);
+        connect(erase, &QAbstractButton::toggled, &prompt, [tell, &prompt](bool gone) {
+            tell(gone);
+            prompt.fit();
+        });
+    }
     auto *cancel = prompt.addButton("取消", Button::Plate, QDialog::Rejected);
     prompt.addButton("卸载", Button::Danger, QDialog::Accepted);
     prompt.setDefault(cancel);
     if (prompt.exec() != QDialog::Accepted)
         return;
+    if (loading || running.contains(entry.key())) // something else began meanwhile
+        return toast->say("没有卸载 " + entry.title + "，请再试一次");
+    const bool withData = erase && erase->isChecked();
+    stopPreparation(entry.id);
     loading = true;
-    importButton->setEnabled(false);
     toast->say("正在卸载 " + entry.title, 60000);
     auto *watcher = new QFutureWatcher<QString>(this);
     connect(watcher, &QFutureWatcher<QString>::finished, this,
-            [this, watcher, entry, keepAlive = std::make_shared<QEventLoopLocker>()] {
+            [this, watcher, entry, shared, withData, resumed = !pending.isEmpty(), keepAlive = std::make_shared<QEventLoopLocker>()] {
                 const QString error = watcher->result();
                 watcher->deleteLater();
                 loading = false;
                 if (error.isEmpty()) {
-                    const bool otherVersion =
-                        std::any_of(entries.cbegin(), entries.cend(), [&](const Entry &other) {
-                            return other.path != entry.path && other.key() == entry.key();
-                        });
-                    if (!otherVersion) {
+                    if (!shared) {
                         for (const auto &field : {"favorites", "recent"}) {
                             auto list = state.value(field).toArray();
                             for (int i = list.size() - 1; i >= 0; --i)
@@ -685,18 +1238,24 @@ void Studio::confirmUninstall(const Entry &entry) {
                         auto opened = state.value("openedAt").toObject();
                         opened.remove(entry.key());
                         state["openedAt"] = opened;
+                        auto grants = state.value("localNetwork").toObject();
+                        grants.remove(entry.id);
+                        if (!grants.isEmpty())
+                            state["localNetwork"] = grants;
+                        else
+                            state.remove("localNetwork");
                         persist();
                     }
-                    toast->say("已卸载 " + entry.title);
+                    toast->say("已卸载 " + entry.title + (withData || resumed || shared ? "" : "，存档还留着"));
                 } else {
                     toast->say("没有卸载 " + entry.title);
                     Dialog::notify(this, "无法完成卸载", error);
                 }
                 load();
             });
-    watcher->setFuture(QtConcurrent::run([library = lib, entry, settings = state]() -> QString {
+    watcher->setFuture(QtConcurrent::run([library = lib, entry, settings = state, withData]() -> QString {
         try {
-            library.uninstall(entry, settings);
+            library.uninstall(entry, settings, withData);
             return {};
         } catch (const std::exception &e) {
             return QString::fromUtf8(e.what());
@@ -704,30 +1263,121 @@ void Studio::confirmUninstall(const Entry &entry) {
     }));
 }
 void Studio::contextMenu(const QPoint &pt) {
-    auto item = grid->itemAt(pt);
-    if (!item)
+    if (auto *item = grid->itemAt(pt)) {
+        grid->setCurrentItem(item);
+        appMenu(grid->viewport()->mapToGlobal(pt));
+    }
+}
+// What can be done with the selected application, for the pointer and for the button beside its name.
+void Studio::appMenu(const QPoint &global) {
+    const auto *chosen = current();
+    if (!chosen)
         return;
-    grid->setCurrentItem(item);
-    const Entry entry = *current();
+    const Entry entry = *chosen;
     const QColor ink = theme().soft;
-    const bool saved = item->data(Qt::UserRole + 1).toBool();
+    const bool saved = grid->currentItem()->data(Qt::UserRole + 1).toBool();
+    const bool installed = entry.path.endsWith(".app", Qt::CaseInsensitive);
+    const auto live = running.constFind(entry.key());
     AppMenu menu(this);
-    menu.addAction(glyphIcon("play", ink), "启动", this, [this] { launch(); })->setEnabled(!running.contains(entry.key()));
+    if (live != running.cend() && live->path == entry.path) {
+        menu.addAction(glyphIcon("play", ink), "切到窗口", this, [this] { revealApp(); })->setEnabled(live->phase == RunningVersion::Open);
+        menu.addAction(glyphIcon("close", ink), live->stuck() ? "强行关闭" : "关闭应用", this, [this] { quitApp(); })
+            ->setEnabled(live->phase != RunningVersion::Closing || live->stuck());
+    } else
+        menu.addAction(glyphIcon("play", ink), "打开", this, [this] { launch(); })->setEnabled(live == running.cend() && entry.error.isEmpty());
     menu.addAction(glyphIcon(saved ? "star-full" : "star", ink), saved ? "取消收藏" : "收藏", this, [this] { markFavorite(); });
     menu.addSeparator();
-    menu.addAction(glyphIcon("folder", ink), "打开安装目录", this, [entry] {
-        QDesktopServices::openUrl(
-            QUrl::fromLocalFile(QFileInfo(entry.path).isDir() ? entry.path : QFileInfo(entry.path).absolutePath()));
-    });
-    menu.addAction(glyphIcon("plugin", ink), "注入动态库…", this, [this, entry] { debugSettings(entry); });
+    if (installed) {
+        menu.addAction(glyphIcon("folder", ink), "打开存档文件夹", this, [this, entry] { openSaves(entry); });
+        menu.addAction(glyphIcon("settings", ink), "应用详情…", this, [this] { openPage("app"); });
+    } else // an IPA that could not be installed is the user's own file
+        menu.addAction(glyphIcon("folder", ink), "打开所在文件夹", this, [this, entry] { openInstallation(entry); });
     menu.addSeparator();
     menu.removeAction = menu.addAction(glyphIcon("trash", theme().danger), "卸载应用");
-    menu.removeAction->setEnabled(!loading);
-    if (menu.exec(grid->viewport()->mapToGlobal(pt)) == menu.removeAction)
+    menu.removeAction->setEnabled(!loading && installed);
+    if (menu.exec(global) == menu.removeAction)
         confirmUninstall(entry);
 }
+
+void Studio::openSaves(const Entry &entry) {
+    QString folder;
+    try {
+        folder = lib.savesPath(entry.id, state);
+    } catch (const std::exception &e) {
+        return notifyLater("无法读取存档位置", QString::fromUtf8(e.what()));
+    }
+    if (!QFileInfo(folder).isDir() || !QDesktopServices::openUrl(QUrl::fromLocalFile(folder)))
+        toast->say("还没有存档，打开过一次应用后就有了");
+}
+void Studio::openLog(const Entry &entry) {
+    const QString log = lib.lastLog(entry.id);
+    if (log.isEmpty())
+        return toast->say("还没有日志，打开过一次应用后就有了");
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(log)))
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(log).absolutePath()));
+}
+void Studio::openInstallation(const Entry &entry) {
+    const QFileInfo place(entry.path);
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(place.isDir() ? entry.path : place.absolutePath())))
+        toast->say("打不开这个文件夹");
+}
+
+// Another start of this program found that one is open already, or still accompanies an application.
+void Studio::comeForward() {
+    setWindowState(windowState() & ~Qt::WindowMinimized); // a maximized one stays so
+    show();
+    raise();
+    activateWindow();
+}
+void Studio::closeEvent(QCloseEvent *ev) {
+    if (importClosePrompt) {
+        ev->ignore();
+        return;
+    }
+    QStringList dropped;
+    if (!queuedImports.isEmpty()) {
+        bool confirmed = false;
+        {
+            // A modal dialog runs a nested event loop: the active installation or
+            // its refresh can finish while the user is choosing. Hold the queue.
+            const QScopedValueRollback hold(importClosePrompt, true);
+            Dialog prompt(this, "还有 IPA 等待安装", 500);
+            prompt.say(QString("还有 %1 个 IPA 尚未开始安装。关闭窗口会丢弃这些排队的导入，已安装的应用不会受影响。")
+                           .arg(queuedImports.size()));
+            auto *keep = prompt.addButton("继续等待", Button::Primary, QDialog::Rejected);
+            prompt.addButton("关闭窗口", Button::Danger, QDialog::Accepted);
+            prompt.setDefault(keep);
+            confirmed = prompt.exec() == QDialog::Accepted;
+        }
+        if (!confirmed) {
+            ev->ignore();
+            startQueuedImports();
+            return;
+        }
+        dropped = std::exchange(queuedImports, {});
+    }
+    if (setup.running() && !setup.stopping()) {
+        Dialog prompt(this, "系统文件还没有准备好", 480);
+        prompt.say(setup.ownFirmware() ? "关掉窗口会停止准备。你的固件不会动，下次要从头解压。"
+                                       : "关掉窗口会停止准备。已经下载的部分会保留，解压要从头来。");
+        auto *keep = prompt.addButton("继续准备", Button::Primary, QDialog::Rejected);
+        prompt.addButton("停止并关闭", Button::Danger, QDialog::Accepted);
+        prompt.setDefault(keep);
+        if (prompt.exec() != QDialog::Accepted) {
+            ev->ignore();
+            importPaths(dropped);
+            return;
+        }
+        setup.stop();
+    }
+    stopPreparation();
+    trial.stop();
+    framed = false; // comeForward would show a new window of Windows
+    QMainWindow::closeEvent(ev);
+}
+
 void Studio::dragEnterEvent(QDragEnterEvent *ev) {
-    if (loading)
+    if (importClosePrompt)
         return;
     for (auto url : ev->mimeData()->urls())
         if (url.isLocalFile() && url.toLocalFile().endsWith(".ipa", Qt::CaseInsensitive)) {
@@ -740,6 +1390,10 @@ void Studio::dragEnterEvent(QDragEnterEvent *ev) {
 void Studio::dragLeaveEvent(QDragLeaveEvent *) { veil->hide(); }
 void Studio::dropEvent(QDropEvent *ev) {
     veil->hide();
+    if (importClosePrompt) {
+        ev->ignore();
+        return;
+    }
     QStringList paths;
     for (auto url : ev->mimeData()->urls())
         if (url.isLocalFile())
@@ -749,16 +1403,33 @@ void Studio::dropEvent(QDropEvent *ev) {
         importPaths(paths);
     }
 }
-void Studio::importPaths(QStringList paths) {
-    if (loading || paths.isEmpty())
+void Studio::startQueuedImports() {
+    // Installations and library refreshes already serialize changes on this window.
+    if (loading || importClosePrompt || queuedImports.isEmpty())
         return;
+    importPaths(std::exchange(queuedImports, QStringList{}));
+}
+
+void Studio::importPaths(QStringList paths) {
+    if (paths.isEmpty())
+        return;
+    if (loading || importClosePrompt) {
+        queuedImports.append(paths);
+        toast->say(QString("已排队 %1 个 IPA，当前操作完成后开始安装").arg(queuedImports.size()));
+        return;
+    }
     loading = true;
-    importButton->setEnabled(false);
-    toast->say(paths.size() == 1 ? "正在安装 " + QFileInfo(paths.first()).completeBaseName()
-                                 : QString("正在安装 %1 个应用").arg(paths.size()),
-               3600000);
+    QStringList names;
+    for (const auto &path : paths)
+        names << QFileInfo(path).completeBaseName();
+    beginInstall(names);
+    explainEmpty();
     auto watcher = new QFutureWatcher<QStringList>(this);
-    connect(watcher, &QFutureWatcher<QStringList>::finished, this, [this, watcher, total = paths.size()] {
+    // Closing the last library window must not skip an accepted install's
+    // completion callback. Jobs still waiting in the UI queue keep their
+    // existing close confirmation; this lock covers only the active batch.
+    connect(watcher, &QFutureWatcher<QStringList>::finished, this,
+            [this, watcher, total = paths.size(), paths, watch = installing->watch, keepAlive = std::make_shared<QEventLoopLocker>()] {
         QStringList issues;
         try {
             issues = watcher->result();
@@ -767,16 +1438,72 @@ void Studio::importPaths(QStringList paths) {
         }
         watcher->deleteLater();
         loading = false;
-        search->clear();
-        chooseSection("library");
-        load();
-        toast->say(issues.isEmpty() ? "安装完成" : issues.size() < total ? "装好了一部分" : "没有安装");
+        installing.reset();
+        queuePreparations(*watch);
+        const QString news = watch->stop        ? "已取消。已经装好的不受影响。"
+                             : issues.isEmpty() ? installedText(*watch, entries)
+                             : issues.size() < total ? "装好了一部分"
+                                                     : "没有安装";
+        // Whoever reads a page or searches meanwhile stays there.
+        if (!pages->currentIndex() && section == "library" && search->text().isEmpty() &&
+            !QApplication::activePopupWidget() && !watch->installed.isEmpty())
+            arrived = watch->installed.last().path;
+        load(false, watch->stop);
+        toast->say(news, 6000);
         if (!issues.isEmpty())
-            Dialog::notify(this, issues.size() < total ? "有应用没装上" : "没有装上", issues.join("\n\n"));
+            showImportFailures(this, issues.size() < total ? "有应用没装上" : "没有装上",
+                               issues, paths, lib.workspace);
     });
-    watcher->setFuture(QtConcurrent::run([lib = lib, paths] { return lib.importFiles(paths); }));
+    watcher->setFuture(QtConcurrent::run([lib = lib, paths, watch = installing->watch] { return lib.importFiles(paths, watch.get()); }));
 }
-void Studio::updateDevice() { hero->setScreen(currentScreen(lib)); }
+// Follows an installation with the bar under the pages; without names only the library is read.
+void Studio::beginInstall(const QStringList &names) {
+    installing = Installing{std::make_shared<InstallWatch>(), names};
+#ifdef Q_OS_WIN
+    // Dispatch is paused while loading. Give the worker a handle to just this child, never
+    // a QObject or a PID to look up later. A new version can be identified only after unpacking.
+    if (preparation) {
+        const auto id = preparing.id;
+        const auto handle = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, DWORD(preparation->processId()));
+        if (handle) {
+            installing->watch->beforeCommit = [id, child = std::shared_ptr<void>(handle, CloseHandle)](const QString &next) {
+                if (!id.compare(next, Qt::CaseInsensitive) && WaitForSingleObject(child.get(), 0) == WAIT_TIMEOUT) {
+                    TerminateProcess(child.get(), 1);
+                    WaitForSingleObject(child.get(), INFINITE);
+                }
+            };
+        } else {
+            stopPreparation(id);
+        }
+    }
+#endif
+    installClock.start();
+    renewInstall();
+}
+void Studio::renewInstall() {
+    if (!installing) {
+        installClock.stop();
+        return installBar->hide();
+    }
+    const auto &[watch, names] = *installing;
+    const qint64 done = watch->done, total = watch->total;
+    if (!total && names.isEmpty())
+        return;
+    const int at = std::clamp<int>(watch->package, 1, std::max(1, int(names.size())));
+    QStringList state;
+    if (names.size() > 1)
+        state << QString("第 %1 个，共 %2 个").arg(at).arg(names.size());
+        state << (watch->stop ? "正在停下" : total ? formatSize(std::min(done, total)) + " / " + formatSize(total) : "正在读取 IPA");
+    if (!queuedImports.isEmpty())
+        state << QString("后面还有 %1 个").arg(queuedImports.size());
+    const bool appears = installBar->isHidden();
+    installBar->say(JobBar::Working, names.isEmpty() ? "正在安装新放进来的 IPA" : "正在安装 " + names[at - 1],
+                    state.join("，") + (watch->stop || !queuedImports.isEmpty() ? "" : "。关掉窗口也会装完"),
+                    total ? double(done) / double(total) : -1, "取消");
+    installBar->action->setEnabled(!watch->stop);
+    if (appears)
+        renewSetup(); // the other bar may have to make room
+}
 
 bool Studio::checkInterface(const QString &screenshot) {
     const auto require = [](bool value, const char *what) {
@@ -911,7 +1638,7 @@ bool Studio::checkInterface(const QString &screenshot) {
         });
         contextMenu(grid->visualItemRect(grid->currentItem()).center());
         // An application that runs cannot be started again.
-        running.insert(current()->key());
+        running.insert(current()->key(),snapshotRunningVersion(*current()));
         refresh();
         toast->say("正在打开 " + current()->title);
         require(!hero->open->isEnabled() && picture("-" + look + "-running"), "a running application");

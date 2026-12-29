@@ -3,12 +3,22 @@ import ctypes
 import os
 import subprocess
 import sys
+import threading
 from ctypes import wintypes
+
+_affinity_lock = threading.Lock()
 
 
 def run_build(command, **options):
     if os.name != "nt":
         return subprocess.run(command, **options)
+    # Affinity belongs to the process. Overlapping save/restore pairs in
+    # parallel test builders could leave the parent with a narrower mask.
+    with _affinity_lock:
+        return _windows_build(command, options)
+
+
+def _windows_build(command, options):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.GetCurrentProcess.restype = wintypes.HANDLE
     mask_pointer = ctypes.POINTER(ctypes.c_size_t)
@@ -30,7 +40,7 @@ def run_build(command, **options):
     if not kernel.SetProcessAffinityMask(proc, mask):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        return subprocess.run(command, creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS, **options)
+        return subprocess.run(command, creationflags=subprocess.IDLE_PRIORITY_CLASS, **options)
     finally:
         if not kernel.SetProcessAffinityMask(proc, original.value):
             raise ctypes.WinError(ctypes.get_last_error())

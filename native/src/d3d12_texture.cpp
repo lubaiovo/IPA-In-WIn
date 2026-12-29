@@ -2,11 +2,15 @@
 #define NOMINMAX
 #endif
 #include "d3d12_metal.h"
+#include "texture_copy_subresource.h"
+#include "texture_sample_view_plan.h"
 #include "astc.h"
 #include "etc.h"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <sstream>
 #include <stdexcept>
 
@@ -45,12 +49,15 @@ bool srgb_pair(DXGI_FORMAT family) {
 UINT slices_of(const D3D12_RESOURCE_DESC& desc) { return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize; }
 UINT slices_of(const IPAMetalTextureDescriptor& info) { return info.array_length * (info.type == 5 || info.type == 6 ? 6 : 1); }
 bool compatible_storage_formats(uint32_t a, uint32_t b) {
-    if (a == metal_r8_srgb || b == metal_r8_srgb || a == metal_bgr10_xr || b == metal_bgr10_xr ||
-        a == metal_xr_alpha_two_plane || b == metal_xr_alpha_two_plane) return a == b;
+    // MTLPixelFormat.h: X32_Stencil8 reads the stencil of Depth32Float_Stencil8.
+    if (b == 261) return a == 260 || a == 261;
+    if (a == b) return true;
+    if (metal_compact(a) || metal_compact(b)) return false;
+    if (!metal_wide_compatible(a, b)) return false;
     if (!etc_format(a) && !etc_format(b)) return true;
     // A decoded DXGI RGBA resource can represent several incompatible
     // compressed formats. Only the original format and its sRGB twin share blocks.
-    return a == b || (a >= 178 && a <= 183 && (a & ~1u) == (b & ~1u));
+    return a >= 178 && a <= 183 && (a & ~1u) == (b & ~1u);
 }
 }
 
@@ -62,7 +69,10 @@ D3D12_RESOURCE_DESC MetalGraphics::texture_desc(const IPAMetalTextureDescriptor&
     bool array = info.type == 1 || info.type == 3 || info.type == 6 || info.type == 8;
     bool multisample = info.type == 4 || info.type == 8;
     bool pvrtc = info.format >= 160 && info.format <= 167;
-    const bool blocks = astc_format(info.format).has_value() || etc_format(info.format).has_value();
+    const bool pairs = metal_422(info.format);
+    if (pairs && (info.type != 2 || info.levels != 1 || (info.width & 1) || (info.usage & 6)))
+        throw std::invalid_argument("Metal packed 422 requires an even-width, read-only 2D image without mipmaps");
+    const bool blocks = pairs || astc_format(info.format).has_value() || etc_format(info.format).has_value();
     if (blocks && (one_dimensional || multisample || (info.usage & 6)))
         throw std::invalid_argument("MTLTexture compressed type " + std::to_string(info.type) + " or usage " + std::to_string(info.usage));
     if (pvrtc && (volume || one_dimensional || multisample || !std::has_single_bit(info.width) ||
@@ -88,15 +98,19 @@ D3D12_RESOURCE_DESC MetalGraphics::texture_desc(const IPAMetalTextureDescriptor&
     desc.Format = texture_format(info.format);
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{desc.Format};
     check(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)), "D3D12 format support");
-    const bool depth = info.format == 250 || info.format == 252 || info.format == 253 || info.format == 260;
+    const bool depth = info.format == 250 || info.format == 252 || info.format == 253 || info.format == 260 || info.format == 261;
     // Typeless storage: a depth view writes it and a shader view reads it. Any
     // texture has sRGB views (MTLTexture.h); MTLTextureUsagePixelFormatView allows others.
     const auto family = format_family(desc.Format);
     if (depth || (info.usage & 16) || srgb_pair(family)) desc.Format = family;
     if (depth) desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-    else if (!pvrtc && !blocks && ((info.usage & 4) || (!info.usage && (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))))
+    // Render targets of the packed 16-bit formats and of RGB9E5 are optional in
+    // D3D12. OpenGL ES asks for them on every texture (21D61 AppleMetalGLRenderer),
+    // nearly always only to sample it: render_view below stops if one is drawn to.
+    else if (!pvrtc && !blocks && (!info.usage || (info.usage & 4)) &&
+             (multisample || (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)))
         desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    const auto linear = uav_format(texture_format(info.format));
+    const auto linear = uav_format(support.Format);
     if (linear != support.Format) {
         support = {linear};
         check(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)), "D3D12 linear UAV format support");
@@ -106,10 +120,170 @@ D3D12_RESOURCE_DESC MetalGraphics::texture_desc(const IPAMetalTextureDescriptor&
     // D3D12_RESOURCE_FLAGS: ALLOW_DEPTH_STENCIL and ALLOW_UNORDERED_ACCESS
     // are mutually exclusive. Keep the requested Metal usage mask; binding
     // the depth resource for shader writes stops in writable_view below.
-    if (!depth && !pvrtc && !blocks && ((info.usage & 2) ||
+    // SHAREDEXP has no typeless family for an alternate UAV. Keep the
+    // packed storage and stage compute writes in encode_dispatch.
+    const bool packed_read_only = desc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
+                                  !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+    if (!depth && !pvrtc && !blocks && !packed_read_only && ((info.usage & 2) ||
         (!info.usage && !multisample && (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))))
         desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    // Keep sampled IOSurfaces eligible for small texture pages. Resolve
+    // and mip generation can use scratch storage for a read-only target.
+    if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && !multisample &&
+        support.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && metal_xr(info.format) && xr_typed_)
+        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     return desc;
+}
+
+// D3D12 exposes shared-exponent RGB as a sampled format, but on many
+// devices not as a typed UAV. Keep the real packed texture for all copies
+// and sampling. For a write-only dispatch, stage just the addressed mip
+// and slices in float4. The original words survive partial dispatches,
+// including non-canonical encodings of unchanged colours.
+void MetalGraphics::stage_rgb9e5(ID3D12GraphicsCommandList* list, PendingCommands& pending, DescriptorTables& pages,
+                                 ResourceStates& states, PackedWrite& write, bool pack) {
+    static constexpr char shader[] = R"(
+        cbuffer Layout : register(b0) { uint width, height, pitch, stride; };
+        RWByteAddressBuffer words : register(u0);
+        RWTexture2DArray<float4> colors : register(u1);
+        Texture2DArray<float4> inputColors : register(t0);
+
+        float3 decode(uint v) {
+            return float3(uint3(v, v >> 9, v >> 18) & 511u) * asfloat(((v >> 27) + 103u) << 23);
+        }
+        uint encode(float3 v) {
+            // RGB9E5: three 9-bit mantissas times 2^(E-24).
+            v = min(max(v, 0.0), 65408.0);
+            float peak = max(max(v.r, v.g), v.b);
+            uint e = max(asuint(peak) >> 23, 111u) - 111u;
+            float scale = asfloat((151u - e) << 23);
+            if (peak * scale >= 511.5) { ++e; scale *= 0.5; }
+            uint3 m = uint3(floor(v * scale + 0.5));
+            return m.x | (m.y << 9) | (m.z << 18) | (e << 27);
+        }
+        [numthreads(8,8,1)]
+        void unpackColors(uint3 p : SV_DispatchThreadID) {
+            if (p.x < width && p.y < height)
+                colors[p] = float4(decode(words.Load(p.z * stride + p.y * pitch + p.x * 4)), 1.0);
+        }
+        [numthreads(8,8,1)]
+        void packColors(uint3 p : SV_DispatchThreadID) {
+            if (p.x < width && p.y < height) {
+                uint pos = p.z * stride + p.y * pitch + p.x * 4;
+                float3 rgb = inputColors.Load(int4(p, 0)).rgb;
+                if (any(rgb != decode(words.Load(pos)))) words.Store(pos, encode(rgb));
+            }
+        }
+    )";
+    if (!rgb9e5_root_) {
+        D3D12_DESCRIPTOR_RANGE ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 0},
+                                         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 2}};
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable = {2, ranges};
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[1].Constants = {0, 0, 4};
+        D3D12_ROOT_SIGNATURE_DESC desc{2, params};
+        ComPtr<ID3DBlob> blob;
+        check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "Serialize RGB9E5 root");
+        check(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rgb9e5_root_)), "Create RGB9E5 root");
+    }
+    auto& pipeline = rgb9e5_pipeline_[pack];
+    if (!pipeline) {
+        ComPtr<ID3DBlob> code, error;
+        const auto hr = D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, pack ? "packColors" : "unpackColors",
+                                   "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &error);
+        if (FAILED(hr) && error) throw std::runtime_error(static_cast<const char*>(error->GetBufferPointer()));
+        check(hr, "Compile RGB9E5 conversion");
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = rgb9e5_root_.Get();
+        desc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        check(device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)), "Create RGB9E5 conversion");
+    }
+
+    auto desc = write.source->GetDesc();
+    const auto& range = write.range;
+    const UINT width = std::max(1u, UINT(desc.Width) >> range.level);
+    const UINT height = std::max(1u, desc.Height >> range.level);
+    const UINT pitch = (width * 4 + 255) & ~255u; // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
+    const UINT stride = (pitch * height + 511) & ~511u; // D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT
+    if (!pack) {
+        if (UINT64(stride) * range.slices > UINT32_MAX) throw std::invalid_argument("RGB9E5 staging exceeds byte address range");
+        auto temporary = [&](const D3D12_RESOURCE_DESC& d) {
+            std::shared_ptr<Placement> placement;
+            auto resource = allocate_resource(d, 0, placement);
+            if (!resource) throw std::runtime_error("RGB9E5 staging allocation");
+            keep_until_complete(pending, resource);
+            return resource.Get();
+        };
+        D3D12_RESOURCE_DESC buffer{};
+        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        buffer.Width = UINT64(stride) * range.slices;
+        buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+        buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        buffer.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        write.words = temporary(buffer);
+        auto colors = desc;
+        colors.Alignment = 0;
+        colors.Width = width;
+        colors.Height = height;
+        colors.DepthOrArraySize = UINT16(range.slices);
+        colors.MipLevels = 1;
+        colors.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        colors.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        write.colors = temporary(colors);
+        D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+        ComPtr<ID3D12DescriptorHeap> table;
+        check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&table)), "RGB9E5 descriptor heap");
+        auto at = table->GetCPUDescriptorHandleForHeapStart();
+        D3D12_UNORDERED_ACCESS_VIEW_DESC raw{};
+        raw.Format = DXGI_FORMAT_R32_TYPELESS;
+        raw.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        raw.Buffer.NumElements = UINT(buffer.Width / 4);
+        raw.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        device_->CreateUnorderedAccessView(write.words, nullptr, &raw, at);
+        at.ptr += device_->GetDescriptorHandleIncrementSize(heap.Type);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.Format = colors.Format;
+        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        view.Texture2DArray.ArraySize = range.slices;
+        device_->CreateUnorderedAccessView(write.colors, nullptr, &view, at);
+        at.ptr += device_->GetDescriptorHandleIncrementSize(heap.Type);
+        D3D12_SHADER_RESOURCE_VIEW_DESC input{};
+        input.Format = colors.Format;
+        input.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        input.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        input.Texture2DArray.MipLevels = 1;
+        input.Texture2DArray.ArraySize = range.slices;
+        device_->CreateShaderResourceView(write.colors, &input, at);
+        write.table = table.Get();
+        pages.compute.push_back(std::move(table));
+    }
+    auto copy = [&] {
+        states.use(write.source, range, pack ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE);
+        states.use(write.words, {}, pack ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST);
+        states.flush(list);
+        for (UINT slice = 0; slice < range.slices; ++slice) {
+            D3D12_TEXTURE_COPY_LOCATION tex{write.source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            tex.SubresourceIndex = (range.slice + slice) * desc.MipLevels + range.level;
+            D3D12_TEXTURE_COPY_LOCATION buf{write.words, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            buf.PlacedFootprint = {UINT64(stride) * slice, {desc.Format, width, height, 1, pitch}};
+            if (pack) list->CopyTextureRegion(&tex, 0, 0, 0, &buf, nullptr);
+            else list->CopyTextureRegion(&buf, 0, 0, 0, &tex, nullptr);
+        }
+    };
+    if (!pack) copy();
+    states.use(write.words, {}, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    states.use(write.colors, {}, pack ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    states.flush(list);
+    list->SetPipelineState(pipeline.Get());
+    list->SetComputeRootSignature(rgb9e5_root_.Get());
+    list->SetDescriptorHeaps(1, &write.table);
+    list->SetComputeRootDescriptorTable(0, write.table->GetGPUDescriptorHandleForHeapStart());
+    const UINT layout[]{width, height, pitch, stride};
+    list->SetComputeRoot32BitConstants(1, 4, layout, 0);
+    list->Dispatch((width + 7) / 8, (height + 7) / 8, range.slices);
+    if (pack) copy();
 }
 
 // Which part of the resource this texture or view stands for.
@@ -118,11 +292,25 @@ void MetalGraphics::set_ranges(Texture& t) {
     const UINT slices = t.descriptor.type == 7 ? 1 : slices_of(t.descriptor);
     t.all = {t.first_level, t.descriptor.levels, t.first_slice, slices};
     if (t.descriptor.levels == desc.MipLevels && slices == slices_of(desc)) t.all = {};
-    t.target = {t.first_level, 1, t.first_slice, 1};
+    t.target = {t.first_level, 1, t.first_slice, slices};
     if (desc.MipLevels == 1 && slices_of(desc) == 1) t.target = {};
 }
 
-uint64_t MetalGraphics::create_texture(const IPAMetalTextureDescriptor& info, uint64_t heap_id) {
+uint64_t MetalGraphics::create_texture(const IPAMetalTextureDescriptor& info, uint64_t heap_id, uint64_t offset, MetalLock* lock) {
+    // A named format without host storage (21D61 MetalFilter, at
+    // 0x20862d6d4..0x20862d7b0, makes YCBCR8_420_2P and other textures over a
+    // 420f CVPixelBuffer and opens an empty render pass on each). A heap
+    // allocation needs the format's size and is not made.
+    if (!heap_id && offset == kAutomaticPlacement) {
+        try { texture_format(info.format); }
+        catch (const std::invalid_argument&) {
+            const char* name = format_name(info.format);
+            if (!name) throw;
+            const auto id = next_handle_++;
+            opaque_textures_.emplace(id, std::string("MTLPixelFormat") + name + " (" + std::to_string(info.format) + ")");
+            return id;
+        }
+    }
     Texture t;
     t.descriptor = info;
     const auto desc = texture_desc(info);
@@ -135,19 +323,30 @@ uint64_t MetalGraphics::create_texture(const IPAMetalTextureDescriptor& info, ui
         (desc.Format == DXGI_FORMAT_R16G16_TYPELESS || desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)) {
         const D3D12_RESOURCE_DESC1 spec{desc.Dimension, desc.Alignment, desc.Width, desc.Height,
             desc.DepthOrArraySize, desc.MipLevels, desc.Format, desc.SampleDesc, desc.Layout, desc.Flags, {}};
-        const DXGI_FORMAT casts[] = {DXGI_FORMAT_R32_UINT};
+        // Every view format goes in the list: the typed members of the
+        // family (dxgiformat.h: the five after RG16 and RGBA8 TYPELESS) as
+        // well as R32Uint. Listing R32Uint alone left the family's own
+        // views out; PUBG's first view of such a texture removed the
+        // device (DXGI_ERROR_INVALID_CALL).
+        DXGI_FORMAT casts[6];
+        for (UINT i = 0; i < 5; ++i) casts[i] = DXGI_FORMAT(desc.Format + 1 + i);
+        casts[5] = DXGI_FORMAT_R32_UINT;
         D3D12_HEAP_PROPERTIES props{};
         props.Type = D3D12_HEAP_TYPE_DEFAULT;
         props.CreationNodeMask = props.VisibleNodeMask = 1;
-        auto hr = casting_device_->CreateCommittedResource3(&props, D3D12_HEAP_FLAG_NONE, &spec,
-            D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, UINT(std::size(casts)), casts, IID_PPV_ARGS(&t.resource));
+        auto hr = create_resident(t.resource, lock, [&](D3D12_HEAP_FLAGS flags) {
+            return casting_device_->CreateCommittedResource3(&props, flags, &spec,
+                D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, UINT(std::size(casts)), casts, IID_PPV_ARGS(&t.resource));
+        });
         if (hr == E_OUTOFMEMORY) return 0;
         if (FAILED(hr) && hr != E_INVALIDARG && hr != DXGI_ERROR_UNSUPPORTED) check(hr, "Create castable Metal texture");
         t.shared->r32_uint_view = SUCCEEDED(hr);
     }
-    if (!t.resource) t.resource = allocate_resource(desc, heap_id, t.placement);
+    if (!t.resource && !heap_id && offset == kAutomaticPlacement && !(info.usage & 16)) place_small(t, desc, lock);
+    if (!t.resource) t.resource = allocate_resource(desc, heap_id, t.placement, offset, lock);
     if (!t.resource) return 0;
-    t.shared->activate = heap_id != 0;
+    if (metal_xr(info.format) && xr_typed_) xr_active_ = true;
+    t.shared->activate = heap_id != 0 || t.page;
     set_ranges(t);
     const auto id = next_handle_++;
     textures_.emplace(id, std::move(t));
@@ -156,17 +355,25 @@ uint64_t MetalGraphics::create_texture(const IPAMetalTextureDescriptor& info, ui
 
 uint64_t MetalGraphics::new_texture_view(uint64_t parent, const IPAMetalTextureView& v) {
     const auto& base = live(textures_, "texture", parent);
+    if (base.shared->chroma) throw std::invalid_argument("Metal texture views of a video picture are not implemented");
     const auto desc = base.resource->GetDesc();
     Texture t;
     t.resource = base.resource;
+    t.page = base.page;
     t.placement = base.placement;
     t.shared = base.shared;
     t.descriptor = v.info;
     t.first_level = base.first_level + v.level;
     t.first_slice = base.first_slice + v.slice;
     t.plane = base.plane + v.plane;
-    const auto format = texture_format(v.info.format);
-    if (!compatible_storage_formats(base.descriptor.format, v.info.format) ||
+    // The HDR and the LDR formats of ASTC hold the same blocks. AppleMetalGLRenderer keeps every linear ASTC texture of
+    // GL in the HDR one (its format table, 0x239d1cb20) and samples a view of the LDR one. The decoded texels are half
+    // floats then, and those of an LDR block have the same values in both. (An HDR block would be the error color.)
+    const auto kept = astc_format(base.descriptor.format), seen = astc_format(v.info.format);
+    if (kept && seen && kept->hdr && !seen->hdr && !seen->srgb && kept->width == seen->width && kept->height == seen->height)
+        t.descriptor.format = base.descriptor.format;
+    const auto format = texture_format(t.descriptor.format);
+    if (!compatible_storage_formats(base.descriptor.format, t.descriptor.format) ||
         (format != desc.Format && format_family(format) != desc.Format &&
          !(base.shared->r32_uint_view && format == DXGI_FORMAT_R32_UINT)))
         throw std::invalid_argument("MTLTexture view of pixel format " + std::to_string(base.descriptor.format) + " as " + std::to_string(v.info.format));
@@ -179,29 +386,33 @@ uint64_t MetalGraphics::new_texture_view(uint64_t parent, const IPAMetalTextureV
     return id;
 }
 
-// Attachments are one mip of one slice. The encoder makes a view for any other.
+// The encoder restricts attachments to the slices (or W planes) of
+// renderTargetArrayLength. Clears and draws use exactly the same view.
 D3D12_CPU_DESCRIPTOR_HANDLE MetalGraphics::render_view(Texture& t) {
     if (t.rtv) return t.rtv->GetCPUDescriptorHandleForHeapStart();
     const auto desc = t.resource->GetDesc();
     const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D, array = !volume && desc.DepthOrArraySize > 1;
-    if (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) || slices_of(t.descriptor) != 1 || t.descriptor.depth != 1)
+    const UINT slices = slices_of(t.descriptor);
+    const UINT planes = (std::max)(1u, UINT(desc.DepthOrArraySize) >> t.first_level);
+    if (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
+        (volume && (!t.descriptor.depth || t.plane >= planes || t.descriptor.depth > planes - t.plane)))
         throw std::invalid_argument("Metal color attachment format " + std::to_string(t.descriptor.format) + " type " + std::to_string(t.descriptor.type) +
             " usage " + std::to_string(t.descriptor.usage));
     D3D12_RENDER_TARGET_VIEW_DESC view{};
     view.Format = texture_format(t.descriptor.format);
     if (volume) {
         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
-        view.Texture3D = {t.first_level, t.plane, 1};
+        view.Texture3D = {t.first_level, t.plane, t.descriptor.depth};
     } else if (desc.SampleDesc.Count > 1) {
         view.ViewDimension = array ? D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D12_RTV_DIMENSION_TEXTURE2DMS;
-        if (array) view.Texture2DMSArray = {t.first_slice, 1};
+        if (array) view.Texture2DMSArray = {t.first_slice, slices};
     } else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
         view.ViewDimension = array ? D3D12_RTV_DIMENSION_TEXTURE1DARRAY : D3D12_RTV_DIMENSION_TEXTURE1D;
-        if (array) view.Texture1DArray = {t.first_level, t.first_slice, 1};
+        if (array) view.Texture1DArray = {t.first_level, t.first_slice, slices};
         else view.Texture1D = {t.first_level};
     } else {
         view.ViewDimension = array ? D3D12_RTV_DIMENSION_TEXTURE2DARRAY : D3D12_RTV_DIMENSION_TEXTURE2D;
-        if (array) view.Texture2DArray = {t.first_level, t.first_slice, 1, 0};
+        if (array) view.Texture2DArray = {t.first_level, t.first_slice, slices, 0};
         else view.Texture2D = {t.first_level, 0};
     }
     D3D12_DESCRIPTOR_HEAP_DESC views{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -213,17 +424,18 @@ D3D12_CPU_DESCRIPTOR_HANDLE MetalGraphics::render_view(Texture& t) {
 D3D12_CPU_DESCRIPTOR_HANDLE MetalGraphics::depth_view(Texture& t) {
     if (t.dsv) return t.dsv->GetCPUDescriptorHandleForHeapStart();
     const auto desc = t.resource->GetDesc();
-    if (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || slices_of(t.descriptor) != 1)
+    const UINT slices = slices_of(t.descriptor);
+    if (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         throw std::invalid_argument("Metal depth/stencil attachment format " + std::to_string(t.descriptor.format) + " type " + std::to_string(t.descriptor.type));
     const bool array = desc.DepthOrArraySize > 1;
     D3D12_DEPTH_STENCIL_VIEW_DESC view{};
     view.Format = texture_format(t.descriptor.format);
     if (desc.SampleDesc.Count > 1) {
         view.ViewDimension = array ? D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D12_DSV_DIMENSION_TEXTURE2DMS;
-        if (array) view.Texture2DMSArray = {t.first_slice, 1};
+        if (array) view.Texture2DMSArray = {t.first_slice, slices};
     } else {
         view.ViewDimension = array ? D3D12_DSV_DIMENSION_TEXTURE2DARRAY : D3D12_DSV_DIMENSION_TEXTURE2D;
-        if (array) view.Texture2DArray = {t.first_level, t.first_slice, 1};
+        if (array) view.Texture2DArray = {t.first_level, t.first_slice, slices};
         else view.Texture2D = {t.first_level};
     }
     // The second view is read-only: the same pass can sample the texture.
@@ -232,73 +444,128 @@ D3D12_CPU_DESCRIPTOR_HANDLE MetalGraphics::depth_view(Texture& t) {
     auto handle = t.dsv->GetCPUDescriptorHandleForHeapStart();
     device_->CreateDepthStencilView(t.resource.Get(), &view, handle);
     view.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
-    if (t.descriptor.format == 253 || t.descriptor.format == 260) view.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+    if (t.descriptor.format == 253 || t.descriptor.format == 260 || t.descriptor.format == 261) view.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
     handle.ptr += device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     device_->CreateDepthStencilView(t.resource.Get(), &view, handle);
     return t.dsv->GetCPUDescriptorHandleForHeapStart();
 }
 
-ID3D12DescriptorHeap* MetalGraphics::texture_srv(Texture& t) {
-    if (t.srv) return t.srv.Get();
-    D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-    check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&t.srv)), "Metal texture view heap");
-    const auto& info = t.descriptor;
-    const UINT levels = info.levels, first = t.first_level, slice = t.first_slice;
-    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
-    UINT plane = 0;
-    switch (info.format) {
-    case 250: v.Format = DXGI_FORMAT_R16_UNORM; break;
-    case 252: v.Format = DXGI_FORMAT_R32_FLOAT; break;
-    case 260: v.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
-    // Stencil8 and X32_Stencil8 read the stencil plane as an unsigned red.
-    case 253: case 261: v.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT; plane = 1; break;
-    default: v.Format = texture_format(info.format);
-    }
-    const bool stencil_view = info.format == 253 || info.format == 261;
-    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    if (info.swizzle || stencil_view || info.format == metal_r8_srgb || info.format == metal_bgr10_xr) {
-        // MTLTexture.h: zero, one, red, green, blue, alpha. D3D12 finds stencil in green.
-        UINT mapped[4];
-        for (UINT i = 0; i < 4; ++i) {
-            UINT channel = (info.swizzle >> (8 * i) & 0xff) ^ (i + 2);
-            if (channel > 5) throw std::invalid_argument("MTLTextureSwizzle " + std::to_string(channel));
-            if (info.format == metal_r8_srgb && channel > 2) channel = channel == 5 ? 1 : 0;
-            if (info.format == metal_bgr10_xr && channel == 5) channel = 1;
-            mapped[i] = channel == 0 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0 : channel == 1 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1 :
-                stencil_view && channel == 2 ? 1 : channel - 2;
+ID3D12DescriptorHeap* MetalGraphics::texture_srv(Texture& t, bool kept) {
+    texture_sample_view::ensure(kept ? t.kept_srv : t.srv,[&] {
+        const auto& info = t.descriptor;
+        const UINT levels = info.levels, first = t.first_level, slice = t.first_slice;
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        UINT plane = 0;
+        switch (info.format) {
+        case 250: v.Format = DXGI_FORMAT_R16_UNORM; break;
+        case 252: v.Format = DXGI_FORMAT_R32_FLOAT; break;
+        case 260: v.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
+        // Stencil8 and X32_Stencil8 read the stencil plane as an unsigned red.
+        case 253: case 261: v.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT; plane = 1; break;
+        default: v.Format = texture_format(info.format);
         }
-        v.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(mapped[0], mapped[1], mapped[2], mapped[3]);
+        auto representation = texture_sample_view::Representation::Regular;
+        if (info.format == 253 || info.format == 261) representation = texture_sample_view::Representation::StencilGreen;
+        else if (info.format == metal_r8_srgb) representation = texture_sample_view::Representation::RedSrgb;
+        else if (info.format == metal_rg8_srgb) representation = texture_sample_view::Representation::RedGreenSrgb;
+        else if (metal_alpha_one(info.format)) representation = texture_sample_view::Representation::AlphaOne;
+        v.Shader4ComponentMapping = texture_sample_view::mapping(info.swizzle, representation);
+        const bool array = t.resource->GetDesc().DepthOrArraySize > 1 && slice; // one slice in the middle
+        if (t.plane) throw std::invalid_argument("Metal shader view of one depth plane");
+        switch (info.type) {
+        case 0: v.ViewDimension = array ? D3D12_SRV_DIMENSION_TEXTURE1DARRAY : D3D12_SRV_DIMENSION_TEXTURE1D;
+                if (array) v.Texture1DArray = {first, levels, slice, 1, 0}; else v.Texture1D = {first, levels, 0}; break;
+        case 1: v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY; v.Texture1DArray = {first, levels, slice, info.array_length, 0}; break;
+        case 2: v.ViewDimension = array ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY : D3D12_SRV_DIMENSION_TEXTURE2D;
+                if (array) v.Texture2DArray = {first, levels, slice, 1, plane, 0}; else v.Texture2D = {first, levels, plane, 0}; break;
+        case 3: v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY; v.Texture2DArray = {first, levels, slice, info.array_length, plane, 0}; break;
+        case 4: v.ViewDimension = array ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY : D3D12_SRV_DIMENSION_TEXTURE2DMS;
+                if (array) v.Texture2DMSArray = {slice, 1}; break;
+        case 5: if (array) { v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY; v.TextureCubeArray = {first, levels, slice, 1, 0}; }
+                else { v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE; v.TextureCube = {first, levels, 0}; } break;
+        case 6: v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY; v.TextureCubeArray = {first, levels, slice, info.array_length, 0}; break;
+        case 7: v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D; v.Texture3D = {first, levels, 0}; break;
+        case 8: v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY; v.Texture2DMSArray = {slice, info.array_length}; break;
+        default: throw std::invalid_argument("Metal shader texture dimension " + std::to_string(info.type));
+        }
+        return v;
+    },[&] {
+        D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        Ptr<ID3D12DescriptorHeap> pending;
+        check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&pending)), "Metal texture view heap");
+        return pending;
+    },[&](const Ptr<ID3D12DescriptorHeap>& pending, const D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+        device_->CreateShaderResourceView(kept ? t.shared->kept.Get() : t.resource.Get(), &v, pending->GetCPUDescriptorHandleForHeapStart());
+    });
+    return kept ? t.kept_srv.Get() : t.srv.Get();
+}
+
+// IPAMetalKeepContents: a copy of all that the view shows, for the draws of a
+// render pass that sample it and draw into it. D3D12 has no such pair of states.
+void MetalGraphics::keep_contents(ID3D12GraphicsCommandList* list, Texture& t, uint32_t pass, ResourceStates& states) {
+    auto& shared = *t.shared;
+    const auto desc = t.resource->GetDesc();
+    if (!shared.kept) {
+        auto copy = desc;
+        copy.Alignment = 0;
+        // Only a render or depth target can have several samples.
+        if (desc.SampleDesc.Count == 1) copy.Flags = D3D12_RESOURCE_FLAG_NONE;
+        std::shared_ptr<Placement> none;
+        shared.kept = allocate_resource(copy, 0, none);
+        if (!shared.kept) throw std::runtime_error("Metal storage for the contents before a render pass");
     }
-    const bool array = t.resource->GetDesc().DepthOrArraySize > 1 && slice; // one slice in the middle
-    if (t.plane) throw std::invalid_argument("Metal shader view of one depth plane");
-    switch (info.type) {
-    case 0: v.ViewDimension = array ? D3D12_SRV_DIMENSION_TEXTURE1DARRAY : D3D12_SRV_DIMENSION_TEXTURE1D;
-            if (array) v.Texture1DArray = {first, levels, slice, 1, 0}; else v.Texture1D = {first, levels, 0}; break;
-    case 1: v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY; v.Texture1DArray = {first, levels, slice, info.array_length, 0}; break;
-    case 2: v.ViewDimension = array ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY : D3D12_SRV_DIMENSION_TEXTURE2D;
-            if (array) v.Texture2DArray = {first, levels, slice, 1, plane, 0}; else v.Texture2D = {first, levels, plane, 0}; break;
-    case 3: v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY; v.Texture2DArray = {first, levels, slice, info.array_length, plane, 0}; break;
-    case 4: v.ViewDimension = array ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY : D3D12_SRV_DIMENSION_TEXTURE2DMS;
-            if (array) v.Texture2DMSArray = {slice, 1}; break;
-    case 5: if (array) { v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY; v.TextureCubeArray = {first, levels, slice, 1, 0}; }
-            else { v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE; v.TextureCube = {first, levels, 0}; } break;
-    case 6: v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY; v.TextureCubeArray = {first, levels, slice, info.array_length, 0}; break;
-    case 7: v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D; v.Texture3D = {first, levels, 0}; break;
-    case 8: v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY; v.Texture2DMSArray = {slice, info.array_length}; break;
-    default: throw std::invalid_argument("Metal shader texture dimension " + std::to_string(info.type));
+    activate(list, t.resource.Get(), shared.activate);
+    states.use(t.resource.Get(), t.all, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    states.use(shared.kept.Get(), t.all, D3D12_RESOURCE_STATE_COPY_DEST);
+    states.flush(list);
+    const UINT slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize;
+    const UINT planes = desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? 2 : 1, plane = desc.MipLevels * slices;
+    for (UINT i = 0; i < plane * planes; ++i) {
+        if (!t.all.overlaps({i % plane % desc.MipLevels, 1, i % plane / desc.MipLevels, 1})) continue;
+        D3D12_TEXTURE_COPY_LOCATION from{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, to = from;
+        to.pResource = shared.kept.Get();
+        from.SubresourceIndex = to.SubresourceIndex = i;
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
     }
-    device_->CreateShaderResourceView(t.resource.Get(), &v, t.srv->GetCPUDescriptorHandleForHeapStart());
-    return t.srv.Get();
+    shared.kept_pass = pass;
+    shared.kept_range = t.all;
+}
+
+// Whether a rasterizer ordered view can stand for a colour attachment in this
+// format: it reads and stores the values that the render target does.
+bool MetalGraphics::ordered_format(uint32_t format) const {
+    if (!ordered_attachments_ || metal_compact(format) || metal_alpha_one(format)) return false;
+    const auto host = texture_format(format);
+    if (uav_format(host) != host) return false; // sRGB
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{host};
+    constexpr auto needed = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+    return SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+           (support.Support2 & needed) == needed;
 }
 
 D3D12_UNORDERED_ACCESS_VIEW_DESC MetalGraphics::writable_view(const Texture& t) {
     const auto& info = t.descriptor;
+    // A view for writes has no component mapping to read the alpha as 1 with.
+    if (metal_rgbx_storage(info.format)) throw std::invalid_argument(std::string("Metal shader writes to MTLPixelFormat") + format_name(info.format));
     D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
     view.Format = uav_format(texture_format(info.format));
-    if (!(t.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+    const auto desc = t.resource->GetDesc();
+    if (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
         throw std::invalid_argument("Metal compute texture lacks shader-write usage or format support");
-    const bool array = t.resource->GetDesc().DepthOrArraySize > 1;
+    const bool array = desc.DepthOrArraySize > 1;
     switch (info.type) {
+    case 0:
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D || array)
+            throw std::invalid_argument("Metal writable 1D view requires a standalone 1D resource");
+        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+        view.Texture1D = {t.first_level};
+        break;
+    case 1:
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+            throw std::invalid_argument("Metal writable 1D array view requires a 1D resource");
+        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+        view.Texture1DArray = {t.first_level, t.first_slice, info.array_length};
+        break;
     case 2:
         view.ViewDimension = array && t.first_slice ? D3D12_UAV_DIMENSION_TEXTURE2DARRAY : D3D12_UAV_DIMENSION_TEXTURE2D;
         if (array && t.first_slice) view.Texture2DArray = {t.first_level, t.first_slice, 1, 0};
@@ -323,6 +590,16 @@ void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, std::vector<Pt
     auto& source = live(textures_, "texture", c.source);
     auto& destination = live(textures_, "texture", c.destination);
     const auto from = source.resource->GetDesc(), to = destination.resource->GetDesc();
+    const auto endpoint = [](const Texture& t, const D3D12_RESOURCE_DESC& desc, uint32_t level, uint32_t slice) {
+        const auto& info = t.descriptor;
+        return texture_copy::Endpoint{{desc.MipLevels, slices_of(desc)},
+            {t.first_level, t.first_slice, info.levels, texture_copy::view_slices(info.type, info.array_length)}, {level, slice}};
+    };
+    const auto copy = texture_copy::resolve_pair(endpoint(source, from, c.source_level, c.source_slice),
+                                                 endpoint(destination, to, c.destination_level, c.destination_slice));
+    if (!copy) throw std::invalid_argument("MTLBlitCommandEncoder texture copy levels or slices outside the current texture view");
+    const auto [source_level, source_slice, from_index] = copy->source;
+    const auto [destination_level, destination_slice, to_index] = copy->destination;
     const auto inside = [&](const Texture& t, const D3D12_RESOURCE_DESC& desc, UINT level, UINT slice, const uint32_t* origin) {
         const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         const uint64_t size[]{std::max<UINT64>(1, desc.Width >> level), std::max(1u, desc.Height >> level),
@@ -331,14 +608,14 @@ void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, std::vector<Pt
         for (int i = 0; i < 3; ++i) ok = ok && c.size[i] && origin[i] <= size[i] && c.size[i] <= size[i] - origin[i];
         return ok;
     };
-    const UINT source_level = c.source_level + source.first_level, source_slice = c.source_slice + source.first_slice;
-    const UINT destination_level = c.destination_level + destination.first_level, destination_slice = c.destination_slice + destination.first_slice;
     uint32_t wanted[]{c.size[0], c.size[1]};
     clip_to_level(source, source_level, c.from[0], c.from[1], c.size[0], c.size[1]);
     clip_to_level(destination, destination_level, c.to[0], c.to[1], wanted[0], wanted[1]);
     // Texels beyond the edge of the source level are part of its blocks, but are not stored.
     const bool hidden = wanted[0] > c.size[0] || wanted[1] > c.size[1];
     for (int i = 0; i < 2; ++i) c.size[i] = std::min(c.size[i], wanted[i]);
+    if (metal_422(source.descriptor.format) && ((c.from[0] | c.to[0] | c.size[0]) & 1))
+        throw std::invalid_argument("Metal 422 blit splits a pixel pair");
     if (!compatible_storage_formats(source.descriptor.format, destination.descriptor.format) ||
         hidden || !inside(source, from, source_level, source_slice, c.from) || !inside(destination, to, destination_level, destination_slice, c.to) ||
         format_family(from.Format) != format_family(to.Format) || from.SampleDesc.Count != to.SampleDesc.Count)
@@ -355,7 +632,6 @@ void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, std::vector<Pt
         side(destination, to, destination_level, destination_slice, c.to);
         throw std::invalid_argument(detail.str());
     }
-    const UINT from_index = source_level + source_slice * from.MipLevels, to_index = destination_level + destination_slice * to.MipLevels;
     const bool one_subresource = source.resource == destination.resource && from_index == to_index;
     activate(list, source.resource.Get(), source.shared->activate);
     activate(list, destination.resource.Get(), destination.shared->activate);
@@ -512,6 +788,329 @@ void MetalGraphics::copy_depth_plane(ID3D12GraphicsCommandList* list, std::vecto
 
 // MTLBlitCommandEncoder.h generateMipmapsForTexture: each level is filtered
 // from the one before. The texture itself may lack render target usage.
+// On a volume the D3D12 subresource is the whole mip, not a depth plane.
+// Render the destination one depth plane at a time, but transition the mip
+// once and refer to the previous level as a 3D texture for linear Z filtering.
+void MetalGraphics::generate_volume_mipmaps(ID3D12GraphicsCommandList* list, DescriptorTables& pages,
+                                             std::vector<Ptr<ID3D12Resource>>& temporaries, Texture& t) {
+    const auto desc=t.resource->GetDesc();
+    const auto format=texture_format(t.descriptor.format);
+    const UINT levels=t.descriptor.levels;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+    check(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,&support,sizeof(support)), "3D mipmap format support");
+    constexpr auto required = D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_RENDER_TARGET |
+                              D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    if (t.descriptor.type!=7 || t.plane || t.first_slice || t.placement || t.shared->address ||
+        t.shared->linear_buffer || desc.SampleDesc.Count!=1 || astc_format(t.descriptor.format) ||
+        etc_format(t.descriptor.format) || (support.Support1 & required)!=required)
+        throw std::invalid_argument("MTLBlitCommandEncoder generateMipmapsForTexture 3D format " + std::to_string(t.descriptor.format));
+    static constexpr char shader[]=R"(
+        struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD; };
+        Vertex vertex(uint id : SV_VertexID) {
+            Vertex v;
+            v.uv = float2((id << 1) & 2, id & 2);
+            v.pos = float4(v.uv * float2(2,-2) + float2(-1,1), 0, 1);
+            return v;
+        }
+        Texture3D<float4> source : register(t0);
+        SamplerState filtering : register(s0);
+        cbuffer MipPlane : register(b0) { float center_z; }
+        float4 pixel(Vertex v) : SV_Target { return source.SampleLevel(filtering, float3(v.uv, center_z), 0); }
+    )";
+    if (!volume_mipmap_root_) {
+        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,0,0};
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable={1,&range};
+        params[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[1].Constants={0,0,1};
+        params[1].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter=D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxAnisotropy=1;
+        sampler.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
+        sampler.ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC root{2,params,1,&sampler,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        Ptr<ID3DBlob> root_blob;
+        check(D3D12SerializeRootSignature(&root,D3D_ROOT_SIGNATURE_VERSION_1,&root_blob,nullptr),"Serialize 3D mipmap root");
+        check(device_->CreateRootSignature(0,root_blob->GetBufferPointer(),root_blob->GetBufferSize(),
+              IID_PPV_ARGS(&volume_mipmap_root_)),"Create 3D mipmap root");
+    }
+    auto& pipeline=volume_mipmap_pipelines_[format];
+    if (!pipeline) {
+        Ptr<ID3DBlob> vs,ps,error;
+        check(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"vertex","vs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&vs,&error),"3D mipmap vertex shader");
+        check(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"pixel","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&ps,&error),"3D mipmap pixel shader");
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC state{};
+        state.pRootSignature=volume_mipmap_root_.Get();
+        state.VS={vs->GetBufferPointer(),vs->GetBufferSize()};
+        state.PS={ps->GetBufferPointer(),ps->GetBufferSize()};
+        state.BlendState.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
+        state.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
+        state.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
+        state.RasterizerState.DepthClipEnable=TRUE;
+        state.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        state.SampleMask=UINT_MAX;
+        state.SampleDesc.Count=state.NumRenderTargets=1;
+        state.RTVFormats[0]=format;
+        check(device_->CreateGraphicsPipelineState(&state,IID_PPV_ARGS(&pipeline)),"Create 3D mipmap pipeline");
+    }
+    auto chain=desc;
+    chain.Width=std::max<UINT64>(1,desc.Width>>t.first_level);
+    chain.Height=std::max(1u,desc.Height>>t.first_level);
+    chain.DepthOrArraySize=UINT16(std::max(1u,UINT(desc.DepthOrArraySize)>>t.first_level));
+    chain.MipLevels=UINT16(levels);
+    chain.Format=format;
+    chain.Alignment=0;
+    chain.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    const bool round_xr = xr_typed_ && metal_xr(t.descriptor.format);
+    if (round_xr) chain.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const auto layer_count=[&](UINT level) { return std::max(1u,UINT(chain.DepthOrArraySize)>>level); };
+    std::vector<UINT> first_target(levels+1);
+    for (UINT level=1;level<levels;++level) first_target[level+1]=first_target[level]+layer_count(level);
+    static const bool force_scratch=std::getenv("IPA_METAL_MIP_FORCE_SCRATCH")!=nullptr;
+    const bool direct=(!round_xr || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) && !force_scratch && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+        !(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+        (desc.Format==format || desc.Format==format_family(format));
+    Ptr<ID3D12Resource> work;
+    if (!direct) {
+        std::shared_ptr<Placement> none;
+        work=allocate_resource(chain,0,none);
+        if (!work) throw std::runtime_error("3D mipmap scratch volume");
+    }
+    auto* filtered=direct ? t.resource.Get() : work.Get();
+    const UINT base_mip=direct ? t.first_level : 0;
+    Ptr<ID3D12DescriptorHeap> sources,targets;
+    D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,levels-1,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+    check(device_->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&sources)),"3D mipmap views");
+    heap={D3D12_DESCRIPTOR_HEAP_TYPE_RTV,first_target.back(),D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
+    check(device_->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&targets)),"3D mipmap targets");
+    const UINT target_step=device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    for (UINT level=1;level<levels;++level) {
+        auto source=sources->GetCPUDescriptorHandleForHeapStart();
+        source.ptr+=size_t(level-1)*descriptor_step_[0];
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format=format;
+        srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE3D;
+        srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture3D={base_mip+level-1,1,0};
+        device_->CreateShaderResourceView(filtered,&srv,source);
+        for (UINT z=0;z<layer_count(level);++z) {
+            auto target=targets->GetCPUDescriptorHandleForHeapStart();
+            target.ptr+=size_t(first_target[level]+z)*target_step;
+            D3D12_RENDER_TARGET_VIEW_DESC rtv{};
+            rtv.Format=format;
+            rtv.ViewDimension=D3D12_RTV_DIMENSION_TEXTURE3D;
+            rtv.Texture3D={base_mip+level,z,1};
+            device_->CreateRenderTargetView(filtered,&rtv,target);
+        }
+    }
+    static const bool trace=std::getenv("IPA_TRACE_METAL_MIP")!=nullptr;
+    if (trace)
+        std::fprintf(stderr,"[metal-mip] path=%s base=%u depth=%u levels=%u views=%u copies=%u\n",
+                     direct ? "volume-direct" : "volume-scratch",t.first_level,UINT(chain.DepthOrArraySize),levels,
+                     first_target.back(),direct ? 0u : levels);
+    activate(list,t.resource.Get(),t.shared->activate);
+    pages.bound[0]=pages.bound[1]=nullptr;
+    list->SetDescriptorHeaps(1,sources.GetAddressOf());
+    list->SetPipelineState(pipeline.Get());
+    list->SetGraphicsRootSignature(volume_mipmap_root_.Get());
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ResourceStates states;
+    D3D12_TEXTURE_COPY_LOCATION original{t.resource.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION part{work.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    if (!direct) {
+        original.SubresourceIndex=t.first_level;
+        part.SubresourceIndex=0;
+        states.use(t.resource.Get(),{t.first_level,1,0,1},D3D12_RESOURCE_STATE_COPY_SOURCE);
+        states.use(work.Get(),{0,1,0,1},D3D12_RESOURCE_STATE_COPY_DEST);
+        states.flush(list);
+        list->CopyTextureRegion(&part,0,0,0,&original,nullptr);
+    }
+    for (UINT level=1;level<levels;++level) {
+        states.use(filtered,{base_mip+level-1,1,0,1},D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        states.use(filtered,{base_mip+level,1,0,1},D3D12_RESOURCE_STATE_RENDER_TARGET);
+        states.flush(list);
+        auto source=sources->GetGPUDescriptorHandleForHeapStart();
+        source.ptr+=uint64_t(level-1)*descriptor_step_[0];
+        list->SetGraphicsRootDescriptorTable(0,source);
+        const D3D12_RECT area{0,0,LONG(std::max<UINT64>(1,chain.Width>>level)),LONG(std::max(1u,chain.Height>>level))};
+        const D3D12_VIEWPORT vp{0,0,float(area.right),float(area.bottom),0,1};
+        list->RSSetViewports(1,&vp);
+        list->RSSetScissorRects(1,&area);
+        const UINT depth=layer_count(level);
+        for (UINT z=0;z<depth;++z) {
+            auto target=targets->GetCPUDescriptorHandleForHeapStart();
+            target.ptr+=size_t(first_target[level]+z)*target_step;
+            list->OMSetRenderTargets(1,&target,FALSE,nullptr);
+            const float z_center=(float(z)+0.5f)/float(depth);
+            list->SetGraphicsRoot32BitConstant(1,std::bit_cast<uint32_t>(z_center),0);
+            list->DrawInstanced(3,1,0,0);
+        }
+        if (round_xr) {
+            const XRWrite w{filtered, t.descriptor.format, base_mip+level, 0, 1};
+            finish_xr(list, pages, states, {&w, 1});
+            list->SetDescriptorHeaps(1,sources.GetAddressOf());
+            list->SetPipelineState(pipeline.Get());
+        }
+    }
+    if (!direct) {
+        states.use(work.Get(),{1,levels-1,0,1},D3D12_RESOURCE_STATE_COPY_SOURCE);
+        states.use(t.resource.Get(),{t.first_level+1,levels-1,0,1},D3D12_RESOURCE_STATE_COPY_DEST);
+        states.flush(list);
+    }
+    for (UINT level=1;level<levels;++level) {
+        const UINT target_level=t.first_level+level;
+        if (!direct) {
+            original.SubresourceIndex=target_level;
+            part.SubresourceIndex=level;
+            list->CopyTextureRegion(&original,0,0,0,&part,nullptr);
+        }
+        t.shared->compressed_mips.erase(target_level);
+    }
+    states.finish(list);
+    pages.compute.push_back(std::move(sources));
+    if (work) temporaries.push_back(std::move(work));
+}
+
+// MTLRenderPass.h: the resolved depth is that of sample 0, or the least or
+// greatest of the pixel; the resolved stencil is that of sample 0 or of the
+// sample whose depth was taken. D3D12 has no such resolve for every format and
+// filter, so a draw reads the samples and writes the plane. Stencil is written
+// one bit at a time: SV_StencilRef needs a feature that NVIDIA lacks.
+void MetalGraphics::resolve_depth(ID3D12GraphicsCommandList* list, DescriptorTables& pages, const IPAMetalTextureCopy& c) {
+    static constexpr char shader[] = R"(
+        Texture2DMSArray<float> depths : register(t0);
+        Texture2DMSArray<uint2> stencils : register(t1);
+        cbuffer Resolve : register(b0) { uint samples, depth_filter, stencil_filter, bit; };
+        float4 vertex(uint id : SV_VertexID) : SV_Position {
+            return float4(float2((id << 1) & 2, id & 2) * float2(2,-2) + float2(-1,1), 0, 1);
+        }
+        float chosen(int3 at, out uint sample_index) {
+            float value = depths.Load(at, 0);
+            sample_index = 0;
+            for (uint i = 1; depth_filter && i < samples; ++i) {
+                float other = depths.Load(at, i);
+                if (depth_filter == 1 ? other < value : other > value) { value = other; sample_index = i; }
+            }
+            return value;
+        }
+        float depth(float4 pos : SV_Position) : SV_Depth {
+            uint ignored;
+            return chosen(int3(pos.xy, 0), ignored);
+        }
+        void stencil(float4 pos : SV_Position) {
+            int3 at = int3(pos.xy, 0);
+            uint from = 0;
+            if (stencil_filter) chosen(at, from);
+            if (!(stencils.Load(at, from).y & bit)) discard;
+        }
+    )";
+    auto& source = live(textures_, "texture", c.source);
+    auto& destination = live(textures_, "texture", c.destination);
+    const auto from = source.resource->GetDesc(), to = destination.resource->GetDesc();
+    const UINT level = destination.first_level + c.destination_level, slice = destination.first_slice + c.destination_slice;
+    const bool stencil = c.from[2], planar = from.Format == DXGI_FORMAT_R32G8X24_TYPELESS;
+    if (!(from.Flags & to.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || from.SampleDesc.Count < 2 || to.SampleDesc.Count != 1 ||
+        to.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || level >= to.MipLevels || slice >= slices_of(to) ||
+        from.Width != std::max<UINT64>(1, to.Width >> level) || from.Height != std::max(1u, to.Height >> level) ||
+        (from.Format == DXGI_FORMAT_R16_TYPELESS) != (to.Format == DXGI_FORMAT_R16_TYPELESS) ||
+        (stencil && (!planar || to.Format != DXGI_FORMAT_R32G8X24_TYPELESS)) || c.from[0] > 2 || c.from[1] > 1)
+        throw std::invalid_argument("Metal depth or stencil resolve from pixel format " + std::to_string(source.descriptor.format) +
+                                    " to " + std::to_string(destination.descriptor.format));
+    if (!depth_resolve_root_) {
+        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+        D3D12_ROOT_PARAMETER parameters[2]{};
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[0].DescriptorTable = {1, &range};
+        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        parameters[1].Constants = {0, 0, 4};
+        parameters[0].ShaderVisibility = parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC root{2, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        Ptr<ID3DBlob> blob;
+        check(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "Serialize depth resolve root");
+        check(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&depth_resolve_root_)), "Create depth resolve root");
+    }
+    const auto format = to.Format == DXGI_FORMAT_R16_TYPELESS ? DXGI_FORMAT_D16_UNORM
+        : to.Format == DXGI_FORMAT_R32_TYPELESS ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    const auto pipeline_for = [&](unsigned mask) {
+        auto& pipeline = depth_resolve_pipelines_[{format, mask}];
+        if (pipeline) return pipeline.Get();
+        Ptr<ID3DBlob> vs, ps, error;
+        check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vertex", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, &error), "depth resolve vertex shader");
+        check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, mask ? "stencil" : "depth", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &error), "depth resolve pixel shader");
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC state{};
+        state.pRootSignature = depth_resolve_root_.Get();
+        state.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+        state.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        state.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        state.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        state.DepthStencilState.DepthEnable = !mask;
+        state.DepthStencilState.DepthWriteMask = mask ? D3D12_DEPTH_WRITE_MASK_ZERO : D3D12_DEPTH_WRITE_MASK_ALL;
+        state.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        state.DepthStencilState.StencilEnable = mask != 0;
+        state.DepthStencilState.StencilWriteMask = UINT8(mask);
+        state.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_ALWAYS};
+        state.DepthStencilState.BackFace = state.DepthStencilState.FrontFace;
+        state.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        state.SampleMask = UINT_MAX;
+        state.SampleDesc.Count = 1;
+        state.DSVFormat = format;
+        check(device_->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&pipeline)), "Create depth resolve pipeline");
+        return pipeline.Get();
+    };
+    Ptr<ID3D12DescriptorHeap> sources, targets;
+    D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&sources)), "depth resolve views");
+    heap = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&targets)), "depth resolve target");
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+    srv.Texture2DMSArray = {source.first_slice, 1};
+    srv.Format = planar ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : from.Format == DXGI_FORMAT_R16_TYPELESS ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R32_FLOAT;
+    auto view = sources->GetCPUDescriptorHandleForHeapStart();
+    device_->CreateShaderResourceView(source.resource.Get(), &srv, view);
+    view.ptr += descriptor_step_[0];
+    srv.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    device_->CreateShaderResourceView(planar ? source.resource.Get() : nullptr, &srv, view);
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsv{};
+    dsv.Format = format;
+    dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+    dsv.Texture2DArray = {level, slice, 1};
+    const auto target = targets->GetCPUDescriptorHandleForHeapStart();
+    device_->CreateDepthStencilView(destination.resource.Get(), &dsv, target);
+    activate(list, source.resource.Get(), source.shared->activate);
+    activate(list, destination.resource.Get(), destination.shared->activate);
+    ResourceStates states;
+    states.use(source.resource.Get(), {0, 1, source.first_slice, 1}, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    states.use(destination.resource.Get(), {level, 1, slice, 1}, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    states.flush(list);
+    pages.bound[0] = pages.bound[1] = nullptr; // this call binds a heap of its own
+    list->SetDescriptorHeaps(1, sources.GetAddressOf());
+    list->SetGraphicsRootSignature(depth_resolve_root_.Get());
+    list->SetGraphicsRootDescriptorTable(0, sources->GetGPUDescriptorHandleForHeapStart());
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const D3D12_RECT area{0, 0, LONG(from.Width), LONG(from.Height)};
+    const D3D12_VIEWPORT viewport{0, 0, float(area.right), float(area.bottom), 0, 1};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &area);
+    list->OMSetRenderTargets(0, nullptr, FALSE, &target);
+    list->OMSetStencilRef(0xff);
+    if (stencil) list->ClearDepthStencilView(target, D3D12_CLEAR_FLAG_STENCIL, 0, 0, 0, nullptr);
+    for (unsigned bit = stencil ? 1 : 0;; bit <<= 1) {
+        const UINT constants[]{from.SampleDesc.Count, c.from[0], c.from[1], bit};
+        list->SetPipelineState(pipeline_for(bit));
+        list->SetGraphicsRoot32BitConstants(1, 4, constants, 0);
+        list->DrawInstanced(3, 1, 0, 0);
+        if (!bit || bit == 0x80) break;
+    }
+    states.finish(list);
+    pages.compute.push_back(std::move(sources));
+}
+
 void MetalGraphics::generate_mipmaps(ID3D12GraphicsCommandList* list, DescriptorTables& pages, std::vector<Ptr<ID3D12Resource>>& temporaries, uint64_t id) {
     static constexpr char shader[] = R"(
         struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD; };
@@ -521,14 +1120,21 @@ void MetalGraphics::generate_mipmaps(ID3D12GraphicsCommandList* list, Descriptor
             v.pos = float4(v.uv * float2(2,-2) + float2(-1,1), 0, 1);
             return v;
         }
-        Texture2D<float4> source : register(t0);
         SamplerState filtering : register(s0);
+        #ifdef IPA_MIP_ARRAY
+        Texture2DArray<float4> source : register(t0);
+        float4 pixel(Vertex v) : SV_Target { return source.SampleLevel(filtering, float3(v.uv, 0), 0); }
+        #else
+        Texture2D<float4> source : register(t0);
         float4 pixel(Vertex v) : SV_Target { return source.SampleLevel(filtering, v.uv, 0); }
+        #endif
     )";
     auto& t = live(textures_, "texture", id);
     const auto desc = t.resource->GetDesc();
     const UINT levels = t.descriptor.levels, slices = slices_of(t.descriptor);
     if (levels < 2) return;
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        return generate_volume_mipmaps(list,pages,temporaries,t);
     const auto format = texture_format(t.descriptor.format);
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
     check(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)), "D3D12 format support");
@@ -553,11 +1159,34 @@ void MetalGraphics::generate_mipmaps(ID3D12GraphicsCommandList* list, Descriptor
         check(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "Serialize mipmap root");
         check(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&mipmap_root_)), "Create mipmap root");
     }
-    auto& pipeline = mipmap_pipelines_[format];
+    // Reading and writing use distinct mips of one slice. Small physical
+    // arrays get one descriptor row per selected slice; keeping the physical
+    // cap also bounds legacy state tracking for a one-slice view.
+    static const bool force_scratch = std::getenv("IPA_METAL_MIP_FORCE_SCRATCH") != nullptr;
+    const bool round_xr = xr_typed_ && metal_xr(t.descriptor.format);
+    const bool ordinary = (!round_xr || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
+        !force_scratch && !t.plane && !t.placement && !t.shared->address && !t.shared->linear_buffer &&
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && !(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+        (desc.Format == format || desc.Format == format_family(format));
+    const auto base_width = std::max<UINT64>(1, desc.Width >> t.first_level);
+    const auto base_height = std::max(1u, desc.Height >> t.first_level);
+    // Host array tests found a consistent CPU win above this per-slice base
+    // area, not at the same aggregate area split across smaller slices.
+    // Let the owned benchmark exercise small arrays without relaxing safety.
+    static const bool try_small_arrays = std::getenv("IPA_METAL_MIP_TRY_SMALL_ARRAYS") != nullptr;
+    constexpr UINT64 worthwhile_texels = 512u * 1024u;
+    const bool worthwhile_array = try_small_arrays || base_width * base_height >= worthwhile_texels;
+    const bool direct_single = ordinary && desc.DepthOrArraySize == 1 && t.descriptor.type == 2 && !t.first_slice;
+    const bool direct_array = ordinary && worthwhile_array && desc.DepthOrArraySize > 1 && desc.DepthOrArraySize <= 8 &&
+        (t.descriptor.type == 2 || t.descriptor.type == 3) && t.first_slice < desc.DepthOrArraySize &&
+        slices && slices <= desc.DepthOrArraySize - t.first_slice && slices * levels <= 128;
+    const bool direct = direct_single || direct_array;
+    auto& pipeline = mipmap_pipelines_[{format, direct_array}];
     if (!pipeline) {
         Ptr<ID3DBlob> vs, ps, error;
         check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vertex", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, &error), "mipmap vertex shader");
-        check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "pixel", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &error), "mipmap pixel shader");
+        const D3D_SHADER_MACRO macros[]{{"IPA_MIP_ARRAY", "1"}, {nullptr, nullptr}};
+        check(D3DCompile(shader, sizeof(shader) - 1, nullptr, direct_array ? macros : nullptr, nullptr, "pixel", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &error), "mipmap pixel shader");
         D3D12_GRAPHICS_PIPELINE_STATE_DESC state{};
         state.pRootSignature = mipmap_root_.Get();
         state.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
@@ -573,38 +1202,60 @@ void MetalGraphics::generate_mipmaps(ID3D12GraphicsCommandList* list, Descriptor
         check(device_->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&pipeline)), "Create mipmap pipeline");
     }
     auto chain = desc;
-    chain.Width = std::max<UINT64>(1, desc.Width >> t.first_level);
-    chain.Height = std::max(1u, desc.Height >> t.first_level);
+    chain.Width = base_width;
+    chain.Height = base_height;
     chain.DepthOrArraySize = 1;
     chain.MipLevels = UINT16(levels);
     chain.Format = format;
     chain.Alignment = 0;
     chain.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    std::shared_ptr<Placement> none;
-    auto work = allocate_resource(chain, 0, none);
-    if (!work) throw std::runtime_error("mipmap storage");
+    if (round_xr) chain.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    Ptr<ID3D12Resource> work;
+    if (!direct) {
+        std::shared_ptr<Placement> none;
+        work = allocate_resource(chain, 0, none);
+        if (!work) throw std::runtime_error("mipmap storage");
+    }
+    auto* filtered = direct ? t.resource.Get() : work.Get();
+    const UINT filter_base = direct ? t.first_level : 0;
+    static const bool trace = std::getenv("IPA_TRACE_METAL_MIP") != nullptr;
+    if (trace)
+        std::fprintf(stderr, "[metal-mip] path=%s base=%u slice=%u levels=%u count=%u copies=%u\n",
+                     direct_array ? "direct-array" : direct_single ? "direct" : "scratch", t.first_level, t.first_slice, levels, slices,
+                     direct ? 0u : levels * slices);
     Ptr<ID3D12DescriptorHeap> sources, targets;
-    D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, levels, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    const UINT rows = direct_array ? slices : 1;
+    D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, rows * levels, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&sources)), "mipmap views");
-    heap = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, levels, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    heap = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, rows * levels, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     check(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&targets)), "mipmap targets");
     const UINT target_step = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    for (UINT level = 0; level < levels; ++level) {
-        auto source = sources->GetCPUDescriptorHandleForHeapStart(), target = targets->GetCPUDescriptorHandleForHeapStart();
-        source.ptr += size_t(level) * descriptor_step_[0];
-        target.ptr += size_t(level) * target_step;
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Format = format;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D = {level, 1, 0, 0};
-        device_->CreateShaderResourceView(work.Get(), &srv, source);
-        D3D12_RENDER_TARGET_VIEW_DESC rtv{};
-        rtv.Format = format;
-        rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        rtv.Texture2D = {level, 0};
-        device_->CreateRenderTargetView(work.Get(), &rtv, target);
-    }
+    for (UINT row = 0; row < rows; ++row)
+        for (UINT level = 0; level < levels; ++level) {
+            auto source = sources->GetCPUDescriptorHandleForHeapStart(), target = targets->GetCPUDescriptorHandleForHeapStart();
+            const size_t slot = size_t(row) * levels + level;
+            source.ptr += slot * descriptor_step_[0];
+            target.ptr += slot * target_step;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = format;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            D3D12_RENDER_TARGET_VIEW_DESC rtv{};
+            rtv.Format = format;
+            if (direct_array) {
+                // From this SRV/RTV's point of view its only slice is zero.
+                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                srv.Texture2DArray = {filter_base + level, 1, t.first_slice + row, 1, 0, 0};
+                rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                rtv.Texture2DArray = {filter_base + level, t.first_slice + row, 1, 0};
+            } else {
+                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                srv.Texture2D = {filter_base + level, 1, 0, 0};
+                rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                rtv.Texture2D = {filter_base + level, 0};
+            }
+            device_->CreateShaderResourceView(filtered, &srv, source);
+            device_->CreateRenderTargetView(filtered, &rtv, target);
+        }
     activate(list, t.resource.Get(), t.shared->activate);
     pages.bound[0] = pages.bound[1] = nullptr; // this call binds a heap of its own
     list->SetDescriptorHeaps(1, sources.GetAddressOf());
@@ -612,23 +1263,28 @@ void MetalGraphics::generate_mipmaps(ID3D12GraphicsCommandList* list, Descriptor
     list->SetGraphicsRootSignature(mipmap_root_.Get());
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ResourceStates states;
-    D3D12_TEXTURE_COPY_LOCATION texture{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, part{work.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION texture{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX},
+        part{work.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     for (UINT slice = 0; slice < slices; ++slice) {
         const UINT first = t.first_level + (t.first_slice + slice) * desc.MipLevels;
-        states.use(t.resource.Get(), {t.first_level, 1, t.first_slice + slice, 1}, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        states.use(work.Get(), {0, 1, 0, 1}, D3D12_RESOURCE_STATE_COPY_DEST);
-        states.flush(list);
-        texture.SubresourceIndex = first;
-        part.SubresourceIndex = 0;
-        list->CopyTextureRegion(&part, 0, 0, 0, &texture, nullptr);
+        if (!direct) {
+            states.use(t.resource.Get(), {t.first_level, 1, t.first_slice + slice, 1}, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            states.use(work.Get(), {0, 1, 0, 1}, D3D12_RESOURCE_STATE_COPY_DEST);
+            states.flush(list);
+            texture.SubresourceIndex = first;
+            part.SubresourceIndex = 0;
+            list->CopyTextureRegion(&part, 0, 0, 0, &texture, nullptr);
+        }
+        const UINT filter_slice = direct_array ? t.first_slice + slice : 0;
+        const UINT row_base = direct_array ? slice * levels : 0;
         for (UINT level = 1; level < levels; ++level) {
-            states.use(work.Get(), {level - 1, 1, 0, 1}, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            states.use(work.Get(), {level, 1, 0, 1}, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            states.use(filtered, {filter_base + level - 1, 1, filter_slice, 1}, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            states.use(filtered, {filter_base + level, 1, filter_slice, 1}, D3D12_RESOURCE_STATE_RENDER_TARGET);
             states.flush(list);
             auto target = targets->GetCPUDescriptorHandleForHeapStart();
-            target.ptr += size_t(level) * target_step;
+            target.ptr += size_t(row_base + level) * target_step;
             auto source = sources->GetGPUDescriptorHandleForHeapStart();
-            source.ptr += uint64_t(level - 1) * descriptor_step_[0];
+            source.ptr += uint64_t(row_base + level - 1) * descriptor_step_[0];
             list->SetGraphicsRootDescriptorTable(0, source);
             list->OMSetRenderTargets(1, &target, FALSE, nullptr);
             const D3D12_RECT area{0, 0, LONG(std::max<UINT64>(1, chain.Width >> level)), LONG(std::max(1u, chain.Height >> level))};
@@ -636,19 +1292,30 @@ void MetalGraphics::generate_mipmaps(ID3D12GraphicsCommandList* list, Descriptor
             list->RSSetViewports(1, &viewport);
             list->RSSetScissorRects(1, &area);
             list->DrawInstanced(3, 1, 0, 0);
+            // The following level samples this one, even on the scratch path.
+            if (round_xr) {
+                const XRWrite w{filtered, t.descriptor.format, filter_base + level, filter_slice, 1};
+                finish_xr(list, pages, states, {&w, 1});
+                list->SetDescriptorHeaps(1, sources.GetAddressOf());
+                list->SetPipelineState(pipeline.Get());
+            }
         }
-        states.use(work.Get(), {1, levels - 1, 0, 1}, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        states.use(t.resource.Get(), {t.first_level + 1, levels - 1, t.first_slice + slice, 1}, D3D12_RESOURCE_STATE_COPY_DEST);
-        states.flush(list);
+        if (!direct) {
+            states.use(work.Get(), {1, levels - 1, 0, 1}, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            states.use(t.resource.Get(), {t.first_level + 1, levels - 1, t.first_slice + slice, 1}, D3D12_RESOURCE_STATE_COPY_DEST);
+            states.flush(list);
+        }
         for (UINT level = 1; level < levels; ++level) {
-            texture.SubresourceIndex = first + level;
-            part.SubresourceIndex = level;
-            list->CopyTextureRegion(&texture, 0, 0, 0, &part, nullptr);
+            if (!direct) {
+                texture.SubresourceIndex = first + level;
+                part.SubresourceIndex = level;
+                list->CopyTextureRegion(&texture, 0, 0, 0, &part, nullptr);
+            }
             t.shared->compressed_mips.erase(first + level);
         }
     }
     states.finish(list);
     pages.compute.push_back(std::move(sources));
-    temporaries.push_back(std::move(work));
+    if (work) temporaries.push_back(std::move(work));
 }
 } // namespace ipa

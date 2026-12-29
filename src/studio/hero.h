@@ -6,16 +6,31 @@
 
 class Hero final : public QWidget {
   public:
-    Button *open, *favorite, *more;
+    // While the selected version runs, `reveal` and `quit` stand in the place of `open`.
+    Button *open, *reveal, *quit, *favorite, *more;
     std::function<void()> chooseDevice;
     explicit Hero(QWidget *parent = nullptr) : QWidget(parent) {
         setFixedHeight(252);
         setMouseTracking(true);
-        open = new Button("启动", Button::Primary, "play", this);
+        open = new Button("打开", Button::Primary, "play", this);
+        reveal = new Button("切到窗口", Button::Primary, {}, this);
+        quit = new Button({}, Button::Plate, {}, this);
         favorite = new Button({}, Button::Plate, "star", this);
         more = new Button({}, Button::Plate, "more", this);
         more->setToolTip("更多操作");
         more->setAccessibleName("更多操作");
+        const auto addNotice = [this](const char *name) {
+            auto *label = new QLabel(this);
+            label->setObjectName(name);
+            label->setTextFormat(Qt::PlainText);
+            label->setWordWrap(true);
+            label->setAttribute(Qt::WA_TransparentForMouseEvents);
+            label->hide();
+            return label;
+        };
+        orientationNotice = addNotice("launchOrientationNotice");
+        versionNotice = addNotice("runningVersionNotice");
+        errorNotice = addNotice("launchErrorNotice");
         enter = new QVariantAnimation(this);
         enter->setStartValue(0.);
         enter->setEndValue(1.);
@@ -29,23 +44,41 @@ class Hero final : public QWidget {
         start->setEasingCurve(QEasingCurve::OutCubic);
         connect(start, &QVariantAnimation::valueChanged, this, [this] { update(); });
     }
-    void setEntry(const Entry &e, std::shared_ptr<Artwork> artwork, bool saved, bool active, const QString &opened) {
+    void setEntry(const Entry &e, std::shared_ptr<Artwork> artwork, const Screen &device, bool saved, const RunningVersion *active,
+                  const QString &opened) {
         const bool other = app.path != e.path;
         app = e;
         art = std::move(artwork);
-        running = active;
-        meta = QStringList{};
+        screen = device;
+        running = active != nullptr;
+        otherRunningVersion = active && active->path != e.path ? active->label(active->version == e.version) : QString{};
+        const bool here = running && otherRunningVersion.isEmpty();
+        concern = here && (active->stuck() || (active->phase == RunningVersion::Opening && active->waited() >= patience));
+        meta = here ? QStringList{phaseText(*active)} : QStringList{};
         if (!e.version.isEmpty())
             meta << "版本 " + e.version;
-        meta << formatSize(e.bytes);
+        if (!here)
+            meta << formatSize(e.bytes);
         if (!opened.isEmpty() && !active)
             meta << opened;
-        open->setText(active ? "正在运行" : "启动");
+        setAccessibleName(e.title);
+        setAccessibleDescription(e.error.isEmpty() ? meta.join("，") : "不能打开：" + e.error);
+        open->setText(!otherRunningVersion.isEmpty() ? QStringLiteral("另一版本运行中") : active ? "正在运行" : "打开");
         open->setGlyph(active ? "" : "play");
         open->setEnabled(!active && e.error.isEmpty());
-        open->setToolTip(active ? "关闭应用的窗口即可退出" : e.error);
-        open->setColors(art->accent(), art->onAccent());
-        open->resize(std::max(128, open->sizeHint().width()), 42);
+        open->setVisible(!here);
+        reveal->setVisible(here);
+        reveal->setEnabled(here && active->phase == RunningVersion::Open);
+        quit->setVisible(here);
+        quit->setText(here && active->stuck() ? "强行关闭" : "关闭应用");
+        quit->setToolTip("关闭应用的窗口即可退出");
+        quit->setEnabled(here && (active->phase != RunningVersion::Closing || active->stuck()));
+        updateNotices();
+        for (auto *main : {open, reveal}) {
+            main->setColors(art->accent(), art->onAccent());
+            main->resize(std::max(128, main->sizeHint().width()), 42);
+        }
+        quit->resize(quit->sizeHint().width(), 42);
         favorite->resize(42, 42);
         more->resize(42, 42);
         favorite->setGlyph(saved ? "star-full" : "star");
@@ -54,10 +87,6 @@ class Hero final : public QWidget {
         place();
         if (other && isVisible())
             enter->start();
-        update();
-    }
-    void setScreen(const Screen &s) {
-        screen = s;
         update();
     }
     void launched() { start->start(); }
@@ -96,14 +125,14 @@ class Hero final : public QWidget {
                    QFontMetricsF(p.font()).elidedText(app.title, Qt::ElideRight, wide));
         p.setFont(type(14, 500));
         double at = x + 2;
-        if (running) {
+        if (running && otherRunningVersion.isEmpty()) {
             p.setPen(Qt::NoPen);
-            p.setBrush(t.good);
+            p.setBrush(concern ? t.warn : t.good);
             p.drawEllipse(QPointF(at + 4, 113), 4, 4);
             at += 18;
         }
         p.setPen(app.error.isEmpty() ? t.soft : t.danger);
-        for (const QString &part : app.error.isEmpty() ? meta : QStringList{"无法读取这个应用：" + app.error}) {
+        for (const QString &part : app.error.isEmpty() ? meta : QStringList{"不能打开"}) {
             const double room = x + wide - at;
             if (room < 50)
                 break;
@@ -131,8 +160,22 @@ class Hero final : public QWidget {
     std::shared_ptr<Artwork> art;
     Screen screen;
     QStringList meta;
-    bool running = false;
+    QLabel *orientationNotice, *versionNotice, *errorNotice;
+    QString otherRunningVersion;
+    bool running = false, concern = false;
     QVariantAnimation *enter, *start;
+    static constexpr qint64 patience = 60; // seconds without a picture
+    // Says no more than what can be seen: a process, a window, and the time.
+    static QString phaseText(const RunningVersion &live) {
+        if (live.phase == RunningVersion::Open)
+            return "已打开";
+        if (live.phase == RunningVersion::Closing)
+            return live.stuck() ? "还没有关掉，可能卡住了" : "正在关闭，等它保存完";
+        const auto waited = live.waited();
+        if (waited >= patience)
+            return QString("还没有画面，已等 %1 秒。可以继续等，也可以关闭它").arg(waited);
+        return QString("正在打开，已等 %1 秒").arg(waited) + (live.first ? "，第一次会慢一些" : "");
+    }
     QRectF device() const {
         if (width() < 840)
             return {};
@@ -143,9 +186,49 @@ class Hero final : public QWidget {
         const QRectF d = device();
         return (d.isNull() ? width() - side : d.left() - 24) - textLeft;
     }
+    void updateNotices() {
+        const bool effective = app.initialLandscape(screen.key == "ipad", screen.landscape);
+        const bool idle = !running && !app.path.isEmpty() && app.error.isEmpty();
+        const bool phone = idle && screen.key == "ipad" && app.phoneOnly;
+        const bool changed = phone || (idle && effective != screen.landscape);
+        const QString notice = !changed ? QString{} : phone
+            ? QStringLiteral("此应用只支持 iPhone，会按 iPhone 的屏幕大小打开。")
+            : effective
+            ? QStringLiteral("此应用会以横屏打开；设备设置仍为竖屏。")
+            : QStringLiteral("此应用会以竖屏打开；设备设置仍为横屏。");
+        orientationNotice->setText(notice);
+        orientationNotice->setVisible(changed);
+        const QString live = otherRunningVersion.isEmpty() ? QString{} :
+            QStringLiteral("正在运行") + otherRunningVersion + QStringLiteral("；关闭它的窗口后可打开此版本。");
+        versionNotice->setText(live);
+        versionNotice->setVisible(!live.isEmpty());
+        errorNotice->setText(app.error);
+        errorNotice->setVisible(live.isEmpty() && !app.error.isEmpty());
+        open->setAccessibleDescription(live.isEmpty() ? notice : live);
+        open->setToolTip(!live.isEmpty() ? live : running ? QStringLiteral("关闭应用的窗口即可退出") : !app.error.isEmpty() ? app.error : notice);
+    }
     void place() {
-        open->move(int(textLeft), 148);
-        favorite->move(open->x() + open->width() + 10, 148);
-        more->move(favorite->x() + 52, 148);
+        int x = int(textLeft);
+        const int end = x + int(textWidth());
+        for (auto *b : {open, reveal, quit}) {
+            if (b->isHidden())
+                continue;
+            b->move(x, 148);
+            x += b->width() + 10;
+        }
+        // The menu offers the same as the star.
+        favorite->setVisible(x + favorite->width() + 10 + more->width() <= end);
+        if (!favorite->isHidden()) {
+            favorite->move(x, 148);
+            x += favorite->width() + 10;
+        }
+        more->move(x, 148);
+        for (auto *note : {orientationNotice, versionNotice, errorNotice}) {
+            note->setFont(type(13,500));
+            auto palette = note->palette();
+            palette.setColor(QPalette::WindowText,theme().soft);
+            note->setPalette(palette);
+            note->setGeometry(int(textLeft),196,std::max(0,int(textWidth())),43);
+        }
     }
 };

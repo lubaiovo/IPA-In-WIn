@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>海岸漫游</title>
+<style>
+body { margin: 0; padding: 90px 16px; background: #f1f5f6; color: #153143; font: 16px -apple-system }
+header { position: fixed; inset: 0 0 auto; z-index: 1; padding: 42px 20px 10px; font-weight: bold;
+         background: linear-gradient(105deg,#093145,#097675); color: white; box-shadow: 0 3px 12px #10293044 }
+i { display: inline-block; width: 10px; height: 10px; background: #ffde93; border-radius: 50%;
+    margin-right: 8px; animation: signal 1s infinite alternate }
+@keyframes signal { to { transform: scale(.6); opacity: .35 } }
+#progress { position: absolute; inset: auto 0 0; height: 3px; background: #ffde93; transform-origin: left; transform: scaleX(0) }
+article { margin-bottom: 18px; background: white; overflow: hidden; border-radius: 14px; box-shadow: 0 4px 12px #0b344619 }
+img { display: block; width: 100%; height: 168px; object-fit: cover; background: #d5e6e8 }
+h3, p { margin: 12px 16px }
+p { color: #52667b; line-height: 1.5; padding-bottom: 6px }
+</style>
+<header><i></i>海岸漫游 · 沿途风景<div id="progress"></div></header>
+<main></main>
+<script>
+const main = document.querySelector('main'), progress = document.querySelector('#progress');
+let loaded = 0, events = 0, cycles = 0, errors = 0;
+document.querySelector('i').onanimationiteration = () => ++cycles;
+const lazy = new IntersectionObserver(entries => {
+    for (const {target, isIntersecting} of entries) {
+        if (!isIntersecting) continue;
+        lazy.unobserve(target);
+        const n = Number(target.dataset.index), x = 70 + n * 137 % 560;
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="720" height="338">
+          <defs><linearGradient id="sky" x2="0" y2="1">
+            <stop stop-color="hsl(${190 + n * 13 % 100},55%,58%)"/>
+            <stop offset="1" stop-color="#ffcc98"/></linearGradient></defs>
+          <rect width="720" height="338" fill="url(#sky)"/>
+          <circle cx="${x}" cy="120" r="58" fill="#ffedb4"/>
+          <path d="M0 245 Q ${x} 60 720 215 V338 H0" fill="#375466"/>
+          <path d="M0 190 Q ${720-x} 305 720 184 V338 H0" fill="#0c797c"/>
+          <path d="M0 256 Q ${x} 166 720 280 V338 H0" fill="#095366"/></svg>`;
+        target.onload = () => ++loaded;
+        target.onerror = () => ++errors;
+        target.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    }
+}, {rootMargin: '240px'});
+for (let n = 1; n <= 180; ++n) {
+    const card = document.createElement('article');
+    card.innerHTML = `<img alt="" data-index="${n}"><h3>第 ${n} 站 · ${['浅滩','灯塔','海湾','渔港'][n%4]}</h3>
+                      <p>沿着海岸线向前走，听浪花拍打礁石。下一段步道长 ${1+n%7} 公里。</p>`;
+    main.append(card);
+    lazy.observe(card.firstChild);
+}
+addEventListener('scroll', () => {
+    ++events;
+    progress.style.transform = 'scaleX(' + scrollY / (document.body.scrollHeight - innerHeight) + ')';
+}, {passive: true});
+// Sample the page independently of the UI display link without an IPC per scroll.
+setInterval(() => webkit.messageHandlers.stats.postMessage(
+    [Math.round(scrollY), events, loaded, cycles, errors].join(' ')), 250);
+</script>

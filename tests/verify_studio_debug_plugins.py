@@ -1,4 +1,9 @@
-"""Verify real dyld startup injection in an ordinary app and the published Studio manager."""
+"""Verify real dyld startup injection in an ordinary app and the published Studio manager.
+
+--studio 换成另一个界面程序，例如还没有替换正式版的候选。
+--workspace 换成另一个装有运行器和系统文件的目录，例如准备好系统文件的发布包，这样不碰正式的应用库。
+"""
+import argparse
 import os
 from pathlib import Path
 import plistlib
@@ -14,6 +19,11 @@ from build_native_samples import VARIANTS, clang, run
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--studio", type=Path, default=ROOT / "app/IPAStudio/IPAStudio.exe")
+    parser.add_argument("--workspace", type=Path, default=ROOT)
+    options = parser.parse_args()
+    studio, workspace = options.studio.resolve(strict=True), options.workspace.resolve(strict=True)
     fixtures = ROOT / ".build/native-tests/studio-debug"
     fixtures.mkdir(parents=True, exist_ok=True)
     host = build_system_sample("StudioDebugHost", "studio_debug_host.m", "-framework", "Foundation", "-fobjc-arc")
@@ -28,8 +38,11 @@ def main():
                   str(ROOT / "samples/native/studio_debug_plugin.c"), "-o", str(fixtures / (name + ".dylib"))))
     original = {path: hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in (fixtures / "probe.ipa", host / host.stem)}
-    subprocess.run([ROOT / "app/IPAStudio/IPAStudio.exe", "--self-test", "--test-plugin-directory", fixtures],
-                   cwd=ROOT, env={**os.environ, "QT_QPA_PLATFORM": "offscreen"}, timeout=90, check=True)
+    qt = ROOT / ".build/native-deps/qt"
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_PLUGIN_PATH": str(qt / "plugins"),
+           "PATH": str(qt / "bin") + os.pathsep + os.environ["PATH"]}
+    subprocess.run([studio, "--workspace", workspace, "--self-test", "--test-plugin-directory", fixtures],
+                   cwd=ROOT, env=env, timeout=90, check=True)
     assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in original.items())
     print("Dyld constructors before main, client-only injection, removal, invalid inputs, dialog and unchanged originals verified.")
 

@@ -2,7 +2,9 @@
 // XNU-10002.81.5 vm_map_copy_extract(copy=false), vm_map_query_volatile,
 // vm_object_purgable_control and the allocating task's purgeable ledger.
 #include "guest_memory.h"
+#include "file_page.h"
 #include <atomic>
+#include <barrier>
 #include <cstdio>
 #include <memory>
 #include <thread>
@@ -305,7 +307,18 @@ static int wired_page_statistics() {
     CHECK(receiver.wire_pages(origin, page, true) == 0);
     CHECK(receiver.count_vm_pages(upgraded));
     CHECK(upgraded.wired == 1 && !upgraded.active && !upgraded.purgeable);
+    CHECK(owner.wire_pages(origin, page, true) == 0);
+    GuestMemory::VmPageCounts both;
+    CHECK(receiver.count_vm_pages(both, true) && owner.count_vm_pages(both, true));
+    CHECK(both.wired == 1 && !both.active && !both.purgeable);
     CHECK(receiver.wire_pages(origin, page, false) == 0);
+    GuestMemory::VmPageCounts last;
+    CHECK(owner.count_vm_pages(last, true) && receiver.count_vm_pages(last, true));
+    CHECK(last.wired == 1);
+    CHECK(owner.wire_pages(origin, page, false) == 0);
+    GuestMemory::VmPageCounts released;
+    CHECK(owner.count_vm_pages(released, true) && receiver.count_vm_pages(released, true));
+    CHECK(!released.wired);
     return 0;
 }
 
@@ -346,7 +359,67 @@ static int ordinary_port_statistics(bool sparse) {
     return 0;
 }
 
+static int protect_copy() {
+    GuestMemory memory;
+    auto entry = GuestMemory::create_named_entry(3 * page);
+    CHECK(entry && map_entry(memory, origin, 3 * page, entry) == 0);
+    constexpr auto alias = origin + 4 * page;
+    CHECK(map_entry(memory, alias, 3 * page, entry) == 0);
+    CHECK(memory.store<uint8_t>(origin + page, 17));
+    std::string unsupported;
+    CHECK(!memory.mach_protect(alias + page, page, rw, false, true, unsupported) && unsupported.empty());
+    CHECK(memory.store<uint8_t>(origin + page, 29) && memory.load<uint8_t>(alias + page) == 17);
+    CHECK(memory.store<uint8_t>(alias + page, 43) && memory.load<uint8_t>(origin + page) == 29);
+    CHECK(memory.store<uint8_t>(alias, 56) && memory.load<uint8_t>(origin) == 56);
+    CHECK(memory.store<uint8_t>(origin + 2 * page, 81) && memory.load<uint8_t>(alias + 2 * page) == 81);
+    auto file = std::make_shared<ipa::FilePage>();
+    auto eof = std::make_shared<std::atomic<uint64_t>>(page);
+    CHECK(memory.map_file_pages(alias + 3 * page, {file}, rw, rw, "mmap:/test", eof));
+    file->data()[0] = 97;
+    CHECK(!memory.mach_protect(alias + 3 * page, page, rw, false, true, unsupported) && unsupported.empty());
+    CHECK(file->views().empty() && memory.load<uint8_t>(alias + 3 * page) == 97);
+    CHECK(memory.store<uint8_t>(alias + 3 * page, 12) && file->data()[0] == 97);
+    return 0;
+}
+
+static int truncate_during_fault() {
+    GuestMemory memory;
+    auto file = std::make_shared<ipa::FilePage>();
+    auto eof = std::make_shared<std::atomic<uint64_t>>(0);
+    CHECK(memory.map_file_pages(origin, {file}, rw, rw, "mmap:/test", eof));
+    // Mirror Node::resize_bytes: publish EOF, take a snapshot, revoke.
+    // A racing fault can finish first but cannot survive that sequence.
+    constexpr unsigned rounds = 512;
+    std::barrier phase(2);
+    std::thread reader([&] {
+        for (unsigned i = 0; i < rounds; ++i) {
+            phase.arrive_and_wait();
+            (void)memory.load<uint8_t>(origin);
+            phase.arrive_and_wait();
+        }
+    });
+    unsigned missed = 0;
+    for (unsigned i = 0; i < rounds; ++i) {
+        eof->store(page);
+        phase.arrive_and_wait();
+        std::this_thread::yield();
+        eof->store(0);
+        for (auto [map, address] : file->views())
+            if (!GuestMemory::revoke_file_page(map, address, file.get())) ++missed;
+        phase.arrive_and_wait();
+        if (!file->views().empty() || memory.load<uint8_t>(origin)) ++missed;
+    }
+    reader.join();
+    CHECK(!missed);
+    eof->store(page);
+    CHECK(memory.store<uint8_t>(origin, 42) && file->data()[0] == 42);
+    CHECK(memory.unmap(origin, page) && file->views().empty());
+    return 0;
+}
+
 int main() {
+    CHECK(protect_copy() == 0);
+    CHECK(truncate_during_fault() == 0);
     CHECK(ordinary_lifetime() == 0);
     CHECK(permissions() == 0);
     CHECK(concurrent_private_export() == 0);

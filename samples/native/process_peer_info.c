@@ -5,6 +5,7 @@
 // Run as the client App of SceneHost.app.
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -49,10 +50,14 @@ int main(void) {
     const int ok_full = full_size == (int)sizeof full && full.pid == (uint32_t)host && !strcmp(full.comm, "SceneHost") &&
                         !strcmp(full.name, "SceneHost") && full.uid == getuid() && full.nfiles >= 25 && full.sec > 0;
     const int ok_brief = brief_size == (int)sizeof brief && brief.pid == (uint32_t)host && !strcmp(brief.comm, "SceneHost");
+    // Another task leads its own process group, which can be signalled.
+    const int ok_group = getpgid(host) == host && full.pgid == (uint32_t)host && brief.pgid == (uint32_t)host && !kill(-host, 0) &&
+                         !kill(-host, SIGWINCH) && !kill(host, 0);
     errno = 0;
     const int missing = proc_pidinfo(99999, 3, 0, &full, sizeof full);
     const int missing_errno = errno;
     printf("peer %s %s, missing %d errno %d\n", ok_full ? "bsdinfo ok" : "bsdinfo wrong", ok_brief ? "shortinfo ok" : "shortinfo wrong",
            missing, missing_errno);
-    return ok_full && ok_brief && missing <= 0 && missing_errno == ESRCH ? 0 : 1;
+    if (!ok_group) puts("process group wrong");
+    return ok_full && ok_brief && ok_group && missing <= 0 && missing_errno == ESRCH ? 0 : 1;
 }

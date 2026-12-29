@@ -192,7 +192,7 @@ def run_checks(source_apps, artifacts=None):
         finally:
             window.close()
             assert not window.thread.isRunning()
-        for name, expected in (("iphone_se", (375, 667)), ("ipad", (768, 1024))):
+        for name, expected in (("iphone_se", (375, 667)), ("ipad", (834, 1194))):
             preset = DisplaySettings(profile=name)
             assert preset.size == expected
             save_settings(directory, preset)

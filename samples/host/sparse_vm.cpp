@@ -5,6 +5,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <cstdio>
+#include <chrono>
+#include <cstring>
 #include <thread>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "failed at line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
@@ -23,7 +25,74 @@ static uint64_t committed(const ipa::GuestMemory& memory, uint64_t start, uint64
     return bytes;
 }
 
-int main() {
+// Exercise only checked accesses (e.g. kernel copyin and the translator's
+// fetch callback), never the JIT's direct guest loads and stores.
+static int checked_access(bool benchmark) {
+    using namespace ipa;
+    constexpr uint64_t page = GuestMemory::kPage, base = layout::kMmapBase;
+    constexpr int rw = kProtRead | kProtWrite;
+    GuestMemory memory;
+    constexpr uint64_t count = 2048;
+    for (uint64_t i=0; i<count; ++i) {
+        const auto a = base + 2*i*page;
+        CHECK(memory.map(a,page,rw,"checked access"));
+        CHECK(memory.store<uint32_t>(a,uint32_t(1+i)));
+    }
+    if (benchmark) {
+        constexpr unsigned calls = 262144;
+        for (unsigned span : {1u,16u,2048u}) {
+            uint64_t sum = 0;
+            const auto start = std::chrono::steady_clock::now();
+            for (unsigned i=0; i<calls; ++i) {
+                const uint64_t a = base + 2*page*((i*149)%span);
+                const auto v = memory.read_atomic(a,4);
+                CHECK(v);
+                sum += *v;
+            }
+            const auto us = std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
+            CHECK(sum == uint64_t(calls)*(span+1)/2);
+            std::printf("checked span=%u calls=%u sum=%llu us=%.3f\n",span,calls,(unsigned long long)sum,us);
+        }
+        return 0;
+    }
+    GuestMemory other;
+    CHECK(other.map(base,page,rw,"second map") && other.store<uint32_t>(base,999));
+    uint32_t word = 0;
+    for (unsigned i=0; i<32; ++i) {
+        CHECK(memory.read_atomic(base,4) == 1 && other.read_atomic(base,4) == 999);
+        CHECK(!memory.fetch_instructions(base,&word,1));
+        CHECK(!memory.load<uint32_t>(base+page-2) && !memory.store<uint32_t>(base+page-2,21));
+        CHECK(!memory.check(base+page,1,kProtRead));
+        CHECK(memory.protect(base,page,kProtExec|kProtRead));
+        CHECK(memory.fetch_instructions(base,&word,1) && word == 1);
+        CHECK(!memory.store<uint32_t>(base,2) && !memory.lock_access(base,4,kProtWrite));
+        CHECK(memory.protect(base,page,kProtNone) && !memory.load<uint32_t>(base));
+        CHECK(!memory.fetch_instructions(base,&word,1) && !memory.read_atomic(base,4));
+        CHECK(memory.unmap(base,page) && !memory.check(base,1,kProtRead));
+        CHECK(memory.map(base,page,rw,"replacement") && memory.load<uint32_t>(base) == 0);
+        CHECK(memory.store<uint32_t>(base,1));
+    }
+    // The reading thread must also see a protection change by another writer.
+    std::atomic<unsigned> phase{0};
+    bool correct = false;
+    std::thread reader([&] {
+        correct = memory.read_atomic(base,4) == 1;
+        phase.store(1);
+        while (phase.load() == 1) std::this_thread::yield();
+        correct = correct && !memory.read_atomic(base,4) && !memory.lock_access(base,4,kProtRead);
+    });
+    while (!phase.load()) std::this_thread::yield();
+    const bool changed = memory.protect(base,page,kProtNone);
+    phase.store(2);
+    reader.join();
+    CHECK(changed && correct);
+    std::puts("checked VM: 2048 regions, two maps, cross-page, fetch, replacement and remote protection verified");
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc==2 && !std::strcmp(argv[1],"--benchmark-checked")) return checked_access(true);
+    if (argc==2 && !std::strcmp(argv[1],"--verify-checked")) return checked_access(false);
     using namespace ipa;
     GuestMemory memory;
     constexpr uint64_t gib = uint64_t{1} << 30, size = 36 * gib, page = GuestMemory::kPage;
@@ -87,6 +156,64 @@ int main() {
     CHECK(memory.count_vm_pages(after) && after.active == before.active + 1);
     std::puts("private copies replace shared pages without changing their other mappings");
     CHECK(memory.unmap(start, shared_size) && memory.unmap(shared, second_view + page - shared));
+    // Copy an untouched second chunk. Faults must use the original source
+    // bounds even when the extracted entry is shorter than the mapping.
+    constexpr uint64_t chunk = 16 * page;
+    CHECK(memory.map(start, 2 * chunk, rw, "vm_map"));
+    CHECK(memory.store<uint8_t>(start, 73));
+    CHECK(!memory.remap_copy(shared, start + chunk, chunk, false, current, maximum, unsupported) && unsupported.empty());
+    CHECK(memory.load<uint8_t>(shared + chunk - 1) == 0 && memory.load<uint8_t>(start) == 73);
+    CHECK(memory.store<uint8_t>(start + chunk, 55) && memory.load<uint8_t>(shared) == 0);
+    CHECK(memory.unmap(start, 2 * chunk) && memory.unmap(shared, chunk));
+    // Removing permanent pages drops all wire depths but reserves the VA.
+    CHECK(memory.map(start, 2 * page, rw, "vm_map", false, rw, 0, false, true));
+    CHECK(!memory.wire_pages(start, 2 * page, true) && !memory.wire_pages(start, 2 * page, true));
+    CHECK(memory.unmap(start, page));
+    GuestMemory::VmPageCounts one_wire, no_wires;
+    CHECK(memory.count_vm_pages(one_wire, true) && one_wire.wired == 1);
+    int error = 0;
+    CHECK(!memory.map(start + page, page, rw, "vm_map", true, rw, 0, false, false, &error) && error == 3);
+    CHECK(memory.count_vm_pages(no_wires, true) && !no_wires.wired);
+    CHECK(memory.permits(start, 2 * page, kProtNone) && !memory.permits(start + page, page, kProtRead));
+    CHECK(memory.unmap(start, 2 * page, true));
+    // A permanent entry splits the zap list: both ordinary pages are
+    // removed despite KERN_NO_SPACE. Retire code and retain device bytes.
+    constexpr int rx = kProtRead | kProtExec;
+    CHECK(memory.map(start, page, rx, "vm_map"));
+    CHECK(memory.map(start + page, page, rx, "vm_map", false, rx, 0, false, true));
+    CHECK(memory.map(start + 2 * page, page, rw, "vm_map"));
+    CHECK(memory.store<uint8_t>(start + 2 * page, 37));
+    auto held = memory.hold_for_device(start + 2 * page, page);
+    unsigned removed = 0;
+    memory.executable_removed = [&](uint64_t at, uint64_t length) {
+        if (at == start && length == page) removed |= 1;
+        if (at == start + page && length == page) removed |= 2;
+    };
+    CHECK(!memory.map(start, 3 * page, rw, "vm_map", true, rw, 0, false, false, &error) && error == 3);
+    memory.executable_removed = {};
+    CHECK(removed == 3 && !memory.region_at(start) && !memory.permits(start + page, page, kProtExec));
+    CHECK(memory.map(start + 2 * page, page, rw, "vm_map"));
+    uint8_t retained = 0;
+    CHECK(held && memory.device_read(held.get(), start + 2 * page, &retained, 1) && retained == 37);
+    held.reset();
+    CHECK(memory.unmap(start, 3 * page, true));
+    // The template can be opened for COW, but the next section rejects
+    // PAGE_READWRITE. A failed write must not leave fastmem writable.
+    {
+        GuestMemory cache;
+        const auto text = GuestMemory::kCacheBase;
+        CHECK(cache.write_force(text + 1, nullptr, 0));
+        std::shared_ptr<void> first(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(page), nullptr), CloseHandle);
+        std::shared_ptr<void> second(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, DWORD(page), nullptr), CloseHandle);
+        CHECK(first && second);
+        CHECK(cache.map_cache_views({{text, page, nullptr, 0, kProtRead, rw, 0, std::make_shared<CacheTemplate>(first)},
+                                     {text + page, page, second.get(), 0, kProtRead, kProtRead, 1}}, "dyld-cache"));
+        const uint16_t value = 0xabcd;
+        CHECK(!cache.write_force(text + page - 1, &value, sizeof value));
+        MEMORY_BASIC_INFORMATION info{};
+        CHECK(VirtualQuery(cache.ptr(text), &info, sizeof info) && info.Protect == PAGE_READONLY);
+        CHECK(cache.load<uint16_t>(text + page - 1) == 0);
+    }
     // A wired page in the range keeps its contents; the others become reusable.
     CHECK(memory.map(start, 3 * page, rw, "vm_map") && memory.store<uint8_t>(start + page, 44));
     CHECK(memory.wire_pages(start + page, page, true) == 0);

@@ -142,6 +142,7 @@ int main(void) {
     CHECK(check_mode(1, kIOSurfaceMapWriteCombineCache) == 0);
     CHECK(check_mode(0, kIOSurfaceMapDefaultCache) == 0);
     CHECK(check_mode(1, kIOSurfaceMapCopybackCache) == 0);
+    CHECK(check_mode(1, kIOSurfaceMapCopybackInnerCache) == 0);
     // 21D61 driver 0xfffffff029cf4324..4334 rejects a masked mode >= 0xa00,
     // branching through 0xfffffff029cf4784 to the false return at cf34fc.
     IOSurfaceRef unsupported = create_surface(1, 0xa00);

@@ -8,8 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { LastOwner, Repeated, Reentrant, RemoveLast, CaseCount };
-static const char *caseNames[] = {"last-owner", "repeated", "reentrant", "remove-last"};
+enum { LastOwner, Repeated, Reentrant, RemoveLast, TargetOwned, CaseCount };
+static const char *caseNames[] = {"last-owner", "repeated", "reentrant", "remove-last", "target-owned"};
 static const char lifetimeKey;
 static __weak CADisplayLink *observedLinks[CaseCount];
 static __weak id observedTargets[CaseCount];
@@ -33,6 +33,7 @@ static struct Counts {
 @public
     unsigned slot;
     BOOL reenter;
+    CADisplayLink *ownedLink;
 }
 @end
 @implementation LifetimeTarget
@@ -96,6 +97,8 @@ static __attribute__((noinline)) unsigned checkpoint(unsigned slot, const char *
     return alive;
 }
 
+// Invalidating a registered link releases its target at once, while the link
+// itself may live on (21D61 CA::Display::DisplayLinkItem::update_link).
 static BOOL report(unsigned slot, unsigned expectedReturns, BOOL active, BOOL stopped,
                    BOOL held, BOOL targetReleasedOnInvalidate) {
     struct Counts *c = &counts[slot];
@@ -109,7 +112,7 @@ static BOOL report(unsigned slot, unsigned expectedReturns, BOOL active, BOOL st
     BOOL ok = active && stopped && held && alive == 0 && reentryOk &&
         c->outerReturns == expectedReturns && c->targetDeallocs == 1 && c->tokenDeallocs == 1 &&
         (slot == Reentrant || c->reentryDuringOuter == 0) &&
-        (slot != RemoveLast || targetReleasedOnInvalidate);
+        targetReleasedOnInvalidate;
     printf("%s: returns=%u target-dealloc=%u token-dealloc=%u reentry=%u/%u during-outer=%u "
            "unavailable=%u active=%d stopped=%d held=%d target-on-stop=%d weak-clear=%d %s\n",
            caseNames[slot], c->outerReturns, c->targetDeallocs, c->tokenDeallocs,
@@ -225,15 +228,37 @@ static BOOL removeLast(void) {
     return report(RemoveLast, 1, before > 0, c->callbacks == before, held, cleaned);
 }
 
+// The common arrangement: the target keeps its link in a field, and stops it
+// when it is done. Invalidation must break the cycle between the two.
+static BOOL targetOwned(void) {
+    struct Counts *c = &counts[TargetOwned];
+    @autoreleasepool {
+        CADisplayLink *link = makeRegisteredLink(TargetOwned, NO);
+        ((LifetimeTarget *)observedTargets[TargetOwned])->ownedLink = link;
+    }
+    @autoreleasepool { pump(0.25); }
+    BOOL held = checkpoint(TargetOwned, "before-invalidate") == 3;
+    unsigned before = c->callbacks;
+    if (held) {
+        @autoreleasepool {
+            [((LifetimeTarget *)observedTargets[TargetOwned])->ownedLink invalidate];
+            ++c->outerReturns;
+        }
+    }
+    BOOL cleaned = checkpoint(TargetOwned, "after-invalidate") == 0;
+    @autoreleasepool { pump(0.10); }
+    return report(TargetOwned, 1, before > 0, c->callbacks == before, held, cleaned);
+}
+
 int main(int argc, char **argv) {
-    BOOL (*cases[])(void) = {lastOwner, repeated, reentrant, removeLast};
+    BOOL (*cases[])(void) = {lastOwner, repeated, reentrant, removeLast, targetOwned};
     int selected = -1;
     if (argc > 2) return 64;
     if (argc == 2) {
         for (unsigned i = 0; i < CaseCount; ++i)
             if (!strcmp(argv[1], caseNames[i])) selected = (int)i;
         if (selected < 0) {
-            fprintf(stderr, "usage: display_link_lifetime [last-owner|repeated|reentrant|remove-last]\n");
+            fprintf(stderr, "usage: display_link_lifetime [last-owner|repeated|reentrant|remove-last|target-owned]\n");
             return 64;
         }
     }

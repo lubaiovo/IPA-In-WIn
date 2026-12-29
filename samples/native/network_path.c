@@ -116,7 +116,7 @@ int main(void) {
     memcpy(scoped+9, params, sizeof params);
     size_t pos = 9 + sizeof params;
     uint32_t name_size = (uint32_t)strlen(ifname) + 1;
-    scoped[pos++] = 8;
+    scoped[pos++] = 9; // NECP_CLIENT_PARAMETER_BOUND_INTERFACE
     memcpy(scoped+pos, &name_size, 4); pos += 4;
     memcpy(scoped+pos, ifname, name_size); pos += name_size;
     CHECK(necp_client_action(fd,1,id,16,scoped,pos)==0);
@@ -134,12 +134,20 @@ int main(void) {
         at+=n;
     }
     CHECK(options==1 && necp_client_action(fd,2,id,16,NULL,0)==0);
-    // A non-existent required interface cannot produce a satisfied route.
-    unsigned char absent[]={8,12,0,0,0,'n','o','-','s','u','c','h','-','i','f','x',0};
-    CHECK(necp_client_action(fd,1,id,16,absent,sizeof(absent))==0);
-    count=necp_client_action(fd,4,id,16,result,sizeof(result));
-    CHECK(count>=39 && !(field(result,count,7)&0x20) && !field(result,count,5));
-    CHECK(necp_client_action(fd,2,id,16,NULL,0)==0 && close(fd)==0);
-    printf("real interfaces %u, loopback %u, scoped route, 116-byte NECP details and absent route verified\n",addresses,loopback);
+    // A name that no interface has is left out (necp_client_parse_parameters):
+    // the path is the one of a client that does not name an interface.
+    unsigned char plain[]={250,4,0,0,0,0,0,0,0};
+    unsigned char absent[]={250,4,0,0,0,0,0,0,0,9,12,0,0,0,'n','o','-','s','u','c','h','-','i','f','x',0};
+    unsigned found[2], leads[2];
+    for (int i=0; i<2; ++i) {
+        CHECK(necp_client_action(fd,1,id,16,i ? absent : plain,i ? sizeof(absent) : sizeof(plain))==0);
+        count=necp_client_action(fd,4,id,16,result,sizeof(result));
+        CHECK(count>=39);
+        found[i]=field(result,count,7); leads[i]=field(result,count,5);
+        CHECK(necp_client_action(fd,2,id,16,NULL,0)==0);
+    }
+    CHECK(found[0]==found[1] && leads[0]==leads[1]);
+    CHECK(close(fd)==0);
+    printf("real interfaces %u, loopback %u, scoped route, 116-byte NECP details and unknown interface name verified\n",addresses,loopback);
     return 0;
 }

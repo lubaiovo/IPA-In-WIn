@@ -4,14 +4,21 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <optional>
+#include <span>
 #include <thread>
+#include <utility>
 
 #include "cf_plist.h"
 #include "guest_memory.h"
 #include "kernel.h"
 #include "media_decoder.h"
+#include "video_color.h"
+#include "video_nv12.h"
+#include "vt_encode.h"
 
 namespace ipa {
 namespace {
@@ -98,6 +105,9 @@ struct VideoToolboxConnection::Message {
         for (const auto& p : params)
             if (p.key == key && std::memcmp(p.tag.data(), tag, 4) == 0) return &p;
         return nullptr;
+    }
+    Param* find(uint32_t key, const char (&tag)[5]) {
+        return const_cast<Param*>(std::as_const(*this).find(key, tag));
     }
     Message& add(uint32_t key, const char (&tag)[5], std::vector<uint8_t> value) {
         Param p{key, {}, std::move(value)};
@@ -219,9 +229,11 @@ bool parse_description(const std::vector<uint8_t>& d, Description& out, std::str
         if ((type == fourcc("avcC") && out.codec == fourcc("avc1")) ||
             (type == fourcc("hvcC") && (out.codec == fourcc("hvc1") || out.codec == fourcc("hev1"))))
             out.config.assign(body, body + body_size);
-        if (type == fourcc("colr") && body_size >= 10 && be32(body) == fourcc("nclx")) {
-            out.matrix = be16(body + 8);
-            out.full_range = body_size >= 11 && (body[10] & 0x80);
+        if (type == fourcc("colr")) {
+            if (const auto color=video_color::read_colr({body,body_size})) {
+                out.matrix=color->matrix;
+                out.full_range=color->full_range;
+            }
         }
         at += length;
     }
@@ -232,7 +244,7 @@ bool parse_description(const std::vector<uint8_t>& d, Description& out, std::str
 // The VideoToolbox serialization of one CMSampleBuffer
 // (VTParavirtualizationCreateSerializedAtomDataBlockBufferForSampleBuffer,
 // 0x1987e7de4): an 'sbuf' atom of child atoms with native-endian payloads.
-bool parse_sample(const std::vector<uint8_t>& blob, std::vector<uint8_t>& data, std::string& why) {
+bool parse_sample(const std::vector<uint8_t>& blob, std::span<const uint8_t>& data, std::string& why) {
     if (blob.size() < 8 || be32(blob.data() + 4) != fourcc("sbuf") || be32(blob.data()) > blob.size() ||
         be32(blob.data()) < 8) { why = "malformed serialized sample buffer"; return false; }
     const size_t end = be32(blob.data());
@@ -243,7 +255,7 @@ bool parse_sample(const std::vector<uint8_t>& blob, std::vector<uint8_t>& data, 
         if (length < 8 || length > end - at) { why = "malformed sample buffer atom"; return false; }
         const uint8_t* body = blob.data() + at + 8;
         const size_t body_size = length - 8;
-        if (type == fourcc("sdat")) data.assign(body, body + body_size);
+        if (type == fourcc("sdat")) data = {body, body_size};
         else if (type == fourcc("nsmp") && body_size == 4) {
             std::memcpy(&samples, body, 4);
             have_count = true;
@@ -253,8 +265,6 @@ bool parse_sample(const std::vector<uint8_t>& blob, std::vector<uint8_t>& data, 
     if (have_count && samples > 1) { why = "sample buffers with " + std::to_string(samples) + " video samples"; return false; }
     return true;
 }
-
-uint8_t clamp8(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 // Writes a decoded NV12 frame into an IOSurface described by the 21D61
 // IOSurfaceRootUserClient record (iosurface.cpp): pixel format +0x30, plane
@@ -272,40 +282,24 @@ bool write_frame(const SurfaceObject& surface, const HostVideoDecoder::Frame& fr
     auto fits = [&](uint64_t offset, uint64_t pitch, uint64_t rows, uint64_t row_bytes) {
         return rows && row_bytes <= pitch && offset <= limit && pitch * (rows - 1) + row_bytes <= limit - offset;
     };
-    if (format == fourcc("420v") || format == fourcc("420f")) {
+    const bool deep = format == fourcc("x420") || format == fourcc("xf20");
+    if (deep != (frame.sample > 1)) {
+        why = "pixel buffer format '" + fourcc_text(format) + "' for a picture of " + std::to_string(frame.sample * 8) + " bit samples";
+        return false;
+    }
+    if (deep || format == fourcc("420v") || format == fourcc("420f")) {
         if (planes < 2) { why = "biplanar surface without two planes"; return false; }
-        const size_t p0 = 0x68, p1 = 0x68 + 0x80;
-        const uint32_t w0 = std::min(u32(p0), frame.width), h0 = std::min(u32(p0 + 4), frame.height);
-        const uint32_t w1 = std::min(u32(p1) * 2, (frame.width + 1) & ~1u), h1 = std::min(u32(p1 + 4), (frame.height + 1) / 2);
-        const uint64_t o0 = u32(p0 + 0xc), r0 = u32(p0 + 0x10), o1 = u32(p1 + 0xc), r1 = u32(p1 + 0x10);
-        if (!fits(o0, r0, h0, w0) || !fits(o1, r1, h1, w1)) { why = "surface planes outside its storage"; return false; }
-        for (uint32_t y = 0; y < h0; ++y) std::memcpy(base + o0 + r0 * y, frame.luma.data() + uint64_t(frame.stride) * y, w0);
-        for (uint32_t y = 0; y < h1; ++y) std::memcpy(base + o1 + r1 * y, frame.chroma.data() + uint64_t(frame.stride) * y, w1);
+        if (!video_nv12::write(frame,base,limit,video_nv12::describe(d.data()),format==fourcc("420f") || format==fourcc("xf20"))) {
+            why = "surface planes outside its storage";
+            return false;
+        }
         return true;
     }
     if (format == fourcc("BGRA")) {
         const uint32_t w = std::min(u32(0x20), frame.width), h = std::min(u32(0x24), frame.height);
         const uint64_t pitch = u32(0x28), offset = u32(0x2c);
         if (!fits(offset, pitch, h, uint64_t(w) * 4)) { why = "surface rows outside its storage"; return false; }
-        // ITU-R BT.601 / BT.709 Y'CbCr to R'G'B', 8-bit fixed point (x256).
-        const bool bt709 = matrix == 1 || (!matrix && frame.height > 576);
-        const int ry = full_range ? 256 : 298, offset_y = full_range ? 0 : 16;
-        const int rv = bt709 ? (full_range ? 403 : 459) : (full_range ? 359 : 409);
-        const int gu = bt709 ? (full_range ? 48 : 55) : (full_range ? 88 : 100);
-        const int gv = bt709 ? (full_range ? 120 : 136) : (full_range ? 183 : 208);
-        const int bu = bt709 ? (full_range ? 475 : 541) : (full_range ? 454 : 516);
-        for (uint32_t y = 0; y < h; ++y) {
-            const uint8_t* luma = frame.luma.data() + uint64_t(frame.stride) * y;
-            const uint8_t* chroma = frame.chroma.data() + uint64_t(frame.stride) * (y / 2);
-            uint8_t* row = base + offset + pitch * y;
-            for (uint32_t x = 0; x < w; ++x) {
-                const int c = (luma[x] - offset_y) * ry, u = chroma[x & ~1u] - 128, v = chroma[(x & ~1u) + 1] - 128;
-                row[4 * x + 0] = clamp8((c + bu * u + 128) >> 8);
-                row[4 * x + 1] = clamp8((c - gu * u - gv * v + 128) >> 8);
-                row[4 * x + 2] = clamp8((c + rv * v + 128) >> 8);
-                row[4 * x + 3] = 255;
-            }
-        }
+        video_color::nv12_to_bgra(frame,w,h,base+offset,pitch,{matrix,full_range});
         return true;
     }
     why = "pixel buffer format '" + fourcc_text(format) + "'";
@@ -317,7 +311,7 @@ constexpr uint32_t key(const char (&s)[5]) { return fourcc(s); }
 } // namespace
 
 struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolboxConnection::Decoder> {
-    enum class Kind { Start, Decode, Finish, Invalidate, Dispose };
+    enum class Kind { Start, Decode, Finish, Invalidate };
     struct Command {
         Kind kind;
         Message message;
@@ -330,12 +324,18 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
     std::array<uint8_t, 16> uuid{};
     uint32_t codec = 0;
     bool trace = false;
+    const bool cost = std::getenv("IPA_TRACE_VIDEO_COST") != nullptr;
+    using Clock = std::chrono::steady_clock;
 
-    std::mutex mutex; // order: domain mutex, then this
+    // Order: domain, writing, mutex. Only stop needs both decoder locks.
+    // Enqueuing another command under the domain lock need not wait for
+    // the previous picture's copy or color conversion.
+    std::mutex writing, mutex;
     std::condition_variable wake;
     std::deque<Command> commands;
     std::map<uint64_t, Message> replies;
-    bool stopped = false;
+    std::set<uint64_t> given_up; // answers to these come too late
+    bool stopped = false; // write under both locks, read under either
 
     // Parts of a request split by DecodeFrame; under the domain mutex.
     bool assembling = false;
@@ -358,6 +358,7 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
     }
 
     void stop() {
+        std::lock_guard copy(writing);
         std::lock_guard lock(mutex);
         stopped = true;
         wake.notify_all();
@@ -365,14 +366,16 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
 
     bool post(const Message& m) {
         auto c = connection.lock();
-        return c && c->post(m);
+        return c && c->post_from_decoder(m,*this);
     }
 
     void fail(const std::string& why) {
-        std::fprintf(stderr, "[vt] decoder %s stopped: %s\n", uuid_text(uuid).c_str(), why.c_str());
         if (auto c = connection.lock()) {
             std::lock_guard lock(*c->host_.domain_mutex);
-            if (c->host_.stop) c->host_.stop("VideoToolbox paravirtualized decoder: " + why);
+            if (c->is_current_decoder(*this)) {
+                std::fprintf(stderr, "[vt] decoder %s stopped: %s\n", uuid_text(uuid).c_str(), why.c_str());
+                if (c->host_.stop) c->host_.stop("VideoToolbox paravirtualized decoder: " + why);
+            }
         }
         stop();
     }
@@ -387,7 +390,6 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
                 c = std::move(commands.front());
                 commands.pop_front();
             }
-            if (c.kind == Kind::Dispose) break;
             if (!handle(c)) break;
         }
         host.reset(); // on this thread: the decoder's COM apartment
@@ -405,7 +407,6 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
             r.s32(key(",err"), 0);
             return post(r);
         }
-        case Kind::Dispose: return false;
         }
         return false;
     }
@@ -420,17 +421,23 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
         else if (d.codec != codec) { status = kUnsupportedDataFormat; why = "format description for another codec"; }
         else {
             host.reset();
-            host = HostVideoDecoder::create(d.codec, d.config, d.width, d.height, why);
-            if (!host) status = kMalfunction;
+            bool unsupported_format = false;
+            host = HostVideoDecoder::create(d.codec, d.config, d.width, d.height, why, &unsupported_format);
+            if (!host) status = unsupported_format ? kUnsupportedDataFormat : kMalfunction;
+            else host->allow_mapped_frames();
         }
         if (status) std::fprintf(stderr, "[vt] decoder session '%s' not started: %s\n", fourcc_text(codec).c_str(), why.c_str());
         else {
             format = d;
             in_flight.clear();
             // VTDecoderSessionSetPixelBufferAttributes from the host's 'Dpba'
-            // (0x198815c68): the host writes NV12 or BGRA.
-            CfValue formats = CfValue::array({CfValue::number(d.full_range ? fourcc("420f") : fourcc("420v")),
-                                              CfValue::number(fourcc("BGRA"))});
+            // (0x198815c68): the host writes NV12 or BGRA, for ten bit video
+            // P010. VideoToolbox converts them when the App wants another.
+            const bool deep = host->deep();
+            std::vector<CfValue> written{CfValue::number(deep ? (d.full_range ? fourcc("xf20") : fourcc("x420"))
+                                                              : d.full_range ? fourcc("420f") : fourcc("420v"))};
+            if (!deep) written.push_back(CfValue::number(fourcc("BGRA")));
+            CfValue formats = CfValue::array(std::move(written));
             CfValue attributes = CfValue::dictionary();
             attributes.set("PixelFormatType", formats);
             attributes.set("Width", CfValue::number(d.width));
@@ -449,7 +456,9 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
 
     bool decode(Command& c) {
         Message r = c.message.answer(kHostReply);
-        std::vector<uint8_t> data;
+        // The command owns the snapshot until decode returns. The host
+        // decoder copies any access units it needs for later replay.
+        std::span<const uint8_t> data;
         std::string why;
         int32_t status = 0;
         std::vector<HostVideoDecoder::Frame> frames;
@@ -461,17 +470,29 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
         else {
             const int64_t k = next_key++;
             in_flight[k] = {c.frame, c.flags};
+            const auto before = cost ? Clock::now() : Clock::time_point{};
             if (!host->decode(data.data(), data.size(), k, frames, why)) {
                 in_flight.erase(k);
                 status = kBadData;
                 if (trace) std::fprintf(stderr, "[vt] frame %lld not decoded: %s\n", (long long)c.frame, why.c_str());
             }
+            if (cost) std::fprintf(stderr, "[video-decode] key=%lld count=%zu mapped=%d us=%lld\n",
+                (long long)k, frames.size(), int(!frames.empty() && frames.front().mapped),
+                (long long)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-before).count());
         }
-        // The guest waits for this reply (1 s) on the decoding thread; frames
-        // follow it, each with its own pixel-buffer request.
+        // The guest waits for this reply (1 s) on the decoding thread. Without
+        // the asynchronous flag the frame has been given out when the decoder
+        // returns: vtDecompressionDuctDecodeSingleFrame (0x19859fc30) looks for
+        // it, and vtDecompressionSessionRemote_DecodeFrameCommon (0x1988a6120)
+        // calls the App back for what is there and returns. A player may take
+        // the time of a frame from the call that is under way (ijkplayer does).
+        if (std::getenv("IPA_TRACE_VT_DELAY"))
+            std::fprintf(stderr, "[vt-delay] input=%lld flags=%u count=%zu pending=%zu status=%d\n",
+                         (long long)c.frame, c.flags, frames.size(), in_flight.size(), status);
         r.s32(key(",err"), status);
         r.u32(key(",inf"), status ? 0 : (c.flags & kAsynchronous));
-        return post(r) && emit(frames);
+        if (!(c.flags & kAsynchronous)) return emit(frames, true) && post(r);
+        return post(r) && emit(frames, false);
     }
 
     bool finish(const Message& m) {
@@ -481,29 +502,68 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
             fail(why);
             return false;
         }
-        if (!emit(frames)) return false;
+        if (std::getenv("IPA_TRACE_VT_DELAY"))
+            std::fprintf(stderr, "[vt-delay] drain count=%zu pending=%zu\n", frames.size(), in_flight.size());
+        if (!emit(frames, true)) return false;
         // Frames the decoder will never output (references missing, or
         // undecodable data the MFT skipped) are reported as dropped.
         while (!in_flight.empty()) {
             const auto it = in_flight.begin();
             const int64_t frame = it->second.frame;
             in_flight.erase(it);
-            if (!emit_without_image(frame, 0, kFrameDropped)) return false;
+            if (!emit_without_image(frame, 0, kFrameDropped, true)) return false;
         }
         Message r = m.answer(kHostReply);
         r.s32(key(",err"), 0);
         return post(r);
     }
 
-    bool emit_without_image(int64_t frame, int32_t status, uint32_t info) {
+    // The guest's answer to a request that has to have one: false when the
+    // decoder is stopped, no answer when none came.
+    bool wait_reply(uint64_t reply, std::optional<Message>& answer) {
+        std::unique_lock lock(mutex);
+        // Each side waits one second for an answer (VTParavirtualizationReplyClerkWaitForReply 0x19898350c) and then goes on
+        // without it. A guest that has done so on a busy machine invalidates its session and removes the handler of its
+        // messages: this answer never comes. The longer time here only helps a slow guest.
+        const auto invalidated = [&] {
+            return std::any_of(commands.begin(), commands.end(), [](const Command& c) { return c.kind == Kind::Invalidate; });
+        };
+        wake.wait_for(lock, std::chrono::seconds(10), [&] { return stopped || replies.count(reply) || invalidated(); });
+        if (stopped) return false;
+        if (const auto found = replies.find(reply); found != replies.end()) {
+            answer = std::move(found->second);
+            replies.erase(found);
+            return true;
+        }
+        given_up.insert(reply);
+        if (!invalidated()) std::fprintf(stderr, "[vt] decoder %s: no answer to request %llu within 10 s\n",
+                                         uuid_text(uuid).c_str(), (unsigned long long)reply);
+        return true;
+    }
+
+    // Messages to a guest run on the decoder's queue, replies to its requests
+    // at once (0x1989865a0): a decoder reply that has to come behind a frame
+    // waits for the answer to 'Demt', made after VTDecoderSessionEmitDecodedFrame
+    // (0x1988165ec..0x198816628).
+    bool post_frame(Message& e, bool taken) {
+        if (taken) {
+            e.flags = kWantsReply;
+            e.reply = next_reply++;
+        }
+        std::optional<Message> answer;
+        return post(e) && (!taken || wait_reply(e.reply, answer));
+    }
+
+    bool emit_without_image(int64_t frame, int32_t status, uint32_t info, bool taken) {
         Message e;
         e.type = kEmitFrame;
         e.uuid = uuid;
         e.s64(key(",frm"), frame).s32(key(",err"), status).u32(key(",inf"), info).s32(key(",fil"), 0);
-        return post(e);
+        return post_frame(e, taken);
     }
 
-    bool emit(std::vector<HostVideoDecoder::Frame>& frames) {
+    // `taken`: only return once the guest has the frames.
+    bool emit(std::vector<HostVideoDecoder::Frame>& frames, bool taken) {
         for (auto& f : frames) {
             const auto it = in_flight.find(f.key);
             if (it == in_flight.end()) {
@@ -517,20 +577,20 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
             while (!in_flight.empty() && in_flight.begin()->first + 32 < f.key) {
                 const int64_t lost = in_flight.begin()->second.frame;
                 in_flight.erase(in_flight.begin());
-                if (!emit_without_image(lost, 0, kFrameDropped)) return false;
+                if (!emit_without_image(lost, 0, kFrameDropped, taken)) return false;
             }
             if (entry.flags & kDoNotOutputFrame) {
-                if (!emit_without_image(entry.frame, 0, kFrameDropped)) return false;
+                if (!emit_without_image(entry.frame, 0, kFrameDropped, taken)) return false;
                 continue;
             }
-            if (!deliver(entry.frame, f)) return false;
+            if (!deliver(entry.frame, f, taken)) return false;
         }
         return true;
     }
 
     // 'Dbuf' asks the guest for a pixel buffer of the session's pool
     // (VTDecoderSessionCreatePixelBuffer); its reply carries the IOSurface.
-    bool deliver(int64_t frame, const HostVideoDecoder::Frame& image) {
+    bool deliver(int64_t frame, const HostVideoDecoder::Frame& image, bool taken) {
         Message request;
         request.type = kRequestBuffer;
         request.flags = kWantsReply;
@@ -538,33 +598,37 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
         request.reply = next_reply++;
         request.s64(key(",frm"), frame);
         if (!post(request)) return false;
-        Message answer;
-        {
-            std::unique_lock lock(mutex);
-            if (!wake.wait_for(lock, std::chrono::seconds(10), [&] { return stopped || replies.count(request.reply); })) {
-                lock.unlock();
-                fail("no pixel buffer for frame " + std::to_string(frame) + " within 10 s");
-                return false;
-            }
-            if (stopped) return false;
-            answer = std::move(replies[request.reply]);
-            replies.erase(request.reply);
-        }
+        std::optional<Message> given;
+        if (!wait_reply(request.reply, given)) return false;
+        if (!given) return emit_without_image(frame, kMalfunction, kFrameDropped, taken);
+        const Message& answer = *given;
         int32_t status = 0;
         answer.get_s32(key(",err"), status);
         std::array<uint8_t, 16> buffer{};
         const bool named = answer.get_uuid(key(",uui"), buffer);
         if (status || !named || answer.surfaces.empty()) {
             if (trace) std::fprintf(stderr, "[vt] frame %lld: no pixel buffer (status %d)\n", (long long)frame, status);
-            return emit_without_image(frame, status ? status : kMalfunction, 0);
+            return emit_without_image(frame, status ? status : kMalfunction, 0, taken);
         }
         std::shared_ptr<SurfaceObject> surface;
         if (auto c = connection.lock()) {
             std::lock_guard lock(*c->host_.domain_mutex);
+            if (!c->is_current_decoder(*this)) return false;
             surface = c->host_.surface(answer.surfaces[0]);
         }
         std::string why;
-        if (!surface || !write_frame(*surface, image, format.matrix, format.full_range, why)) {
+        bool written=false;
+        const auto before = cost ? Clock::now() : Clock::time_point{};
+        {
+            // A normal close waits only for a copy already in progress, not
+            // for the decoder or a buffer reply. Do not start a copy afterward.
+            std::lock_guard lock(writing);
+            if (stopped) return false;
+            written=surface && write_frame(*surface,image,format.matrix,format.full_range,why);
+        }
+        if (cost) std::fprintf(stderr, "[video-write] key=%lld us=%lld\n", (long long)image.key,
+            (long long)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-before).count());
+        if (!written) {
             fail(surface ? why : "pixel buffer surface " + std::to_string(answer.surfaces[0]) + " does not exist");
             return false;
         }
@@ -573,19 +637,358 @@ struct VideoToolboxConnection::Decoder : std::enable_shared_from_this<VideoToolb
         e.uuid = uuid;
         e.s64(key(",frm"), frame).s32(key(",err"), 0).u32(key(",inf"), 0).s32(key(",fil"), 0);
         e.uuid_param(key(",uui"), buffer);
-        return post(e);
+        return post_frame(e, taken);
     }
 };
+
+namespace {
+constexpr uint32_t kNewEncoder = key("+enc"), kEndEncoder = key("-enc"), kStartEncoder = key("esta"),
+    kEncoderProps = key("esup"), kEncoderGet = key("ecop"), kEncoderSet = key("eset"),
+    kPrepareEncoder = key("epfr"), kEncode = key("efrm"), kComplete = key("ecfr"),
+    kCancelEncoder = key("einv"), kEncodeAttributes = key("Epba"), kEncoded = key("Eemt");
+constexpr int32_t kInvalidParam = -12902, kInvalidSession = -12903, kNoEncoder = -12908,
+    kEncoderFailure = -12912, kBusyEncoder = -12915;
+constexpr uint32_t kHostRequest = 2;
+constexpr char kEncoderID[] = "org.ipaworkbench.MediaFoundation.avc1";
+
+bool read_time(const Message& m, uint32_t field, vt_encode::Time& time) {
+    const auto* p = m.find(field, "=tim");
+    if (!p || p->value.size() != 24) return false;
+    const auto* b = p->value.data();
+    time = {int64_t(uint64_t(be32(b)) << 32 | be32(b+4)), int32_t(be32(b+8)), be32(b+12),
+            int64_t(uint64_t(be32(b+16)) << 32 | be32(b+20))};
+    return true;
+}
+} // namespace
+
+// See native/VT_ENCODER.md for the 21D61 guest protocol. A session has
+// one FIFO, including its property changes, output and completion fences.
+struct VideoToolboxConnection::Encoder {
+    using UUID = std::array<uint8_t, 16>;
+    struct Command {
+        Message request;
+        std::shared_ptr<SurfaceObject> surface;
+        UUID buffer{};
+        int64_t frame = 0;
+        vt_encode::Time pts{}, duration{};
+        bool force = false;
+    };
+
+    UUID uuid{};
+    std::weak_ptr<VideoToolboxConnection> connection;
+    // Lock order: IPC domain, mutex. Neither is held for pixel reads,
+    // COM calls, or while waiting for the guest to consume an output.
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<Command> commands;
+    std::deque<Message> deferred; // acceptances of the newest queued frames
+    size_t accepted = 5;          // queued frames that may be accepted
+    bool stopped = false, cancelling = false;
+    uint64_t serial = 0, waiting = 0;
+    uint32_t expected = 0;
+    int32_t returned = 0;
+    // Worker only.
+    vt_encode::Sequence sequence;
+    std::deque<Command> pending;
+    int32_t failure = 0;
+
+    void stop() {
+        std::lock_guard lock(mutex);
+        stopped = true;
+        wake.notify_all();
+    }
+
+    void reply(const Message& m) {
+        std::lock_guard lock(mutex);
+        if (!waiting || m.reply != waiting || m.type != expected) return;
+        if (!m.get_s32(key(",err"), returned)) returned = kEncoderFailure;
+        waiting = 0;
+        wake.notify_all();
+    }
+
+    // Under the domain lock. Keep the original surface alive until the
+    // worker reads it. The guest retains the pixel buffer through Eemt
+    // (0x19880f34c). Never map an ID again after it can be recycled.
+    void submit(VideoToolboxConnection& c, Message&& m, std::string& why) {
+        if (m.flags & kGuestReply) return reply(m);
+        Command work;
+        Message ack = m.answer(kHostReply);
+        int32_t error = 0;
+        if (m.type == kEncode) {
+            if (m.surfaces.size() == 1) work.surface = c.host_.surface(m.surfaces[0]);
+            CfValue options;
+            if (!work.surface || !m.get_s64(key(",frm"), work.frame) || !m.get_uuid(key(",uui"), work.buffer) ||
+                !read_time(m, key(",pts"), work.pts) || !work.pts.numeric() ||
+                !read_time(m, key(",dur"), work.duration) ||
+                (m.find(key(",fpr"), "=pls") && !m.get_plist(key(",fpr"), options))) error = kInvalidParam;
+            if (const auto* force = options.find("EncoderForceKeyframe")) work.force = force->boolean;
+        }
+        std::lock_guard lock(mutex);
+        if (m.type == kCancelEncoder && !cancelling) {
+            cancelling = true;
+        } else if (cancelling) error = kInvalidSession;
+        else if (commands.size() >= 64) error = kBusyEncoder;
+        if (!error) {
+            if (m.type == kEncode) m.params.clear(); // parsed, retain just the submission header
+            work.request = std::move(m);
+            commands.push_back(std::move(work));
+            wake.notify_one();
+            if (ack.type != kEncode) return;
+        }
+        ack.s32(key(",err"), error);
+        if (ack.type == kEncode) ack.u32(key(",inf"), error ? 0 : kAsynchronous);
+        // Several threads may encode into one session. Each waits for its own
+        // acceptance until a slot opens, in order. No wait on the IOKit
+        // thread or under the domain lock.
+        if (!error && (!deferred.empty() || commands.size() > accepted)) deferred.push_back(std::move(ack));
+        else c.reply_now(ack, why);
+    }
+
+    // A request to the guest ends with its session. An answer is still due.
+    bool post(const Message& m) {
+        auto c = connection.lock();
+        if (!c) return false;
+        std::unique_lock lock(*c->host_.domain_mutex);
+        for (;;) {
+            const auto it = c->encoders_.find(uuid);
+            if (c->closed_ || it == c->encoders_.end() || it->second.get() != this) return false;
+            if (!(m.flags & kHostReply)) {
+                std::lock_guard session(mutex);
+                if (stopped || cancelling) return false;
+            }
+            std::string why;
+            if (c->post_locked(m, why)) return true;
+            if (!why.empty()) return false;
+            c->space_.wait_for(lock, std::chrono::milliseconds(20));
+        }
+    }
+
+    // The guest sends its reply *after* SetPixelBufferAttributes or
+    // EmitEncodedFrame. A subsequent CompleteFrames must not overtake it.
+    int32_t request(Message& m, std::span<const uint8_t> sample = {}) {
+        {
+            std::lock_guard lock(mutex);
+            if (stopped || cancelling) return kInvalidSession;
+            m.reply = waiting = ++serial;
+            expected = m.type;
+        }
+        m.uuid = uuid;
+        m.flags = kHostRequest;
+        if (sample.empty()) {
+            if (!post(m)) return kInvalidSession;
+        } else {
+            // 0x19898578c advances directly from the end of sbf to
+            // the next vtpv header. Keep sbf last in every fragment.
+            while (!sample.empty()) {
+                const size_t n = std::min(sample.size(), kMaxHostMessage - 256);
+                m.add(key(",sbf"), "=sbf", {sample.begin(), sample.begin()+n});
+                sample = sample.subspan(n);
+                m.flags = sample.empty() ? kHostRequest : kMoreParts;
+                if (!post(m)) return kInvalidSession;
+                m.params.clear();
+            }
+        }
+        std::unique_lock lock(mutex);
+        // No time limit: a suspended App answers when it runs again. Its exit
+        // closes the connection, which stops this session.
+        const auto done = [&] { return stopped || cancelling || !waiting; };
+        if (!wake.wait_for(lock, std::chrono::seconds(2), done)) {
+            std::fprintf(stderr, "[vt] still waiting for the guest's reply to %s\n", fourcc_text(m.type).c_str());
+            wake.wait(lock, done);
+        }
+        if (!waiting) return returned;
+        waiting = 0;
+        return kEncoderFailure;
+    }
+
+    int32_t start(const Message& m) {
+        auto& s = sequence.config.settings;
+        const auto* size = m.find(key(",vdi"), "=wxh");
+        if (!size || size->value.size() != 8 || s.width) return kInvalidParam;
+        const auto w = be32(size->value.data()), h = be32(size->value.data()+4);
+        if (!w || !h || ((w|h)&1) || w > 4096 || h > 4096 || w*h > 4096*2304) return kInvalidParam;
+        s.width = w;
+        s.height = h;
+        CfValue attrs = CfValue::dictionary();
+        attrs.set("PixelFormatType", CfValue::array({CfValue::number(key("420v")), CfValue::number(key("420f")),
+                                                    CfValue::number(key("BGRA"))}));
+        attrs.set("Width", CfValue::number(w)).set("Height", CfValue::number(h));
+        Message pba;
+        pba.type = kEncodeAttributes;
+        pba.plist(key(",pba"), attrs);
+        const auto err = request(pba);
+        if (err) s.width = s.height = 0; // not started
+        return err;
+    }
+
+    int32_t handle(const Message& m, Message& r) {
+        auto& config = sequence.config;
+        switch (m.type) {
+        case kNewEncoder: {
+            r.u32(key(",ver"), 3);
+            int32_t codec = 0;
+            CfValue id;
+            if (!m.get_s32(key(",cod"), codec) || codec != key("avc1") ||
+                (m.get_plist(key(",cid"), id) && id.type != CfValue::Type::Null && id.string != kEncoderID) ||
+                !HostVideoEncoder::available()) return kNoEncoder;
+            return 0;
+        }
+        case kStartEncoder: return start(m);
+        case kEncoderProps:
+            r.plist(key(",sup"), vt_encode::Config::supported());
+            return 0;
+        case kEncoderGet:
+        case kEncoderSet: {
+            CfValue name, value;
+            if (!m.get_plist(key(",key"), name) || name.type != CfValue::Type::String) return kInvalidParam;
+            const auto* old = config.properties.find(name.string);
+            if (!old) return kPropertyNotSupported;
+            if (m.type == kEncoderGet) {
+                if (name.string == "UsingHardwareAcceleratedVideoEncoder" && sequence.host)
+                    r.plist(key(",val"), CfValue::flag(sequence.host->hardware()));
+                else r.plist(key(",val"), *old);
+                return 0;
+            }
+            if (!m.get_plist(key(",val"), value)) return kInvalidParam;
+            auto next = config;
+            if (const auto err = next.set(name.string, value)) return err;
+            if (sequence.host && name.string != "MaxKeyFrameInterval" && name.string != "MaxKeyFrameIntervalDuration" &&
+                name.string != "AllowFrameReordering") {
+                // Live streams steer the average every second or so: keep the sequence.
+                if (name.string != "AverageBitRate" || !sequence.host->set_bitrate(next.normalized().bitrate)) {
+                    if (!pending.empty() && !drain()) return kEncoderFailure;
+                    auto changed = HostVideoEncoder::create(next.normalized());
+                    if (!changed) return kPropertyNotSupported;
+                    sequence.host = std::move(changed);
+                    sequence.last_idr = {};
+                }
+            }
+            config = std::move(next);
+            return 0;
+        }
+        case kPrepareEncoder: return config.settings.width && sequence.prepare() ? 0 : kEncoderFailure;
+        case kComplete:
+            // This no-reordering encoder emits every accepted frame in
+            // order. A FIFO fence covers both numeric and invalid cutoffs.
+            drain();
+            return failure;
+        case kCancelEncoder:
+            pending.clear();
+            sequence.host.reset();
+            return 0;
+        default: return kPropertyNotSupported;
+        }
+    }
+
+    void emit(const Command& c, const HostVideoEncoder::Picture& picture, int32_t error) {
+        const auto& s = sequence.config.settings;
+        Message out;
+        out.type = kEncoded;
+        out.s64(key(",frm"), c.frame).s32(key(",err"), error).u32(key(",efl"), kAsynchronous);
+        out.uuid_param(key(",uui"), c.buffer);
+        // 0x19880e7ac requires a CMSampleBuffer even on error.
+        // 0x1985a7344 discards that buffer when the status is nonzero.
+        const HostVideoEncoder::Picture empty;
+        const auto sample = vt_encode::sample(error ? empty : picture, s.width, s.height, c.pts, c.duration);
+        if (const auto err = request(out, sample)) failure = err;
+    }
+
+    // The Microsoft MFT may require more than one input even in
+    // low-latency mode. With no B pictures, output order is input order.
+    void deliver(const std::vector<HostVideoEncoder::Picture>& pictures) {
+        for (const auto& picture : pictures) {
+            if (pending.empty()) { failure = kEncoderFailure; break; }
+            auto& c = pending.front();
+            if (c.force && !picture.idr) failure = kEncoderFailure;
+            emit(c, picture, failure);
+            pending.pop_front();
+        }
+        while (failure && !pending.empty()) {
+            emit(pending.front(), {}, failure);
+            pending.pop_front();
+        }
+    }
+
+    bool drain() {
+        if (pending.empty()) return !failure;
+        std::vector<HostVideoEncoder::Picture> pictures;
+        if (!sequence.host || !sequence.host->drain(pictures) || pictures.size() != pending.size())
+            failure = kEncoderFailure;
+        sequence.host.reset(); // a new sequence starts with an IDR
+        sequence.last_idr = {};
+        deliver(pictures);
+        return !failure;
+    }
+
+    void encode(Command&& c) {
+        std::vector<HostVideoEncoder::Picture> pictures;
+        std::vector<uint8_t> pixels;
+        if (!failure && !sequence.read(*c.surface, c.pts, c.duration, pixels)) {
+            // Only this frame is lost. Those before it come out first.
+            std::fprintf(stderr, "[vt] frame at %lld/%d cannot be read\n", (long long)c.pts.value, c.pts.scale);
+            c.surface.reset();
+            if (drain()) return emit(c, {}, kInvalidParam);
+        }
+        if (!failure && !sequence.encode(pixels, c.pts, c.duration, c.force, pictures)) {
+            failure = kEncoderFailure;
+            std::fprintf(stderr, "[vt] encoding failed at %lld/%d\n", (long long)c.pts.value, c.pts.scale);
+        }
+        c.surface.reset();
+        pending.push_back(std::move(c));
+        deliver(pictures);
+        if (pending.size() >= 6) drain();
+    }
+
+    void run() {
+        for (;;) {
+            Command c;
+            std::vector<Message> acks;
+            bool cancel;
+            {
+                std::unique_lock lock(mutex);
+                wake.wait(lock, [&] { return stopped || !commands.empty(); });
+                if (stopped) break;
+                c = std::move(commands.front());
+                commands.pop_front();
+                while (!deferred.empty() && commands.size() - deferred.size() < accepted) {
+                    acks.push_back(std::move(deferred.front()));
+                    deferred.pop_front();
+                }
+                cancel = cancelling;
+            }
+            if (!std::all_of(acks.begin(), acks.end(), [&](const Message& m) { return post(m); })) break;
+            if (c.request.type == kEncode) {
+                if (cancel) continue;
+                const auto before = std::chrono::steady_clock::now();
+                encode(std::move(c));
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-before).count();
+                // The guest waits one second for CompleteFrames as well
+                // (0x19898350c). What is queued has to come out before.
+                std::lock_guard lock(mutex);
+                accepted = std::clamp<size_t>(ms > 50 ? size_t(250/ms) : accepted + 1, 1, 5);
+            } else {
+                auto r = c.request.answer(kHostReply);
+                const auto error = handle(c.request, r);
+                if (!post(r.s32(key(",err"), error))) break;
+            }
+        }
+        sequence.host.reset();
+    }
+};
+
 
 VideoToolboxConnection::VideoToolboxConnection(Host host) : host_(std::move(host)) {}
 
 VideoToolboxConnection::~VideoToolboxConnection() {
+    for (auto& [_, e] : encoders_) e->stop();
     for (auto& [_, d] : decoders_) d->stop();
 }
 
 void VideoToolboxConnection::close() {
     closed_ = true;
+    for (auto& [_, e] : encoders_) e->stop();
     for (auto& [_, d] : decoders_) d->stop();
+    encoders_.clear();
     decoders_.clear();
     space_.notify_all();
 }
@@ -614,7 +1017,14 @@ int32_t VideoToolboxConnection::register_guest(const uint8_t* uuid, bool add) {
     std::array<uint8_t, 16> u;
     std::memcpy(u.data(), uuid, 16);
     if (add) guests_.insert(u);
-    else guests_.erase(u);
+    else {
+        guests_.erase(u);
+        if (auto it = encoders_.find(u); it != encoders_.end()) {
+            it->second->stop();
+            encoders_.erase(it);
+            space_.notify_all();
+        }
+    }
     if (host_.trace) std::fprintf(stderr, "[vt] %s guest %s\n", add ? "register" : "deregister", uuid_text(u).c_str());
     return 0;
 }
@@ -634,6 +1044,13 @@ bool VideoToolboxConnection::post_locked(const Message& m, std::string& why) {
     const uint32_t data_size = uint32_t(bytes.size()), entry = data_size + 4;
     uint8_t* entries = q + 12;
     if (tail > capacity || head > capacity) { why = "corrupted data queue"; return false; }
+    // Leave space for the small synchronous replies that cannot wait
+    // under the IPC lock while a large encoded frame is being dequeued.
+    if (m.type == kEncoded) {
+        const uint32_t room = tail >= head ? capacity - tail + head : head - tail;
+        const uint32_t wrap = tail >= head && tail + entry > capacity ? capacity - tail : 0;
+        if (room < entry + wrap + 4096) return false;
+    }
     uint32_t new_tail;
     if (tail >= head) {
         if (tail + entry <= capacity) {
@@ -656,17 +1073,26 @@ bool VideoToolboxConnection::post_locked(const Message& m, std::string& why) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         head = head_ref.load(std::memory_order_relaxed);
     }
-    if (host_.trace)
+    static const bool encode_trace = std::getenv("IPA_TRACE_VT_ENCODER") != nullptr;
+    if (host_.trace || encode_trace)
         std::fprintf(stderr, "[vt] -> '%s' flags=%#x guest=%s reply=%llu (%zu bytes)\n", fourcc_text(m.type).c_str(),
                      m.flags, uuid_text(m.uuid).c_str(), (unsigned long long)m.reply, bytes.size());
     if (tail == head && host_.notify) host_.notify();
     return true;
 }
 
-bool VideoToolboxConnection::post(const Message& m) {
+bool VideoToolboxConnection::is_current_decoder(const Decoder& decoder) const {
+    if (closed_) return false;
+    const auto it=decoders_.find(decoder.uuid);
+    return it!=decoders_.end() && it->second.get()==&decoder;
+}
+
+bool VideoToolboxConnection::post_from_decoder(const Message& m,const Decoder& decoder) {
     std::unique_lock lock(*host_.domain_mutex);
     for (;;) {
-        if (closed_) return false;
+        // A worker may finish a decode after its session was retired, or may
+        // have been waiting for outbound space when the session was closed.
+        if (!is_current_decoder(decoder)) return false;
         std::string why;
         if (post_locked(m, why)) return true;
         if (!why.empty()) {
@@ -682,6 +1108,28 @@ bool VideoToolboxConnection::reply_now(const Message& reply, std::string& unsupp
     if (post_locked(reply, why)) return true;
     unsupported = why.empty() ? "VideoToolbox paravirtualization data queue is full" : why;
     return false;
+}
+
+void VideoToolboxConnection::route_buffer_reply(Message&& m) {
+    // Replies to 'Dbuf', and to 'Demt' where one was asked for, wake the
+    // decoder thread.
+    if (m.type!=kRequestBuffer && m.type!=kEmitFrame) return;
+    const auto found=decoders_.find(m.uuid);
+    if (found==decoders_.end()) return;
+    auto& decoder=found->second;
+    std::lock_guard lock(decoder->mutex);
+    if (!decoder->given_up.erase(m.reply)) decoder->replies[m.reply]=std::move(m);
+    decoder->wake.notify_all();
+}
+
+void VideoToolboxConnection::dispose_decoder(Message&& m) {
+    const auto found=decoders_.find(m.uuid);
+    if (found==decoders_.end()) return;
+    // Dispose cancels. The separate Finish command drains owned tail frames.
+    // Wake both worker waits before releasing this session's routing entry.
+    found->second->stop();
+    decoders_.erase(found);
+    space_.notify_all();
 }
 
 int32_t VideoToolboxConnection::send(uint64_t size, const std::array<uint32_t, 5>& surfaces, uint64_t& status,
@@ -700,18 +1148,36 @@ int32_t VideoToolboxConnection::send(uint64_t size, const std::array<uint32_t, 5
         std::fprintf(stderr, "[vt] <- '%s' flags=%#x guest=%s reply=%llu params=%zu surfaces=%zu\n",
                      fourcc_text(m.type).c_str(), m.flags, uuid_text(m.uuid).c_str(), (unsigned long long)m.reply,
                      m.params.size(), m.surfaces.size());
-    const auto found = decoders_.find(m.uuid);
-    const std::shared_ptr<Decoder> decoder = found == decoders_.end() ? nullptr : found->second;
-    if (m.flags & kGuestReply) {
-        // Replies to 'Dbuf' wake the decoder thread; replies to 'Demt'
-        // only acknowledge an emitted frame.
-        if (decoder && m.type == kRequestBuffer) {
-            std::lock_guard lock(decoder->mutex);
-            decoder->replies[m.reply] = std::move(m);
-            decoder->wake.notify_all();
+    static const bool encode_trace = std::getenv("IPA_TRACE_VT_ENCODER") != nullptr;
+    if (encode_trace && (encoders_.count(m.uuid) || m.type == kNewEncoder || m.type == kListEncoders)) {
+        std::fprintf(stderr, "[vt] <- %s flags=%u surfaces=%zu", fourcc_text(m.type).c_str(), m.flags, m.surfaces.size());
+        for (auto& p : m.params) {
+            CfValue v;
+            std::fprintf(stderr, " %s:%.4s%s", fourcc_text(p.key).c_str(), p.tag.data(),
+                         m.get_plist(p.key, v) ? v.describe().c_str() : "");
         }
+        std::fprintf(stderr, "\n");
+    }
+    if (const auto it = encoders_.find(m.uuid); it != encoders_.end()) {
+        if (m.type == kEndEncoder) {
+            it->second->stop();
+            encoders_.erase(it);
+            space_.notify_all();
+        } else it->second->submit(*this, std::move(m), unsupported);
         return 0;
     }
+    if (m.type == kEndEncoder) return 0;
+    if (m.type == kCancelEncoder) {
+        auto r = m.answer(kHostReply);
+        reply_now(r.s32(key(",err"), kInvalidSession), unsupported);
+        return 0;
+    }
+    if (m.flags & kGuestReply) {
+        route_buffer_reply(std::move(m));
+        return 0;
+    }
+    const auto found = decoders_.find(m.uuid);
+    const std::shared_ptr<Decoder> decoder = found == decoders_.end() ? nullptr : found->second;
     switch (m.type) {
     case kListDecoders: {
         // 0x1987d9568..0x1987d95e8: the reply carries ',dec' (an array of
@@ -735,11 +1201,37 @@ int32_t VideoToolboxConnection::send(uint64_t size, const std::array<uint32_t, 5
         return 0;
     }
     case kListEncoders: {
-        // This host has no video encoder: an empty list registers none, and
-        // VTCompressionSessionCreate then fails as on a device without one.
-        Message r = m.answer(kHostReply);
-        r.u32(key(",ver"), 3).plist(key(",enc"), CfValue::array());
-        reply_now(r, unsupported);
+        // Probe in an MTA outside the IPC lock, including on first use.
+        std::thread([weak = weak_from_this(), r = m.answer(kHostReply)]() mutable {
+            CfValue list = CfValue::array();
+            if (HostVideoEncoder::available()) {
+                CfValue entry = CfValue::dictionary();
+                entry.set("CMClassImplementationID", CfValue::text(kEncoderID));
+                entry.set("CMClassImplementationName", CfValue::text("Media Foundation H.264 encoder"));
+                entry.set("VTCodecName", CfValue::text("H.264"));
+                entry.set("VTCodecType", CfValue::number(key("avc1")));
+                entry.set("VTRating", CfValue::number(1));
+                list.items.push_back(std::move(entry));
+            }
+            r.u32(key(",ver"), 3).plist(key(",enc"), list);
+            if (auto c = weak.lock()) {
+                std::unique_lock lock(*c->host_.domain_mutex);
+                while (!c->closed_ && c->guests_.count(r.uuid)) {
+                    std::string why;
+                    if (c->post_locked(r, why) || !why.empty()) break;
+                    c->space_.wait_for(lock, std::chrono::milliseconds(20));
+                }
+            }
+        }).detach();
+        return 0;
+    }
+    case kNewEncoder: {
+        auto e = std::make_shared<Encoder>();
+        e->connection = weak_from_this();
+        e->uuid = m.uuid;
+        encoders_.emplace(m.uuid, e);
+        e->submit(*this, std::move(m), unsupported);
+        std::thread([e] { e->run(); }).detach();
         return 0;
     }
     case kJPEGCapabilities: {
@@ -790,7 +1282,7 @@ int32_t VideoToolboxConnection::send(uint64_t size, const std::array<uint32_t, 5
         decoder->push({Decoder::Kind::Start, std::move(m)});
         return 0;
     case kDecode: {
-        const auto* part = m.find(key(",sbf"), "=sbf");
+        auto* part = m.find(key(",sbf"), "=sbf");
         int64_t frame = 0;
         uint32_t flags = 0;
         if (m.get_s64(key(",frm"), frame)) {
@@ -807,7 +1299,10 @@ int32_t VideoToolboxConnection::send(uint64_t size, const std::array<uint32_t, 5
             unsupported = "VideoToolbox paravirtualization: frame without sample data";
             return 0;
         }
-        decoder->parts.insert(decoder->parts.end(), part->value.begin(), part->value.end());
+        // Message::parse already copied this part out of the shared send
+        // buffer. The worker only needs the message header for its reply.
+        if (decoder->parts.empty()) decoder->parts = std::move(part->value);
+        else decoder->parts.insert(decoder->parts.end(), part->value.begin(), part->value.end());
         if (m.flags & kMoreParts) return 0;
         Decoder::Command c{Decoder::Kind::Decode, std::move(m)};
         c.sample = std::move(decoder->parts);
@@ -825,8 +1320,7 @@ int32_t VideoToolboxConnection::send(uint64_t size, const std::array<uint32_t, 5
         decoder->push({Decoder::Kind::Invalidate, std::move(m)});
         return 0;
     case kDispose:
-        decoder->push({Decoder::Kind::Dispose, std::move(m)});
-        decoders_.erase(found);
+        dispose_decoder(std::move(m));
         return 0;
     case kSupportedProperties: {
         Message r = m.answer(kHostReply);

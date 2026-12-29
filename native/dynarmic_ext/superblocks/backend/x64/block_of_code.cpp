@@ -56,7 +56,7 @@ const std::array<Xbyak::Reg64, ABI_PARAM_COUNT> BlockOfCode::ABI_PARAMS = {Block
 namespace {
 
 constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
-constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;
+constexpr size_t PRELUDE_COMMIT_SIZE = CONSTANT_POOL_SIZE + 1024 * 1024;
 constexpr size_t HOST_CALL_LIMIT = 4096;
 
 class CustomXbyakAllocator : public Xbyak::Allocator {
@@ -221,6 +221,18 @@ bool IsUnderRosetta() {
 
 }  // anonymous namespace
 
+void* ReserveRecords(size_t bytes) {
+    void* const base = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_READWRITE);
+    if (!base) throw std::bad_alloc();
+    return base;
+}
+
+void CommitRecords(void* at, size_t bytes) {
+    if (!VirtualAlloc(at, bytes, MEM_COMMIT, PAGE_READWRITE)) throw std::bad_alloc();
+}
+
+void ReleaseRecords(void* base) { VirtualFree(base, 0, MEM_RELEASE); }
+
 BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp)
         : Xbyak::CodeGenerator(total_code_size, nullptr, &s_allocator)
         , cb(std::move(cb))
@@ -239,6 +251,10 @@ void BlockOfCode::AddHostCall(u64 address) {
     call_table[host_calls.size()] = address;
     host_call_index.emplace(address, host_calls.size());
     host_calls.push_back(address);
+}
+
+void BlockOfCode::TruncateHostCalls(size_t count) {
+    for (; host_calls.size() > count; host_calls.pop_back()) host_call_index.erase(host_calls.back());
 }
 
 size_t BlockOfCode::HostCallIndex(u64 address) {
@@ -289,14 +305,28 @@ void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
     size_t& committed = in_cold_region ? committed_cold : committed_size;
     const size_t limit = in_cold_region ? maxSize_ : cold_start;
     if (committed < size_ + codesize) {
-        // Only the new part: the committed range keeps growing for the life of the process.
-        constexpr size_t step = 4 * 1024 * 1024;
+        // Only the new part: the committed range keeps growing for the life of the
+        // process. Windows charges it all, and an App runs some 20 processes that
+        // mostly translate 3 to 5 MiB.
+        constexpr size_t step = 1024 * 1024;
         const size_t wanted = std::min<size_t>(limit, (size_ + codesize + step - 1) & ~(step - 1));
         if (!VirtualAlloc(top_ + committed, wanted - committed, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
             throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
         committed = wanted;
     }
 #endif
+}
+
+void BlockOfCode::CommitRange([[maybe_unused]] size_t begin, [[maybe_unused]] size_t end) {
+#ifdef _WIN32
+    if (begin < end && !VirtualAlloc(top_ + begin, end - begin, MEM_COMMIT, PAGE_EXECUTE_READWRITE)) throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
+#endif
+}
+
+void BlockOfCode::CommittedUpToPositions() {
+    constexpr size_t page = 4096;
+    committed_size = std::max(committed_size, HotPosition() & ~(page - 1));
+    committed_cold = std::max(committed_cold, ColdPosition() & ~(page - 1));
 }
 
 HaltReason BlockOfCode::RunCode(void* jit_state, CodePtr code_ptr) const {
@@ -333,7 +363,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     //    that the stack is appropriately aligned for CALLs.
     ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
 
-    mov(r15, ABI_PARAM1);
+    lea(r15, ptr[ABI_PARAM1 + cb.state_bias]);
     mov(rbx, ABI_PARAM2);  // save temporarily in non-volatile register
 
     if (cb.enable_cycle_counting) {
@@ -344,7 +374,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     rcp(*this);
 
-    cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
+    cmp(dword[State() + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
 
     SwitchMxcsrOnEntry();
@@ -355,7 +385,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
 
-    mov(r15, ABI_PARAM1);
+    lea(r15, ptr[ABI_PARAM1 + cb.state_bias]);
 
     if (cb.enable_cycle_counting) {
         mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], 1);
@@ -364,10 +394,10 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     rcp(*this);
 
-    cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
+    cmp(dword[State() + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
     lock();
-    or_(dword[r15 + jsi.offsetof_halt_reason], static_cast<u32>(HaltReason::Step));
+    or_(dword[State() + jsi.offsetof_halt_reason], static_cast<u32>(HaltReason::Step));
 
     SwitchMxcsrOnEntry();
     jmp(ABI_PARAM2);
@@ -377,7 +407,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     align();
     return_from_run_code[0] = getCurr<const void*>();
 
-    cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
+    cmp(dword[State() + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
@@ -389,7 +419,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     align();
     return_from_run_code[MXCSR_ALREADY_EXITED] = getCurr<const void*>();
 
-    cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
+    cmp(dword[State() + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
@@ -409,6 +439,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     return_from_run_code[MXCSR_ALREADY_EXITED | FORCE_RETURN] = getCurr<const void*>();
     L(return_to_caller_mxcsr_already_exited);
 
+
     if (cb.enable_cycle_counting) {
         cb.AddTicks->EmitCall(*this, [this](RegList param) {
             mov(param[0], qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)]);
@@ -418,8 +449,10 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     xor_(eax, eax);
     lock();
-    xchg(dword[r15 + jsi.offsetof_halt_reason], eax);
+    xchg(dword[State() + jsi.offsetof_halt_reason], eax);
 
+    // The return addresses of the guest's callers are given up: the next Run() starts without them.
+    if (returns_on_stack) mov(rsp, r12);
     ABI_PopCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
     ret();
 
@@ -427,23 +460,23 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 }
 
 void BlockOfCode::SwitchMxcsrOnEntry() {
-    stmxcsr(dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
-    ldmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
+    stmxcsr(dword[Frame() + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+    ldmxcsr(dword[State() + jsi.offsetof_guest_MXCSR]);
 }
 
 void BlockOfCode::SwitchMxcsrOnExit() {
-    stmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
-    ldmxcsr(dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+    stmxcsr(dword[State() + jsi.offsetof_guest_MXCSR]);
+    ldmxcsr(dword[Frame() + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
 }
 
 void BlockOfCode::EnterStandardASIMD() {
-    stmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
-    ldmxcsr(dword[r15 + jsi.offsetof_asimd_MXCSR]);
+    stmxcsr(dword[State() + jsi.offsetof_guest_MXCSR]);
+    ldmxcsr(dword[State() + jsi.offsetof_asimd_MXCSR]);
 }
 
 void BlockOfCode::LeaveStandardASIMD() {
-    stmxcsr(dword[r15 + jsi.offsetof_asimd_MXCSR]);
-    ldmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
+    stmxcsr(dword[State() + jsi.offsetof_asimd_MXCSR]);
+    ldmxcsr(dword[State() + jsi.offsetof_guest_MXCSR]);
 }
 
 void BlockOfCode::UpdateTicks() {

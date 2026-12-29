@@ -45,21 +45,29 @@ template<typename T, u8 op>
 u64 AtomicRMWFallback(A64::UserCallbacks* cb, u64 vaddr, u64 operand, volatile u32* halt_reason) {
     for (;;) {
         const T old = AtomicCallbackRead<T>(*cb, vaddr);
+        // Fast faults set MemoryAbort without a pending precise exception.
+        // Never write a placeholder read value after a concurrent remap.
+        if (Atomic::Load(halt_reason) & static_cast<u32>(HaltReason::MemoryAbort)) return old;
         if (AtomicCallbackWrite<T>(*cb, vaddr, AtomicApply<T>(op, old, T(operand)), old)) return old;
         if (Atomic::Load(halt_reason) & static_cast<u32>(HaltReason::MemoryAbort)) return old;
     }
 }
 
 template<typename T>
-u64 AtomicCASFallback(A64::UserCallbacks* cb, u64 vaddr, u64 desired, u64 expected) {
-    // Bounded only so that a faulting access, which the callbacks have already
-    // reported, can return to the halt check.
-    for (int attempt = 0; attempt < 1000; ++attempt) {
+u64 AtomicCASFallback(A64JitState* state, u64 vaddr, u64 desired, u64 expected) {
+    auto* cb = static_cast<A64::UserCallbacks*>(state->callbacks);
+    // An equal result means the store succeeded. Losing the race after
+    // reading an equal value is never a reason to report success.
+    for (;;) {
         const T old = AtomicCallbackRead<T>(*cb, vaddr);
-        if (old != T(expected)) return old;
-        if (AtomicCallbackWrite<T>(*cb, vaddr, T(desired), T(expected))) return old;
+        if (Atomic::Load(&state->halt_reason) & static_cast<u32>(HaltReason::MemoryAbort)) return old;
+        // Like Cpu::host_atomic, CAS needs write access even on mismatch.
+        // Validate the observed value atomically, writing it back unchanged
+        // on mismatch. A concurrent update retries the entire comparison.
+        const T next = old == T(expected) ? T(desired) : old;
+        if (AtomicCallbackWrite<T>(*cb, vaddr, next, old)) return old;
+        if (Atomic::Load(&state->halt_reason) & static_cast<u32>(HaltReason::MemoryAbort)) return old;
     }
-    return T(expected);
 }
 
 template<typename T>
@@ -104,13 +112,17 @@ void A64EmitX64::EmitAtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const u8 op = args[3].GetImmediateU8();
     const bool exchange = op == IR::IpaAtomicAdd || op == IR::IpaAtomicSwp;
-    const auto marker = ShouldFastmem(ctx, inst);
-    ASSERT_MSG(marker, "LSE atomics require fastmem");
+    const bool bit_store = !inst->HasUses() &&
+                           (op == IR::IpaAtomicClr || op == IR::IpaAtomicEor || op == IR::IpaAtomicSet);
+    // LSE has its own fault thunk and never requests recompilation.
+    // A previous instruction at this PC may have exhausted its retries.
+    ASSERT_MSG(conf.fastmem_pointer && exception_handler.SupportsFastmem(), "LSE atomics require fastmem");
+    const DoNotFastmemMarker marker{ctx.Location(), inst->GetName()};
 
     if (!exchange) ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
     const Xbyak::Reg64 operand = exchange ? ctx.reg_alloc.UseScratchGpr(args[2]) : ctx.reg_alloc.UseGpr(args[2]);
-    const Xbyak::Reg64 next = exchange ? operand : ctx.reg_alloc.ScratchGpr();
+    const Xbyak::Reg64 next = exchange || bit_store ? operand : ctx.reg_alloc.ScratchGpr();
     const Xbyak::Reg64 result = exchange ? operand : rax;
 
     SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
@@ -127,6 +139,18 @@ void A64EmitX64::EmitAtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
         } else {
             code.xchg(memory, AtomicReg<bitsize>(operand));
         }
+    } else if (bit_store) {
+        // STCLR/STSET/STEOR need no old value. Keep the original operand
+        // intact for the callback if the locked instruction faults.
+        if (op == IR::IpaAtomicClr) {
+            code.mov(rax, operand);
+            code.not_(rax);
+        }
+        accesses[0] = code.getCurr();
+        code.lock();
+        if (op == IR::IpaAtomicClr) code.and_(memory, AtomicReg<bitsize>(rax));
+        else if (op == IR::IpaAtomicEor) code.xor_(memory, AtomicReg<bitsize>(operand));
+        else code.or_(memory, AtomicReg<bitsize>(operand));
     } else {
         Xbyak::Label retry;
         accesses[0] = EmitReadMemoryMov<bitsize>(code, rax.getIdx(), pointer, false);
@@ -161,8 +185,10 @@ void A64EmitX64::EmitAtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     }
     code.L(*end);
     const u64 resume = mcl::bit_cast<u64>(code.getCurr());
-    if constexpr (bitsize == 8) code.movzx(result.cvt32(), result.cvt8());
-    else if constexpr (bitsize == 16) code.movzx(result.cvt32(), result.cvt16());
+    if (inst->HasUses()) {
+        if constexpr (bitsize == 8) code.movzx(result.cvt32(), result.cvt8());
+        else if constexpr (bitsize == 16) code.movzx(result.cvt32(), result.cvt16());
+    }
 
     const auto fallback = SelectAtomicRMWFallback<T>(op);
     ctx.deferred_emits.emplace_back([=, this] {
@@ -177,14 +203,14 @@ void A64EmitX64::EmitAtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
         code.push(vaddr);
         code.pop(code.ABI_PARAM2);
         code.pop(code.ABI_PARAM3);
-        code.lea(code.ABI_PARAM4, ptr[r15 + offsetof(A64JitState, halt_reason)]);
-        code.mov(code.ABI_PARAM1, qword[r15 + offsetof(A64JitState, callbacks)]);
+        code.lea(code.ABI_PARAM4, ptr[code.State() + offsetof(A64JitState, halt_reason)]);
+        code.mov(code.ABI_PARAM1, qword[code.State() + offsetof(A64JitState, callbacks)]);
         code.CallFunction(fallback);
         if (result.getIdx() != code.ABI_RETURN.getIdx()) code.mov(result, code.ABI_RETURN);
         ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()));
         code.ret();
         for (const void* access : accesses)
-            if (access) fastmem_patch_info.emplace(mcl::bit_cast<u64>(access), FastmemPatchInfo{resume, thunk_address, *marker, false});
+            if (access) fastmem_patch_info.emplace(mcl::bit_cast<u64>(access), FastmemPatchInfo{resume, thunk_address, marker, false});
     });
 
     ctx.reg_alloc.DefineValue(inst, result);
@@ -195,8 +221,10 @@ template<size_t bitsize>
 void A64EmitX64::EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst) {
     using T = mcl::unsigned_integer_of_size<bitsize>;
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const auto marker = ShouldFastmem(ctx, inst);
-    ASSERT_MSG(marker, "LSE atomics require fastmem");
+    // LSE has its own fault thunk and never requests recompilation.
+    // A previous instruction at this PC may have exhausted its retries.
+    ASSERT_MSG(conf.fastmem_pointer && exception_handler.SupportsFastmem(), "LSE atomics require fastmem");
+    const DoNotFastmemMarker marker{ctx.Location(), inst->GetName()};
 
     ctx.reg_alloc.UseScratch(args[2], HostLoc::RAX);
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
@@ -228,11 +256,11 @@ void A64EmitX64::EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst) {
         code.pop(code.ABI_PARAM2);
         code.pop(code.ABI_PARAM3);
         code.pop(code.ABI_PARAM4);
-        code.mov(code.ABI_PARAM1, qword[r15 + offsetof(A64JitState, callbacks)]);
+        code.lea(code.ABI_PARAM1, code.ptr[code.State()]);
         code.CallFunction(&AtomicCASFallback<T>);
         ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
         code.ret();
-        fastmem_patch_info.emplace(mcl::bit_cast<u64>(access), FastmemPatchInfo{resume, thunk_address, *marker, false});
+        fastmem_patch_info.emplace(mcl::bit_cast<u64>(access), FastmemPatchInfo{resume, thunk_address, marker, false});
     });
 
     ctx.reg_alloc.DefineValue(inst, rax);

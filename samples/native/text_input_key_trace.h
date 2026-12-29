@@ -191,6 +191,31 @@ static Method textKeyCheckedMethod(Class cls, const char *name, const char *enco
     return actual && !strcmp(actual,encoding) ? method : NULL;
 }
 
+#ifdef INPUT_TRACE_HIT_PATH
+// 21D61 keyHitTestWithoutCharging: (0x18ab2e758) tries an active variant
+// view, then a containing key and finally a nearest key, in that order.
+// Observe only calls made by UIKit itself. Do not probe hit testing twice.
+static const char *const textHitSelectors[] = {
+    "keyViewHitTestForPoint:", "keyHitTestContainingPoint:", "keyHitTestClosestToPoint:"
+};
+static const char *const textHitTypes[] = {"key_variant", "key_containing", "key_closest"};
+static TextKeyHitImplementation textHitOriginals[3];
+static SEL textHitCommands[3];
+static id textHitBranch(id self, SEL command, CGPoint point) {
+    unsigned i = command == textHitCommands[0] ? 0 : command == textHitCommands[1] ? 1 : 2;
+    id key = textHitOriginals[i](self, command, point);
+    if (textKeyActiveCall && !textKeySnapshotDepth) {
+        TextTraceRecord r = textKeyRecord(textHitTypes[i], textTraceCall(), textKeyActiveCall);
+        r.object = textKeyIdentity(self);
+        r.x = point.x;
+        r.y = point.y;
+        r.keyNew = textKeyIdentity(key);
+        textTraceStore(r);
+    }
+    return key;
+}
+#endif
+
 static void textTraceKeyInstall(void) {
     if (textKeyInstalled) return;
     const char *keys = getenv("IPA_TEXT_INPUT_KEYS");
@@ -216,6 +241,20 @@ static void textTraceKeyInstall(void) {
     textKeyOriginalSet = (TextKeySetImplementation)method_getImplementation(setter);
     textKeyOriginalCreate = (TextKeyCreateImplementation)method_getImplementation(creator);
     textKeyOriginalHit = (TextKeyHitImplementation)method_getImplementation(hit);
+#ifdef INPUT_TRACE_HIT_PATH
+    for (unsigned i = 0; i < 3; ++i) {
+        Method branch = textKeyCheckedMethod(layout,textHitSelectors[i],"@32@0:8{CGPoint=dd}16");
+        if (!branch) {
+            fprintf(stderr,"[text-input-keys] enabled=0 reason=hit_path_abi index=%u\n",i);
+            return;
+        }
+        textHitCommands[i] = method_getName(branch);
+        textHitOriginals[i] = (TextKeyHitImplementation)method_getImplementation(branch);
+    }
+    for (unsigned i = 0; i < 3; ++i)
+        class_replaceMethod(layout,textHitCommands[i],(IMP)textHitBranch,"@32@0:8{CGPoint=dd}16");
+    fprintf(stderr,"[text-input-keys] hit_path=1 methods=3\n");
+#endif
     // Install on the exact classes, leaving unrelated setKey: methods alone.
     class_replaceMethod(textKeyInfoClass,method_getName(setter),(IMP)textKeySet,method_getTypeEncoding(setter));
     class_replaceMethod(layout,method_getName(creator),(IMP)textKeyCreate,method_getTypeEncoding(creator));

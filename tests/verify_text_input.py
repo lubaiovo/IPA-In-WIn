@@ -13,10 +13,13 @@ WIDTH, HEIGHT = 390, 844  # points of the portrait iPhone 13
 KEYS = {"h": (232, 709), "i": (290, 655), "delete": (361, 765), "return": (338, 819)}
 
 
-def find_picture(pid, deadline):
+def find_picture(pid, deadline, launched=True):
+    """The window of the App, by default once the App has drawn: before that it shows the icon and takes no finger."""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.GetWindow.restype = wintypes.HWND
     user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetPropW.restype = wintypes.HANDLE
+    user32.GetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
     found = []
     callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -29,12 +32,21 @@ def find_picture(pid, deadline):
             found.append(hwnd)
         return True
 
-    while not found and time.monotonic() < deadline:
+    # EnumWindows can see the frame before CreateWindowExW has returned,
+    # and its child starts at 0 x 0. The first layout follows SetPropW.
+    while time.monotonic() < deadline:
+        found.clear()
         user32.EnumWindows(visit, 0)
-        time.sleep(0.05)
-    if not found:
-        raise RuntimeError("no window")
-    return user32, user32.GetWindow(found[0], 5)  # GW_CHILD
+        for frame in found:
+            picture = user32.GetWindow(frame, 5)  # GW_CHILD
+            area = wintypes.RECT()
+            if not picture or not user32.GetClientRect(wintypes.HWND(picture), ctypes.byref(area)):
+                continue
+            if area.right and area.bottom and (not launched or not user32.GetPropW(picture, "IPAWorkbench.Launching")):
+                if user32.IsWindow(wintypes.HWND(picture)):
+                    return user32, picture
+        time.sleep(0.02 if found else 0.05)
+    raise RuntimeError("the App has a window and never drew" if found else "no window")
 
 
 def verify(runner, scene, app, cache, shim, log, *, seconds=60):
@@ -43,7 +55,7 @@ def verify(runner, scene, app, cache, shim, log, *, seconds=60):
         settings.write_text(json.dumps({"profile": "iphone13", "orientation": "portrait"}), encoding="utf8")
         process = subprocess.Popen([str(v) for v in (
             runner, scene, "--client-app", app, "--dyld-cache", cache, "--dyld-start", "--launchd-service",
-            "com.apple.frontboard.systemappservices", "--shim", shim, "--hidden-window", "--report", report, "--device-state",
+            "com.apple.frontboard.systemappservices", "--shim", shim, "--hidden-window", "--mute-audio", "--report", report, "--device-state",
             Path(tmp) / "device", "--display-settings", settings, "--capture-frame", frame, "--capture-frame-count", 60,
             "--", "dev.ipaworkbench.native.nativetextinput")], stdout=output, stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW)

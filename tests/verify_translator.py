@@ -2,8 +2,8 @@
 
 Blocks that continue after conditional branches, keep comparisons in host flags
 and store registers only where they leave must compute what the plain
-translation of `--precise` runs computes. The functions are generated from a
-fixed seed; a difference is narrowed down to one function.
+translation computes. See verify_translator_oracle.py for the independent
+Unicorn reference and directed cases.
 """
 from __future__ import annotations
 
@@ -25,6 +25,9 @@ CONDITIONS = "eq ne cs cc mi pl vs vc hi ls ge lt gt le".split()
 DRIVER = """
 #include <stdint.h>
 #include <string.h>
+#ifndef INPUT_BASE
+#define INPUT_BASE 0
+#endif
 typedef struct { uint64_t x[17], nzcv; __attribute__((aligned(16))) uint64_t v[16]; uint8_t memory[1024]; } State;
 extern void (*const random_functions[])(void);
 extern const uint64_t random_function_count;
@@ -37,7 +40,7 @@ __attribute__((used, visibility("default"))) uint64_t random_code(uint64_t from,
     uint64_t hash = 0;
     for (uint64_t i = from; i < to && i < random_function_count; ++i)
         for (uint64_t round = 0; round < rounds; ++round) {
-            uint64_t s = i * 1000003 + round * 77 + 12345;
+            uint64_t s = (i + INPUT_BASE) * 1000003 + round * 77 + 12345;
             for (int k = 0; k < 8; ++k) next(&s);
             for (int k = 0; k < 17; ++k) { const uint64_t v = next(&s); state.x[k] = v & 3 ? (v >> 8) >> (v & 48) : special[(v >> 8) % 13]; }
             state.nzcv = next(&s) & 0xf0000000;
@@ -215,14 +218,19 @@ class Generator:
 
 
 def build(out: Path, seed: int, count: int):
+    functions, text = Generator(seed).program(count)
+    return build_program(out, text), functions
+
+
+def build_program(out: Path, text: str, input_base: int = 0):
     app = out / "NativeRandomCode.app"
     app.mkdir(parents=True, exist_ok=True)
-    functions, text = Generator(seed).program(count)
     (out / "random_functions.s").write_text(text, encoding="utf-8")
     (out / "random_driver.c").write_text(DRIVER, encoding="utf-8")
-    run(clang(VARIANTS["legacy"], "-Wl,-no_fixup_chains", "-fno-stack-protector", str(out / "random_driver.c"), str(out / "random_functions.s"), "-o", str(app / "NativeRandomCode")))
+    run(clang(VARIANTS["legacy"], "-Wl,-no_fixup_chains", "-fno-stack-protector", f"-DINPUT_BASE={input_base}ULL",
+              str(out / "random_driver.c"), str(out / "random_functions.s"), "-o", str(app / "NativeRandomCode")))
     info_plist(app, "NativeRandomCode")
-    return app, functions
+    return app
 
 
 def verify_fp_conditions(out: Path):
@@ -267,14 +275,17 @@ def verify_fp_conditions(out: Path):
 
 
 def call(runner: Path, app: Path, options, symbol: str, *args: int):
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory(dir=app.parent) as directory:
         report = Path(directory) / "report.json"
-        result = subprocess.run([str(runner), str(app), "--report", str(report), "--no-init", *options, "--call", symbol, *map(str, args)], capture_output=True,
-                                timeout=300, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result = subprocess.run([str(runner), str(app), "--report", str(report), "--no-init", "--mute-audio",
+                                 "--host-cache", str(app.parent / "host-cache"), *options, "--call", symbol, *map(str, args)],
+                                capture_output=True, timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
             outcome = json.loads(report.read_text(encoding="utf-8"))["result"]
         except (OSError, KeyError, ValueError):
             return f"runner stopped with {result.returncode:#x}: " + result.stderr.decode("utf-8", "replace")[-300:]
+    if result.returncode:
+        return f"runner stopped with {result.returncode:#x}: {outcome.get('fault')}"
     if "call" in outcome and "result" in outcome["call"]:
         return outcome["call"]["result"]
     return "fault: " + str(outcome.get("fault", {}).get("what"))

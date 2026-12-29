@@ -1,4 +1,5 @@
 #include "../../native/guest/shim/metal_bridge.h"
+#include "attached_abi.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +13,8 @@ static unsigned long long bridge(unsigned long long op, unsigned long long a,
 }
 int main(int argc,char **argv) {
     const char *test=argc>1?argv[1]:"valid";
-    if (bridge(0,16,0)!=16) return 2;
+    const uint64_t abi = attached_abi();
+    if (!abi || bridge(0,abi,0)!=abi) return 2;
     IPAFilteredOverlayLayer planes[128]={0};
     const unsigned char white[4]={255,255,255,255};
     for (unsigned i=0;i<128;++i) {
@@ -27,7 +29,7 @@ int main(int argc,char **argv) {
     if (!strcmp(test,"128")) count=128;
     else if (!strcmp(test,"zero")) count=0;
     else if (!strcmp(test,"129")) count=129;
-    else if (!strcmp(test,"mode")) planes[0].color_matrix_mode=2;
+    else if (!strcmp(test,"mode")) planes[0].color_matrix_mode=3;
     else if (!strcmp(test,"reserved")) planes[0].reserved=1;
     else if (!strcmp(test,"plain")) planes[0].backdrop=0;
     else if (!strcmp(test,"saturation")) planes[0].saturation=.5f;

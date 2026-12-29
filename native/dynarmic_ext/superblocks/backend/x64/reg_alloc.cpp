@@ -6,6 +6,7 @@
 #include "dynarmic/backend/x64/reg_alloc.h"
 
 #include <algorithm>
+#include <bit>
 #include <numeric>
 #include <utility>
 
@@ -129,7 +130,7 @@ void HostLocInfo::ReleaseAll() {
     is_set_last_use = false;
 
     if (total_uses == accumulated_uses) {
-        values.clear();
+        ClearValues();
         accumulated_uses = 0;
         total_uses = 0;
         max_bit_width = 0;
@@ -139,8 +140,8 @@ void HostLocInfo::ReleaseAll() {
     is_scratch = false;
 }
 
-bool HostLocInfo::ContainsValue(const IR::Inst* inst) const {
-    return std::find(values.begin(), values.end(), inst) != values.end();
+void HostLocInfo::Relocate(HostLoc location) {
+    for (auto* value : values) value->SetHostLocation(static_cast<unsigned>(location));
 }
 
 size_t HostLocInfo::GetMaxBitWidth() const {
@@ -150,7 +151,7 @@ size_t HostLocInfo::GetMaxBitWidth() const {
 void HostLocInfo::AddValue(IR::Inst* inst) {
     if (is_set_last_use) {
         is_set_last_use = false;
-        values.clear();
+        ClearValues();
     }
     values.push_back(inst);
     total_uses += inst->UseCount();
@@ -253,11 +254,28 @@ bool Argument::IsInMemory() const {
     return HostLocIsSpill(*reg_alloc.ValueLocation(value.GetInst()));
 }
 
-RegAlloc::RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order)
+// ipa-runner: every emitted block needs a table of all 128 locations. A
+// thread keeps the table of its previous block instead of allocating one.
+static thread_local std::vector<HostLocInfo> spare_hostloc_info;
+
+RegAlloc::RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::span<const HostLoc> xmm_order)
         : gpr_order(gpr_order)
         , xmm_order(xmm_order)
-        , hostloc_info(NonSpillHostLocCount + SpillCount)
-        , code(code) {}
+        , hostloc_info(std::move(spare_hostloc_info))
+        , code(code) {
+    spare_hostloc_info = {};
+    if (hostloc_info.size() != NonSpillHostLocCount + SpillCount) {
+        hostloc_info.assign(NonSpillHostLocCount + SpillCount, HostLocInfo{});
+    }
+}
+
+RegAlloc::~RegAlloc() {
+    // Only locations below used_locations were ever changed.
+    for (size_t i = 0; i < used_locations; i++) {
+        hostloc_info[i].Reset();
+    }
+    spare_hostloc_info = std::move(hostloc_info);
+}
 
 RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
     ArgumentInfo ret = {Argument{*this}, Argument{*this}, Argument{*this}, Argument{*this}};
@@ -316,7 +334,7 @@ OpArg RegAlloc::UseOpArg(Argument& arg) {
 void RegAlloc::Use(Argument& arg, HostLoc host_loc) {
     ASSERT(!arg.allocated);
     arg.allocated = true;
-    UseImpl(arg.value, {host_loc});
+    UseImpl(arg.value, {&host_loc, 1});
 }
 
 Xbyak::Reg64 RegAlloc::UseScratchGpr(Argument& arg) {
@@ -334,7 +352,7 @@ Xbyak::Xmm RegAlloc::UseScratchXmm(Argument& arg) {
 void RegAlloc::UseScratch(Argument& arg, HostLoc host_loc) {
     ASSERT(!arg.allocated);
     arg.allocated = true;
-    UseScratchImpl(arg.value, {host_loc});
+    UseScratchImpl(arg.value, {&host_loc, 1});
 }
 
 void RegAlloc::DefineValue(IR::Inst* inst, const Xbyak::Reg& reg) {
@@ -360,7 +378,7 @@ Xbyak::Reg64 RegAlloc::ScratchGpr() {
 }
 
 Xbyak::Reg64 RegAlloc::ScratchGpr(HostLoc desired_location) {
-    return HostLocToReg64(ScratchImpl({desired_location}));
+    return HostLocToReg64(ScratchImpl({&desired_location, 1}));
 }
 
 Xbyak::Xmm RegAlloc::ScratchXmm() {
@@ -368,10 +386,10 @@ Xbyak::Xmm RegAlloc::ScratchXmm() {
 }
 
 Xbyak::Xmm RegAlloc::ScratchXmm(HostLoc desired_location) {
-    return HostLocToXmm(ScratchImpl({desired_location}));
+    return HostLocToXmm(ScratchImpl({&desired_location, 1}));
 }
 
-HostLoc RegAlloc::UseImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations) {
+HostLoc RegAlloc::UseImpl(IR::Value use_value, std::span<const HostLoc> desired_locations) {
     if (use_value.IsImmediate()) {
         return LoadImmediate(use_value, ScratchImpl(desired_locations));
     }
@@ -403,7 +421,7 @@ HostLoc RegAlloc::UseImpl(IR::Value use_value, const std::vector<HostLoc>& desir
     return destination_location;
 }
 
-HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations) {
+HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> desired_locations) {
     if (use_value.IsImmediate()) {
         return LoadImmediate(use_value, ScratchImpl(desired_locations));
     }
@@ -430,7 +448,7 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, const std::vector<HostLoc>
     return destination_location;
 }
 
-HostLoc RegAlloc::ScratchImpl(const std::vector<HostLoc>& desired_locations) {
+HostLoc RegAlloc::ScratchImpl(std::span<const HostLoc> desired_locations) {
     const HostLoc location = SelectARegister(desired_locations);
     MoveOutOfTheWay(location);
     LocInfo(location).WriteLock();
@@ -457,6 +475,10 @@ void RegAlloc::HostCall(IR::Inst* result_def,
         return ret;
     }();
 
+    // The 128-bit memory callbacks can arrive with the address already
+    // in ABI_PARAM2 after EndOfAllocScope. Reserve it before evacuating
+    // RAX or another caller-save register into a seemingly free GPR.
+    if (!arg1) ScratchGpr(ABI_PARAM2);
     ScratchGpr(ABI_RETURN);
     if (result_def) {
         DefineValueImpl(result_def, ABI_RETURN);
@@ -485,14 +507,14 @@ void RegAlloc::HostCall(IR::Inst* result_def,
     }
 
     for (size_t i = 0; i < args_count; i++) {
-        if (!args[i]) {
+        if (!args[i] && args_hostloc[i] != ABI_PARAM2) {
             // TODO: Force spill
             ScratchGpr(args_hostloc[i]);
         }
     }
 
     for (HostLoc caller_saved : other_caller_save) {
-        ScratchImpl({caller_saved});
+        ScratchImpl({&caller_saved, 1});
     }
 }
 
@@ -511,8 +533,11 @@ void RegAlloc::ReleaseStackSpace(size_t stack_space) {
 }
 
 void RegAlloc::EndOfAllocScope() {
-    for (auto& iter : hostloc_info) {
-        iter.ReleaseAll();
+    // A location nobody touched in this scope has nothing to release.
+    for (size_t word = 0; word < touched.size(); word++) {
+        for (u64 bits = std::exchange(touched[word], 0); bits; bits &= bits - 1) {
+            hostloc_info[word * 64 + std::countr_zero(bits)].ReleaseAll();
+        }
     }
 }
 
@@ -526,39 +551,31 @@ void RegAlloc::EmitVerboseDebuggingOutput() {
     }
 }
 
-HostLoc RegAlloc::SelectARegister(const std::vector<HostLoc>& desired_locations) const {
-    std::vector<HostLoc> candidates = desired_locations;
-
-    // Find all locations that have not been allocated..
-    const auto allocated_locs = std::partition(candidates.begin(), candidates.end(), [this](auto loc) {
-        return !this->LocInfo(loc).IsLocked();
-    });
-    candidates.erase(allocated_locs, candidates.end());
-    ASSERT_MSG(!candidates.empty(), "All candidate registers have already been allocated");
-
-    // Selects the best location out of the available locations.
-    // TODO: Actually do LRU or something. Currently we just try to pick something without a value if possible.
-
-    std::partition(candidates.begin(), candidates.end(), [this](auto loc) {
-        return this->LocInfo(loc).IsEmpty();
-    });
-
-    return candidates.front();
-}
-
-std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
-    for (size_t i = 0; i < hostloc_info.size(); i++) {
-        if (hostloc_info[i].ContainsValue(value)) {
-            return static_cast<HostLoc>(i);
+HostLoc RegAlloc::SelectARegister(std::span<const HostLoc> desired_locations) const {
+    // ipa-runner: the first location that is not allocated and holds no value,
+    // else the first that is not allocated, in the order of preference given.
+    // (Upstream copied the list and partitioned it twice for every register.)
+    std::optional<HostLoc> unlocked;
+    for (const HostLoc loc : desired_locations) {
+        const auto& info = LocInfo(loc);
+        if (info.IsLocked()) {
+            continue;
+        }
+        if (info.IsEmpty()) {
+            return loc;
+        }
+        if (!unlocked) {
+            unlocked = loc;
         }
     }
-
-    return std::nullopt;
+    ASSERT_MSG(unlocked, "All candidate registers have already been allocated");
+    return *unlocked;
 }
 
 void RegAlloc::DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc) {
     ASSERT_MSG(!ValueLocation(def_inst), "def_inst has already been defined");
     LocInfo(host_loc).AddValue(def_inst);
+    def_inst->SetHostLocation(static_cast<unsigned>(host_loc));
 }
 
 void RegAlloc::DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst) {
@@ -585,7 +602,7 @@ HostLoc RegAlloc::LoadImmediate(IR::Value imm, HostLoc host_loc) {
         if (imm_value == 0 && !keep_flags) {
             code.xor_(reg.cvt32(), reg.cvt32());
         } else {
-            code.mov(reg, imm_value);
+            code.LoadImmediate64(reg, imm_value);
         }
         return host_loc;
     }
@@ -616,7 +633,12 @@ void RegAlloc::Move(HostLoc to, HostLoc from) {
 
     EmitMove(bit_width, to, from);
 
-    LocInfo(to) = std::exchange(LocInfo(from), {});
+    // Keep both vectors' storage and move the entire alias group.
+    auto& dst = LocInfo(to);
+    auto& src = LocInfo(from);
+    std::swap(dst, src);
+    src.Reset();
+    dst.Relocate(to);
 }
 
 void RegAlloc::CopyToScratch(size_t bit_width, HostLoc to, HostLoc from) {
@@ -642,12 +664,27 @@ void RegAlloc::Exchange(HostLoc a, HostLoc b) {
 
     EmitExchange(a, b);
 
-    std::swap(LocInfo(a), LocInfo(b));
+    auto& first = LocInfo(a);
+    auto& second = LocInfo(b);
+    std::swap(first, second);
+    first.Relocate(a);
+    second.Relocate(b);
 }
 
 void RegAlloc::MoveOutOfTheWay(HostLoc reg) {
     ASSERT(!LocInfo(reg).IsLocked());
     if (!LocInfo(reg).IsEmpty()) {
+        // A destructive use or a fixed register (notably RAX for LAHF)
+        // need not force a round trip through the stack. Move the whole
+        // location, including aliases and this instruction's references.
+        if (HostLocIsGPR(reg)) {
+            for (const HostLoc other : gpr_order) {
+                if (std::as_const(*this).LocInfo(other).IsEmpty()) {
+                    Move(other, reg);
+                    return;
+                }
+            }
+        }
         SpillRegister(reg);
     }
 }
@@ -674,7 +711,11 @@ HostLoc RegAlloc::FindFreeSpill() const {
 
 HostLocInfo& RegAlloc::LocInfo(HostLoc loc) {
     ASSERT(loc != HostLoc::RSP && loc != HostLoc::R15);
-    return hostloc_info[static_cast<size_t>(loc)];
+    const size_t index = static_cast<size_t>(loc);
+    static_assert(NonSpillHostLocCount + SpillCount <= 4 * 64, "one bit per location in RegAlloc::touched");
+    used_locations = std::max(used_locations, index + 1);
+    touched[index / 64] |= u64(1) << (index % 64);
+    return hostloc_info[index];
 }
 
 const HostLocInfo& RegAlloc::LocInfo(HostLoc loc) const {
@@ -778,6 +819,7 @@ Xbyak::Address RegAlloc::SpillToOpArg(HostLoc loc) {
     ASSERT_MSG(i < SpillCount, "Spill index greater than number of available spill locations");
 
     using namespace Xbyak::util;
+    if (code.returns_on_stack) return xword[r12 + ABI_SHADOW_SPACE + offsetof(StackLayout, spill) + i * sizeof(StackLayout::spill[0])];
     return xword[rsp + reserved_stack_space + ABI_SHADOW_SPACE + offsetof(StackLayout, spill) + i * sizeof(StackLayout::spill[0])];
 }
 

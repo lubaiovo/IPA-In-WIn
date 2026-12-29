@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Edits that make dynarmic's x64 A64 backend emit thread independent code.
 
 Called by scripts/patch_dynarmic.py after its instruction-set patches. Each
@@ -117,7 +118,8 @@ def apply(src, ext):
     ])
     changed += edit(x64 / "constant_pool.h", [
         ("    Xbyak::Address GetConstant(", "    size_t Count() const { return insertion_point; }\n"
-         "    void Copy(void* out, size_t first, size_t count) const;\n    void Append(const void* constants, size_t count);\n\n"
+         "    void Copy(void* out, size_t first, size_t count) const;\n    void Append(const void* constants, size_t count);\n"
+         "    void Truncate(size_t count);\n\n"
          "    Xbyak::Address GetConstant("),
     ])
     changed += edit(x64 / "constant_pool.cpp", [
@@ -129,6 +131,8 @@ def apply(src, ext):
          "    std::memcpy(pool.data() + insertion_point, constants, count * sizeof(ConstantT));\n"
          "    for (size_t i = 0; i < count; ++i, ++insertion_point)\n"
          "        constant_info.insert({pool[insertion_point], &pool[insertion_point]});\n}\n\n"
+         "void ConstantPool::Truncate(size_t count) {\n"
+         "    while (insertion_point > count) constant_info.erase(pool[--insertion_point]);\n}\n\n"
          "Xbyak::Address ConstantPool::GetConstant("),
         ("#include <mcl/assert.hpp>\n", "#include <cstring>\n\n#include <mcl/assert.hpp>\n"),
     ])
@@ -468,4 +472,85 @@ void A64EmitX64::ClearCache() {
         ("namespace Dynarmic::Backend::X64 {\n", "#include <atomic>\n#include <cstring>\n"
          "extern \"C\" std::atomic<void (*)(const void*, const void*, std::uint64_t)> ipa_block_hook;\n\nnamespace Dynarmic::Backend::X64 {\n"),
     ])
+    return changed
+
+VERSIONS = "ipa-runner exclusive versions"
+
+
+def exclusive_versions(src):
+    """The version table of the inline LDXR and STXR (superblocks/backend/x64/emit_x64_memory.cpp.inc).
+
+    The global monitor has one spin lock and one reservation per thread: every
+    LDXR and STXR of a process took turns, also those of unrelated variables, and
+    all of them spun while the holder was off its core (8 threads: 3 us for an
+    increment that takes 27 ns alone). The inline code now uses 256 versions,
+    chosen by the address, one per 16 bytes of guest memory, 64 bytes apart:
+
+      LDXR   notes the version, then reads the value. x64 keeps loads in order.
+      STXR   fails if the noted version is odd; makes it odd with a compare-
+             exchange, which fails if any STXR came in between; then compares and
+             exchanges the value and makes the version even again.
+
+    A store-exclusive between the two changes the version before it changes the
+    value, so the older reservation is lost as on the hardware, also when the
+    value has come back to what it was. Two addresses can share a version: that
+    only makes an STXR fail now and then, which is always allowed. Nobody waits
+    for another thread. The callbacks (without fastmem) keep the global monitor;
+    a process uses the one or the other.
+    """
+    def edit_again(path, pairs):
+        text = path.read_text(encoding="utf-8")
+        if VERSIONS in text:
+            return False
+        for old, new in pairs:
+            count = text.count(old)
+            if count != 1:
+                sys.exit(f"{path.name}: expected one match, found {count}: {old.strip()[:90]!r}")
+            text = text.replace(old, new)
+        path.write_text(f"// {VERSIONS}\n" + text, encoding="utf-8")
+        return True
+
+    changed = edit_again(src / "interface/exclusive_monitor.h", [
+        ("    friend volatile int* GetExclusiveMonitorLockPointer(ExclusiveMonitor*);\n",
+         "    friend volatile int* GetExclusiveMonitorLockPointer(ExclusiveMonitor*);\n"
+         "    friend std::uint64_t* GetExclusiveMonitorVersions(ExclusiveMonitor*);\n"),
+        ("    SpinLock lock;\n",
+         "    struct alignas(64) Version { std::uint64_t value = 0; };\n    std::array<Version, 256> versions;\n    SpinLock lock;\n"),
+    ])
+    changed += edit_again(src / "backend/x64/exclusive_monitor_friend.h", [
+        ("inline size_t GetExclusiveMonitorProcessorCount(",
+         "inline std::uint64_t* GetExclusiveMonitorVersions(ExclusiveMonitor* monitor) {\n    return &monitor->versions[0].value;\n}\n\n"
+         "inline size_t GetExclusiveMonitorProcessorCount("),
+    ])
+    return changed + patch_dot_products(src)
+
+
+def patch_dot_products(src):
+    """Refresh the non-overlay files on both fresh and already patched trees."""
+    root = src / "frontend/A64"
+    decoder = root / "decoder/a64.inc"
+    text = original = decoder.read_text(encoding="utf-8")
+    for name in ("USDOT_vec", "USDOT_element", "SUDOT_element"):
+        text = text.replace(f"//INST({name},", f"INST({name},")
+        if text.count(f"INST({name},") != 1:
+            sys.exit(f"missing decoder for {name}")
+    changed = int(text != original)
+    if changed:
+        decoder.write_text(text, encoding="utf-8")
+    for indexed, file in enumerate(("simd_three_same_extra.cpp", "simd_vector_x_indexed_element.cpp")):
+        path = root / "translate/impl" / file
+        text = path.read_text(encoding="utf-8")
+        if "IpaDotProduct" in text:
+            continue
+        start = text.index("    const size_t esize =", text.index("bool DotProduct("))
+        end = text.index("    return true;", start)
+        m = "v.ir.GetQ(Vm)"
+        if indexed:
+            m = f"v.ir.VectorBroadcastElement(32, {m}, concatenate(H, L).ZeroExtend())"
+        text = text[:start] + f"""    const bool sign = extension == &IREmitter::SignExtendToWord;
+    const auto m = {m};
+    v.V(Q ? 128 : 64, Vd, v.ir.IpaDotProduct(v.ir.GetQ(Vd), v.ir.GetQ(Vn), m, sign, sign));
+""" + text[end:]
+        path.write_text(text, encoding="utf-8")
+        changed += 1
     return changed

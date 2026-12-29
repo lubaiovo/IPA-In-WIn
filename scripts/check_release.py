@@ -32,7 +32,9 @@ def publication_files() -> list[Path]:
         result = subprocess.run(
             ["git", "-C", str(ROOT), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
             capture_output=True, check=True)
-        return sorted({ROOT / p.decode("utf-8") for p in result.stdout.split(b"\0") if p})
+        # A file deleted here stays in the index until the deletion is staged.
+        listed = {ROOT / p.decode("utf-8") for p in result.stdout.split(b"\0") if p}
+        return sorted(p for p in listed if p.exists() or p.is_symlink())
     return sorted(p for p in ROOT.rglob("*")
                   if p.is_file() and not any(part in SKIP for part in p.relative_to(ROOT).parts))
 

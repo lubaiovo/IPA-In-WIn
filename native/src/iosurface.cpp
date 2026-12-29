@@ -1,4 +1,6 @@
 #include "iosurface.h"
+#include "cf_plist.h"
+#include "code_signature.h"
 #include "cpu.h"
 #include "guest_process.h"
 #include <algorithm>
@@ -185,6 +187,51 @@ bool read_properties(std::span<const uint8_t> bytes, Properties& properties, std
 }
 }
 
+// 21D61 IOSurfaceMemoryPool 0xfffffff029d171d4..176b8, 0xfffffff029d182cc..185bc.
+// The request specifies target free bytes per cache mode, not an increment.
+// The ten buckets range from one page to 512 pages. Pagefile-backed sections
+// supply the commit guarantee without faulting all these pages into RAM.
+bool ensure_surface_pool(const IpcDomain& domain, SurfacePool& pool, const CfValue& properties) {
+    const auto sizes = properties.find("IOSurfaceMemoryPoolSize");
+    if (!sizes || sizes->type != CfValue::Type::Array) return true;
+    // Bound speculative reservations across all guest tasks. The driver
+    // can still allocate a normal surface if a reservation cannot be made.
+    constexpr uint64_t limit = 256ull << 20;
+    uint64_t reserved = 0;
+    auto count = [&](const SurfacePool& p) {
+        for (const auto& block : p.free) reserved += block.pages->host_view_size;
+    };
+    count(pool);
+    for (const auto& [id, weak] : domain.surface_pools)
+        if (auto other = weak.lock(); other && other.get() != &pool) count(*other);
+    try {
+        for (const auto& item : sizes->items) {
+            if (item.type != CfValue::Type::Dictionary) break;
+            const auto* cache = item.find("IOSurfaceCacheMode");
+            const auto* size = item.find("IOSurfaceAllocSize");
+            if (!cache || !size || cache->type != CfValue::Type::Integer || size->type != CfValue::Type::Integer) continue;
+            const auto mode = uint32_t(cache->integer) & 0xf00;
+            const auto target = GuestMemory::page_ceil(uint64_t(size->integer));
+            uint64_t available = 0;
+            for (const auto& block : pool.free) if (block.mode == mode) available += block.bytes;
+            for (int bucket = 9; bucket >= 0 && target > available; --bucket) {
+                const auto bytes = GuestMemory::kPage << bucket;
+                auto left = (target - available) >> (bucket ? 1 : 0);
+                while (left > bytes) {
+                    if (reserved >= limit || bytes > limit - reserved) return false;
+                    auto pages = reserve_surface_pages(bytes);
+                    if (!pages || pages->host_view_size > limit - reserved) return false;
+                    reserved += pages->host_view_size;
+                    pool.free.push_back({bytes, mode, std::move(pages)});
+                    available += bytes;
+                    left -= bytes;
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) { return false; }
+    return true;
+}
+
 uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vector<uint8_t>& req,
                         std::array<uint8_t, surface_reply_size>& out, std::string& missing) {
     // 21D61 IOSurfaceRootUserClient dispatch table 0xfffffff027d0c328,
@@ -213,6 +260,8 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
     bool allow_casting = true;
     bool preallocate_pages = false;
     uint32_t device_map_cache_attribute = 0, cache_mode = 0;
+    std::optional<uint64_t> client_address;
+    std::shared_ptr<SurfacePool> pool;
     std::string name;
     const Property* plane_info = nullptr;
     for (const auto& [key, val] : props) {
@@ -234,8 +283,18 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
             // 21D61 IOSurface 0xfffffff029cf4988..4a04 reads an OSNumber
             // pool preference. 0xfffffff029cf50c0..5178 falls through to
             // ordinary allocation when the pool or its allocation is absent.
-            // This host has no superbuffer pool; use that same fallback.
             if (val.type != 4) return bad_argument;
+            const auto found = domain.surface_pools.find(val.number);
+            if (found != domain.surface_pools.end()) pool = found->second.lock();
+            // 0xfffffff029d0d5c4..600, 0xfffffff029d185c0: only the
+            // creator or a task with the pool entitlement or iosurfaceinfo.
+            if (pool && pool->owner != cpu.proc.unique_id) {
+                const auto& sig = cpu.proc.executable_signature;
+                const auto allowed = [&](const std::string& key) {
+                    return sig && !key.empty() && signed_boolean_entitlement(*sig, key).value_or(false);
+                };
+                if (!allowed(pool->entitlement) && !allowed("com.apple.private.iosurfaceinfo")) return bad_argument;
+            }
         } else if (key == "IOSurfaceProtectionOptions") {
             // 21D61 IOSurface 0xfffffff029cf2e24..2eb4: OSNumber,
             // range 0..15. Zero selects ordinary unprotected storage.
@@ -258,12 +317,16 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
         } else if (key == "IOSurfaceCacheMode") {
             // 21D61 IOSurface 0xfffffff029cf42dc..4334 masks the
             // OSNumber with kIOMapCacheMask (IOKit/IOMapTypes.h).
-            // Default/copyback use ordinary RAM; write-combine uses an
-            // actual SEC_WRITECOMBINE section with separate cached state.
+            // The mode is reported back; the host pages are ordinary RAM
+            // for all of them (surface_memory.cpp).
             if (val.type != 4) return bad_argument;
             const auto mode = val.number & 0xf00;
             if (mode >= 0xa00) return bad_argument;
-            if (mode != 0 && mode != 0x300 && mode != 0x400) {
+            // XNU 10002.81.5 iokit/IOKit/IOMapTypes.h: kIOMapCopybackInnerCache
+            // (5 << 8). Quagga requests it for its CoreVideo scratch buffers.
+            // Like copyback, use cached RAM on the coherent host. Preserve
+            // the distinct mapping attribute in the IOSurface reply below.
+            if (mode != 0 && mode != 0x300 && mode != 0x400 && mode != 0x500) {
                 missing = "IOSurface cache mode " + std::to_string(mode);
                 return 0;
             }
@@ -288,6 +351,22 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
             // does nothing to a surface that is not purgeable (+0x380 clear,
             // 0xfffffff029cf78b0). No surface of this host is purgeable and
             // no driver here asks for the mark, so nothing observes it.
+        } else if (key == "IOSurfaceAddress") {
+            // kIOSurfaceClientAddress: 21D61 IOSurface 0xfffffff029cf4168..421c
+            // keeps the OSNumber as the start of the creator's own memory
+            // (wrap_surface_memory). With IOSurfaceAddressRanges it fails.
+            if (val.type != 4 || props.contains("IOSurfaceAddressRanges")) return bad_argument;
+            client_address = val.number;
+        } else if (key == "IOSurfaceAddressOffset") {
+            // 0xfffffff029cf3fd4..4030: an OSNumber below the page size
+            // ("fClientAlignedOffset >= page_size"); 0xfffffff029cef0f8 then
+            // replaces it with the address's own offset in its page.
+            if (val.type != 4 || val.number >= GuestMemory::kPage) return bad_argument;
+        } else if (key == "IOSurfaceDirection") {
+            // 0xfffffff029cf3fa4..3fb0: kIODirectionOut (2) or InOut (3).
+            if (val.type != 4 || (val.number & ~uint64_t(1)) != 2) return bad_argument;
+        } else if (key == "IOSurfaceAddressRanges") {
+            missing = "IOSurface creation from client address ranges"; return 0;
         } else if (key == "IOSurfaceSubsampling") {
             // 21D61 IOSurface 0xfffffff029cef69c..6f0 stores the OSNumber at
             // +0x3c8 (3 by default, 0xfffffff029ceefa4). Nothing in the
@@ -383,7 +462,7 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
         for (const auto& [key, val] : plane.entries) {
             static const std::string_view known[] = {"IOSurfacePlaneWidth", "IOSurfacePlaneHeight",
                 "IOSurfacePlaneBytesPerElement", "IOSurfacePlaneElementWidth", "IOSurfacePlaneElementHeight",
-                "IOSurfacePlaneBytesPerRow", "IOSurfacePlaneOffset", "IOSurfacePlaneSize", "IOSurfacePlaneBase",
+                "IOSurfacePlaneBytesPerRow", "IOSurfacePlaneOffset", "IOSurfacePlaneSize", "IOSurfacePlaneBase", "IOSurfaceAddressFormat",
                 "IOSurfacePlaneComponentBitDepths", "IOSurfacePlaneComponentBitOffsets", "IOSurfacePlaneComponentNames",
                 "IOSurfacePlaneComponentTypes", "IOSurfacePlaneComponentRanges", "IOSurfacePlaneExtendedPixelsOnLeft",
                 "IOSurfacePlaneExtendedPixelsOnRight", "IOSurfacePlaneExtendedPixelsOnTop", "IOSurfacePlaneExtendedPixelsOnBottom"};
@@ -432,6 +511,17 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
         auto set = [&](size_t pos, auto value) { std::memcpy(record.data()+pos, &value, sizeof value); };
         set(0, uint32_t(*pw)); set(4, uint32_t(*ph)); set(8, uint32_t(base)); set(0xc, uint32_t(*poffset)); set(0x10, uint32_t(*ppitch));
         set(0x14, uint32_t(plane_size)); set(0x18, uint16_t(*pbpe)); set(0x1a, uint8_t(*pew)); set(0x1b, uint8_t(*peh));
+        // 21D61 com.apple.iokit.IOSurface 0xfffffff029cf0574..0658:
+        // OSNumber's low byte (zero otherwise) in the driver's +0x29.
+        // 0xfffffff029d01744 copies it to +0x1d in the client plane.
+        if (const auto it = fields.find("IOSurfaceAddressFormat"); it != fields.end() && it->second->type == 4) {
+            const auto format = uint8_t(it->second->number);
+            if (format == 5) { // separate layout checks at 0xfffffff029cf0f74, 11fc, 1698 and 1e40
+                missing = "IOSurface plane address format 5";
+                return 0;
+            }
+            set(0x1d, format);
+        }
         if (!parse_components([&](const char* key) -> const Property* {
                 const auto it = fields.find(key);
                 return it == fields.end() ? nullptr : it->second;
@@ -457,10 +547,18 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
 #ifdef _WIN32
     const auto data_size = GuestMemory::page_ceil(size);
     SurfaceMemory memory;
-    if (!map_surface_memory(cpu.proc.mem, data_size, cache_mode == 0x400, memory)) return no_memory;
+    if (client_address) {
+        if (cache_mode == 0x400) { missing = "IOSurface write-combined client memory"; return 0; }
+        std::shared_ptr<SurfaceStorage> storage;
+        const int result = wrap_surface_memory(cpu.proc.mem, *client_address, size, storage, missing);
+        if (!missing.empty()) return 0;
+        if (result == 6) return no_memory;
+        if (result) return bad_argument;
+        if (!map_surface_memory(cpu.proc.mem, storage, memory)) return no_memory;
+    } else if (!map_surface_memory(cpu.proc.mem, data_size, cache_mode == 0x400, memory, pool.get(), cache_mode)) return no_memory;
     SurfaceMappingRollback rollback{cpu.proc.mem, memory};
     try {
-    if (preallocate_pages) {
+    if (preallocate_pages && !client_address) {
         // A committed pagefile section is demand-zero until first access.
         // Fault in each host page before returning this new surface.
         SYSTEM_INFO system_info{};
@@ -497,9 +595,8 @@ uint32_t create_surface(Cpu& cpu, Port& port, IpcDomain& domain, const std::vect
     // the mapping, ID and single-image geometry. 21D61 IOSurfaceClient
     // 0x1a9bf9cf0 copies these fields into its own object at +0x68.
     auto put = [&](size_t pos, auto value) { std::memcpy(out.data()+pos, &value, sizeof value); };
-    // Client-specific state is separate from the per-surface state;
     // IOSurfaceClientGetDetachModeCode reads +0x28 via the third pointer.
-    put(0, memory.address); put(8, state); put(0x10, memory.client_state); put(0x18, id); put(0x1c, uint32_t(size));
+    put(0, memory.address + memory.storage->client_offset); put(8, state); put(0x10, memory.times); put(0x18, id); put(0x1c, uint32_t(size));
     put(0x20, uint32_t(w)); put(0x24, uint32_t(h)); put(0x28, uint32_t(pitch));
     put(0x2c, uint32_t(offset)); put(0x30, uint32_t(number("IOSurfacePixelFormat")));
     put(0x34, uint32_t(size)); put(0x40, uint16_t(bpe)); put(0x42, uint8_t(ew)); put(0x43, uint8_t(eh));
@@ -717,6 +814,11 @@ bool close_surface_connection(GuestMemory& memory, Port& port) {
         if (pending.empty()) it = port.retired_surfaces.erase(it);
         else ++it;
     }
+    std::erase_if(port.shared_event_pages, [&](const auto& page) {
+        if (unmap_shared_region(memory, page.second)) return true;
+        ok = false;
+        return false;
+    });
     if (ok) {
         port.io_surface_listeners.clear();
         port.io_connection_closed = true;
@@ -739,7 +841,7 @@ uint32_t import_surface(Cpu& cpu, Port& port, const std::shared_ptr<SurfaceObjec
     SurfaceMappingRollback rollback{cpu.proc.mem, memory};
     try { port.surfaces.emplace(object->id, Port::Surface{memory, object}); }
     catch (const std::bad_alloc&) { return no_memory; }
-    put(0, memory.address); put(8, memory.state); put(0x10, memory.client_state);
+    put(0, memory.address + memory.storage->client_offset); put(8, memory.state); put(0x10, memory.times);
     rollback.committed = true;
     return 0;
 }
@@ -767,7 +869,7 @@ bool surface_ledger(const IpcDomain& domain, uint32_t pid, SurfaceLedger& result
                 owner->second->pid_version != identity.pid_version) continue;
         }
         uint64_t resident = 0, wired = 0;
-        if (!GuestMemory::shared_object_residency(surface->storage->pixel_object, 0,
+        if (!GuestMemory::shared_object_residency(surface->storage->pixel_object, surface->storage->object_offset,
                 surface->storage->pixel_size, resident, wired)) return false;
         const auto nonvolatile = surface->purgeable ? wired : resident;
         const bool counted = surface->ledger_tag == 0 || (!surface->no_footprint && surface->ledger_tag != 2);
@@ -779,7 +881,7 @@ bool surface_ledger(const IpcDomain& domain, uint32_t pid, SurfaceLedger& result
     return true;
 }
 
-uint32_t surface_trap(Cpu& cpu, Port& port, std::unique_lock<std::mutex>& lock, std::string& missing) {
+uint32_t surface_trap(Cpu& cpu, Port& port, IpcLock& lock, std::string& missing) {
     if (port.io_owner_pid != cpu.proc.pid) { missing = "IOSurface trap across tasks"; return 0; }
     const auto index = cpu.x(1);
     if (index > 5) {
@@ -801,7 +903,20 @@ uint32_t surface_trap(Cpu& cpu, Port& port, std::unique_lock<std::mutex>& lock, 
     }
     auto it = port.surfaces.find(id);
     if (it == port.surfaces.end()) return bad_argument;
-    if (index == 2 && !(cpu.x(3) & ~3ull)) {
+    const auto options = cpu.x(3);
+    // 21D61 IOSurface trap 0xfffffff029d0ef70..efc0: bit 2 orders a
+    // read (1) or write (2) against earlier surface accesses, then ends
+    // that transaction before the ordinary lock. For a blocking read the
+    // only conflicting producer here is the pending Metal writer. Its
+    // shared readback below waits for the fence and publishes its pixels.
+    // Do not extend this to writers (would also need pending GPU reads)
+    // or combine it with AvoidSync. Unlock tests only bit 0 (29cf7400).
+    constexpr uint64_t ordered_read = 4 | 1;
+    if ((index == 2 || index == 3) && (options & ~3ull) && options != ordered_read) {
+        missing = "IOSurface lock options " + std::to_string(options);
+        return 0;
+    }
+    if (index == 2) {
         // 21D61 IOSurface 0xfffffff029cf6eb0..6ecc: AvoidSync + outstanding
         // writer -> kIOReturnCannotLock. Otherwise synchronize outside the
         // lock (6f2c -> 70b0, 7218..7278) before exposing the pixels.
@@ -812,11 +927,19 @@ uint32_t surface_trap(Cpu& cpu, Port& port, std::unique_lock<std::mutex>& lock, 
             writer = pixels->surface_readback;
         }
         if (writer) {
-            if (cpu.x(3) & 2) return 0xe00002cc;
+            if (options & 2) return 0xe00002cc;
             if (cpu.proc.opts.trace_kernel)
                 std::fprintf(stderr, "[iosurface] pid=%u lock id=%u waiting for Metal readback\n", cpu.proc.pid, id);
             lock.unlock();
-            try { writer->finish(*pixels); }
+            try {
+#ifdef _WIN32
+                GpuCall call(cpu.proc);
+#endif
+                writer->finish(*pixels);
+            }
+#ifdef _WIN32
+            catch (const GpuCancelled&) { lock.lock(); return bad_argument; }
+#endif
             catch (const std::exception& e) { missing = std::string("IOSurfaceLock GPU readback: ") + e.what(); }
             lock.lock();
             if (!missing.empty()) return 0;
@@ -846,8 +969,6 @@ uint32_t surface_trap(Cpu& cpu, Port& port, std::unique_lock<std::mutex>& lock, 
         port.surfaces.erase(it);
         return 0;
     }
-    const uint64_t options = cpu.x(3);
-    if (options & ~3ull) { missing = "IOSurface lock options " + std::to_string(options); return 0; }
     // 21D61 kext 0xfffffff029cf6e84 and 0xfffffff029cf73d4 maintain
     // separate reader/writer depths. A write lock advances the seed; write
     // unlock increments the second shared counter. Both copy out the seed.

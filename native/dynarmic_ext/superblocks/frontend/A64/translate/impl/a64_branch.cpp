@@ -24,7 +24,10 @@ bool TranslatorVisitor::RepeatLoop() {
 }
 
 bool TranslatorVisitor::ContinueAfterExit(bool back) {
-    if (!back && --options.side_exits && ir.block.CycleCount() < options.instructions) {
+    // A backwards guard of a short CAS sequence is often an early return.
+    // Only extend the fallthrough; the taken edge still tests for a halt.
+    if ((!back || (cas_retry_pc && ir.PC() <= *cas_retry_pc)) &&
+        --options.side_exits && ir.block.CycleCount() < options.instructions) {
         return true;
     }
     ir.SetTerm(IR::Term::LinkBlockFast{ir.current_location->AdvancePC(4)});

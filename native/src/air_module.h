@@ -105,5 +105,5 @@ struct Module {
 };
 
 // Throws std::runtime_error naming the record that is not supported.
-Module parse_module(std::span<const uint8_t> bytes);
+Module parse_module(std::span<const uint8_t> bytes, bool skip_bodies = false);
 } // namespace ipa::air

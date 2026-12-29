@@ -2,8 +2,13 @@
 #include <stdint.h>
 #include <stddef.h>
 
+// Optional ABI 31 attach reply (uint64_t, zero on older hosts).
+#define IPAShimWideColor UINT64_C(1)
+enum { IPAMetalPresentLinear = 1, IPAMetalPresentP3 = 2 };
+
 // Process-local handles. The bridge copies plain data across the guest boundary.
 enum IPAMetalOp {
+    // DeviceName(name, capacity, optional uint32_t* for AIR patch support) -> registry ID
     IPAMetalDeviceName = 16, IPAMetalNewQueue, IPAMetalNewTexture, IPAMetalRelease,
     IPAMetalCommit, IPAMetalReadPixels, IPAMetalNewLayer, IPAMetalPresent,
     IPAMetalCreateTexture, IPAMetalWriteRegion, IPAMetalReadRegionBytes,
@@ -14,12 +19,12 @@ enum IPAMetalOp {
     IPAMetalPrepareCompute, IPAMetalComputeWidth,
     // (length, address of the contents pointer) -> buffer the GPU reads in place, or 0
     IPAMetalNewMappedBuffer, IPAMetalMaxBufferLength,
-    // Precompiled libraries: (bytes, length) -> library or 0, (library, C string) ->
+    // Precompiled libraries: (bytes, length) -> library or 0, (library, C string, optional uint32_t[2] for patch type and count) ->
     // MTLFunctionType << 32 | index + 1 or 0, (library, index, buffer or 0) -> length, IPAMetalTranslation -> function or 0
     IPAMetalOpenLibrary, IPAMetalFindFunction, IPAMetalFunctionName, IPAMetalTranslateFunction,
     IPAMetalNewTextureView, // (texture, IPAMetalTextureView) -> texture
     IPAMetalOpenLibraryFile, // readable guest file descriptor
-    IPAMetalAdapterMemorySize, // (0: shared system memory, 1: dedicated video memory) -> bytes
+    IPAMetalAdapterMemorySize, // (0: shared system memory, 1: dedicated video memory, 2: this process's resources) -> bytes
     IPAMetalOverlayTexture, // snapshot an ordinary full-frame overlay texture on the GPU
     IPAMetalStitchLibrary, // (UTF-8 graph JSON, length) -> copied, owned library
     IPAMetalAttachSurface, // (texture, guest pixels, row stride); shares storage with matching aliases
@@ -28,8 +33,36 @@ enum IPAMetalOp {
     IPAMetalArgumentLayout, // IPAMetalArgumentQuery -> 1, or 0 when the buffer index is no argument buffer
     IPAMetalFunctionArguments, // IPAMetalArgumentsRequest -> JSON length
     IPAMetalFunctionConstants, // IPAMetalArgumentsRequest -> JSON length of the function constants
-    IPAMetalLastOp = IPAMetalFunctionConstants
+    // ABI 17: (heap, offset, IPAMetalPlacedResource) -> buffer or texture
+    // placed in a placement heap, 0 when the GPU is out of memory
+    IPAMetalPlaceResource,
+    // ABI 17: (library, function index) -> MTLDataType of the function's
+    // result (None for void, Struct for a structure)
+    IPAMetalFunctionReturnType,
+    // ABI 17: IPAMetalArgumentsRequest of a visible function -> length of the
+    // JSON of its !air.stitching_info arguments (metal_air.cpp)
+    IPAMetalFunctionStitchingArguments,
+    // (texture, private buffer, uint64_t[2] {offset, bytesPerRow}): the texture's
+    // texels are the buffer's bytes (MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:)
+    IPAMetalLinkBufferTexture,
+    IPAMetalAttachXRSurface, // (texture, IPAMetalXRSurface*, sizeof(IPAMetalXRSurface))
+    IPAMetalStageAttributes, // IPAMetalArgumentsRequest -> JSON length of the vertex or stage input attributes
+    // Only after IPAShimWideColor: (0,0,0) queries GPU support.
+    // (drawable texture, color flags, 0) records its space at acquisition.
+    IPAMetalWideDrawable,
+    IPAMetalLastOp = IPAMetalWideDrawable
 };
+typedef struct {
+    uint64_t color, color_row, alpha, alpha_row;
+} IPAMetalXRSurface;
+// ABI 20: IPAMetalCreateTexture can carry the two planes of a 420f/v
+// IOSurface in arguments 1 and 2 (pointer and size). Both are guest VAs.
+// ABI 22: matrix is the MTLTextureColorSpaceConversionMatrix that the texture
+// unit applies to a sample (YCBCR8_420_2P), 0 for the components as they are
+// (RGB8_420_2P).
+typedef struct {
+    uint64_t luma, luma_row, chroma, chroma_row, matrix;
+} IPAMetal420Surface;
 // Set in the ticket of IPAMetalSchedule: GPU writes to shared buffers become
 // visible to the CPU, and to later command buffers, in IPAMetalComplete.
 // IPAMetalComplete(ticket, address of two doubles) stores the GPU start and end time in CACurrentMediaTime() seconds.
@@ -66,8 +99,11 @@ typedef struct {
     float crop[4];
     // ABI 16. Mode 1 applies three RGB rows to premultiplied RGBA, leaving
     // alpha unchanged. Each row's fourth value is the alpha-scaled bias.
+    // Mode 2 applies them to the unpremultiplied color, makes alpha
+    // curve[0]*alpha + curve[1] (there is no luminance curve in either mode)
+    // and premultiplies by that.
     float color_matrix[12];
-    uint32_t color_matrix_mode; // 0: legacy colors, 1: alpha-preserving matrix
+    uint32_t color_matrix_mode; // 0: legacy colors, 1: alpha-preserving matrix, 2: alpha-changing matrix
     uint32_t reserved;
 } IPAFilteredOverlayLayer;
 
@@ -89,6 +125,12 @@ typedef struct {
     uint32_t type, format, width, height, depth, levels, array_length, samples, usage;
     uint32_t swizzle; // MTLTextureSwizzle of each channel in a byte, red lowest, XOR 0x05040302
 } IPAMetalTextureDescriptor;
+// IPAMetalPlaceResource (ABI 17): a buffer when length is not zero (contents:
+// its shared storage, 0 for private), otherwise a texture.
+typedef struct {
+    uint64_t length, contents;
+    IPAMetalTextureDescriptor texture;
+} IPAMetalPlacedResource;
 typedef struct {
     IPAMetalTextureDescriptor info;
     uint32_t level, slice, plane; // in the parent
@@ -103,7 +145,29 @@ typedef struct { uint64_t size, align; } IPAMetalAllocation;
 typedef struct {
     uint64_t source, source_length, options, options_length, result, result_capacity;
 } IPAMetalLibraryRequest;
+// ABI 24: an attribute of the pipeline's vertex descriptor that no input
+// assembler format of D3D12 reads; the translated vertex function gets it from
+// the vertex buffer itself. The layout fields are those of buffer `slot`.
+typedef struct { uint32_t location, format, slot, offset, stride, step, rate; } IPAMetalFetchedAttribute;
+// MTLVertexFormat with three lanes of 8 or 16 bits, Int1010102Normalized and
+// FloatRGB9E5. And 43 and 44, UInt_VertexID and UInt_InstanceID (names of 21D61
+// Metal at 0x1de416550, both of 4 bytes): the system's OpenGL ES renderer
+// writes the vertices of a draw that needs it to a buffer of its own, with
+// their numbers beside them (AppleMetalGLRenderer
+// buildPrimitiveBufferVertexArrayDescriptor, 0x21f194c58 and 0x21f194ca4).
+// The function's [[vertex_id]] and [[instance_id]] are then those numbers.
+static inline int ipa_fetched_vertex_format(uint32_t f) {
+    return (f <= 26 && f % 3 == 2) || f == 40 || f == 43 || f == 44 || f == 55;
+}
+// The formats of whole numbers. The system's OpenGL ES renderer gives them to
+// floating-point attributes for data that is not normalized (21D61
+// AppleMetalGLRenderer 0x21f18cc1c) and leaves the conversion to the GPU's
+// driver; the input assembler of D3D12 has none, so these are fetched too.
+static inline int ipa_whole_vertex_format(uint32_t f) {
+    return (f >= 1 && f <= 6) || (f >= 13 && f <= 18) || (f >= 32 && f <= 39) || f == 45 || f == 46 || f == 49 || f == 50;
+}
 typedef struct {
+    // For a post-tessellation vertex, vertex points to IPAMetalTessellation.
     uint64_t library, index, vertex; // vertex: the translated vertex function in front of a fragment function
     uint32_t threadgroup[3], partial;
     uint64_t error, error_capacity;  // text for a link error, when 0 is returned
@@ -119,12 +183,19 @@ typedef struct {
     // Fragment: the pipeline's rasterSampleCount. Framebuffer fetch reads the
     // current sample of a multisample attachment.
     uint32_t samples;
+    // Kernel: bit n when the sampler bound at index n takes coordinates in
+    // texels (MTLSamplerDescriptor normalizedCoordinates NO).
+    uint32_t pixel_samplers;
+    uint64_t fetched, fetched_count; // vertex: IPAMetalFetchedAttribute, in order of location
 } IPAMetalTranslation;
 enum IPAMetalHeapMetricKind { IPAMetalHeapSize, IPAMetalHeapUsed, IPAMetalHeapLargest };
 
 typedef struct {
     uint32_t min_filter, mag_filter, mip_filter, anisotropy, address[3], border, compare;
     float lod_min, lod_max;
+    // normalizedCoordinates NO: coordinates in texels of level 0. The D3D12
+    // sampler is the same; the shader normalizes (IPAMetalTranslation.pixel_samplers).
+    uint32_t pixel_coordinates;
 } IPAMetalSamplerInfo;
 typedef struct {
     uint32_t stencil_fail, depth_fail, pass, compare, read_mask, write_mask;
@@ -140,6 +211,10 @@ typedef struct {
 typedef struct { uint32_t format, offset, slot; } IPAMetalAttribute;
 typedef struct { uint32_t stride, step, rate; } IPAMetalVertexLayout;
 typedef struct {
+    uint32_t type, points; // MTLPatchType, UINT32_MAX if the point count is supplied at draw time
+    uint32_t partition, maximum, winding, step, index_type, scale_enabled, format;
+} IPAMetalTessellation;
+typedef struct {
     uint64_t vertex, fragment;
     IPAMetalColorTarget colors[8];
     IPAMetalAttribute attributes[31];
@@ -148,6 +223,7 @@ typedef struct {
     uint32_t gl_clip; // SPI openGLModeEnabled: clip space z in [-w, w]
     uint32_t clip_distances; // SPI clipDistanceEnableMask (0xff for a new descriptor)
     uint32_t depth_stencil_write_disabled; // SPI: the pipeline writes neither depth nor stencil
+    IPAMetalTessellation tessellation;
 } IPAMetalPipelineInfo;
 
 typedef struct {
@@ -184,6 +260,7 @@ typedef struct {
 typedef struct {
     uint64_t library, index;
     uint64_t result, result_capacity; // written only when the JSON fits
+    uint64_t constants, constants_size; // IPAMetalStageAttributes: the values of the function (IPAMetalTranslation.constants)
 } IPAMetalArgumentsRequest;
 typedef struct {
     IPAMetalBufferBinding buffers[31];
@@ -198,7 +275,7 @@ typedef struct {
 typedef struct {
     uint64_t pipeline, color[8], depth_texture, depth_state, index_buffer, index_offset;
     IPAMetalStageBindings stages[2];
-    uint32_t primitive, first, count, instances, base_instance, index_type, cull, winding, stencil_ref;
+    uint32_t primitive, first, count, instances, base_instance, index_type, cull, winding, stencil_ref, stencil_back;
     int32_t base_vertex;
     double viewport[6];
     uint32_t scissor[4];
@@ -213,7 +290,19 @@ typedef struct {
     // the winding, [[position]].y, dfdy and point coordinates back.
     uint32_t y_invert;
     uint64_t indirect_buffer, indirect_offset; // MTLDraw(Indexed)PrimitivesIndirectArguments
+    uint32_t pass; // a number of the render pass, not 0 (IPAMetalKeepContents)
+    uint64_t raster_array; // optional IPAMetalRasterArray, retained with this draw
+    // ABI 29: a patch draw uses first/count for patches and index_buffer for control points.
+    uint32_t patch_draw, points, factor_stride;
+    float factor_scale;
+    IPAMetalBufferBinding factors, patch_indices;
 } IPAMetalDraw;
+enum { IPAMetalMaxViewports = 16 };
+typedef struct {
+    uint32_t count;
+    double viewport[IPAMetalMaxViewports][6];
+    uint32_t scissor[IPAMetalMaxViewports][4];
+} IPAMetalRasterArray;
 typedef struct {
     uint64_t source, destination;
     uint32_t source_level, source_slice, destination_level, destination_slice, from[3], to[3], size[3];
@@ -227,7 +316,18 @@ enum IPAMetalCommandKind { IPAMetalClearColor = 1, IPAMetalCopyBuffer, IPAMetalF
     IPAMetalBeginVisibility, IPAMetalEndVisibility,
     // The depth plane of one whole subresource (image_copy source and
     // destination with their level and slice; ABI 10).
-    IPAMetalCopyDepthPlane };
+    IPAMetalCopyDepthPlane,
+    // At the start of render pass `source_level` (IPAMetalDraw.pass), whose
+    // draws may sample image_copy.source while they draw into `destination`,
+    // a colour attachment over the same storage. A tile based GPU keeps the
+    // drawing in tile memory until the pass ends, so those samples see what
+    // the texture held before the pass, also before its clear.
+    IPAMetalKeepContents,
+    // Resolves the depth or stencil plane of a multisample attachment into a
+    // level and slice of `destination` (ABI 25). image_copy.from holds the depth
+    // filter (MTLMultisampleDepthResolveFilter), the stencil filter
+    // (MTLMultisampleStencilResolveFilter) and whether it is the stencil plane.
+    IPAMetalResolveDepth };
 typedef struct {
     uint64_t kind;
     union { IPAMetalClear clear; IPAMetalBufferCopy copy; };

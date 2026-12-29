@@ -1,0 +1,34 @@
+[
+  {
+    "name": "Owned counter",
+    "bundle_id": "org.example.owned.counter",
+    "version": "1.0",
+    "fingerprint": {
+      "input_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    }
+  },
+  {
+    "name": "Owned colors",
+    "bundle_id": "org.example.owned.colors",
+    "version": "2.0",
+    "fingerprint": {
+      "input_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  },
+  {
+    "name": "Owned controls",
+    "bundle_id": "org.example.owned.controls",
+    "version": "3.0",
+    "fingerprint": {
+      "input_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  },
+  {
+    "name": "Owned clock",
+    "bundle_id": "org.example.owned.clock",
+    "version": "4.0",
+    "fingerprint": {
+      "input_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+    }
+  }
+]

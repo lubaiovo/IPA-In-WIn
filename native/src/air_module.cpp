@@ -198,12 +198,12 @@ std::string characters(const std::vector<uint64_t>& ops, size_t first) {
 class Reader {
 public:
     explicit Reader(std::span<const uint8_t> bytes) : in_(bytes) {}
-    Module run() {
+    Module run(bool skip_bodies) {
         for (;;) {
             const auto entry = in_.next();
             if (entry == Stream::End) break;
             if (entry == Stream::RecordEntry) fail("record outside a block");
-            if (in_.block == 8) module();
+            if (in_.block == 8) module(skip_bodies);
             else if (in_.block == 23) strings();
             else if (in_.block == 0) in_.read_block_info();
             else in_.skip();
@@ -237,14 +237,14 @@ private:
             if (in_.record.code == 1) strtab_.append(reinterpret_cast<const char*>(in_.record.blob.data()), in_.record.blob.size());
         }
     }
-    void module() {
+    void module(bool skip_bodies) {
         in_.enter();
         for (Stream::Entry entry; (entry = in_.next()) != Stream::End;) {
             if (entry == Stream::SubBlock) {
                 switch (in_.block) {
                 case 0: in_.read_block_info(); break;
                 case 11: constants(m.values); break;
-                case 12: body(); break;
+                case 12: if (skip_bodies) in_.skip(); else body(); break;
                 case 14: symbols(); break;
                 case 15: metadata(); break;
                 case 17: types(); break;
@@ -458,6 +458,13 @@ private:
         if (id >= value_types_.size()) fail("value used before its definition");
         return value_types_[id];
     }
+    // The older store and atomicrmw records give no type for the value, not
+    // even for a forward reference: it is the type the pointer points to
+    // (LLVM BitcodeReader, FUNC_CODE_INST_STORE_OLD and ATOMICRMW_OLD).
+    uint32_t pointee(uint32_t pointer, uint32_t value) const {
+        const auto& t = m.types.at(pointer);
+        return t.kind == Type::Pointer && t.element != kNone ? t.element : type_of(value);
+    }
     // Operands are stored relative to the next value id. A forward reference
     // is followed by its type.
     uint32_t operand(const Record& r, size_t& at, uint32_t* operand_type = nullptr) {
@@ -521,7 +528,7 @@ private:
 
     bool instruction(const Record& r, Instruction& i) {
         size_t at = 0;
-        uint32_t t = kNone;
+        uint32_t t = kNone, pointer = kNone;
         switch (r.code) {
         case 2: // BINOP: lhs, rhs, opcode, flags
             i.op = Op::Binary;
@@ -612,12 +619,15 @@ private:
             return true;
         case 12: { // SWITCH: type, condition, default, (value, block)
             i.op = Op::Switch;
+            if (r.ops.size() < 3 || r.ops.size() % 2 == 0) fail("malformed switch");
             if (r.at(0) >> 16 == 0x4b5) fail("old switch form");
             i.type = kNone;
             i.code = type(r.at(at++));
             i.args.push_back(plain(r, at));
+            if (r.at(at) > UINT32_MAX) fail("switch default block");
             i.extra.push_back(uint32_t(r.at(at++)));
-            for (; at + 1 < r.ops.size(); at += 2) {
+            for (; at < r.ops.size(); at += 2) {
+                if (r.ops[at] > UINT32_MAX || r.ops[at + 1] > UINT32_MAX) fail("switch case");
                 i.args.push_back(uint32_t(r.ops[at]));
                 i.extra.push_back(uint32_t(r.ops[at + 1]));
             }
@@ -651,13 +661,15 @@ private:
             if (r.ops.size() - at == (r.code == 20 ? 3u : 5u)) i.type = type(r.at(at++));
             else i.type = m.types[t].element;
             if (i.type == kNone) fail("load type");
+            if (r.code == 41 && m.types.at(i.type).bits == 64) fail("64-bit atomic load is not supported");
             i.extra.push_back(uint32_t(r.at(at))); // log2(alignment) + 1
             return true;
         case 24: case 44: case 45: // STORE_OLD, STORE, STOREATOMIC: pointer, value, alignment, volatile
             i.op = Op::Store;
-            i.args.push_back(operand(r, at));
-            if (r.code == 24) { i.args.push_back(plain(r, at)); t = type_of(i.args.back()); }
+            i.args.push_back(operand(r, at, &pointer));
+            if (r.code == 24) { i.args.push_back(plain(r, at)); t = pointee(pointer, i.args.back()); }
             else i.args.push_back(operand(r, at, &t));
+            if (r.code == 45 && m.types.at(t).bits == 64) fail("64-bit atomic store is not supported");
             i.code = t;
             i.extra.push_back(uint32_t(r.at(at)));
             return true;
@@ -705,11 +717,14 @@ private:
             i.type = t;
             return true;
         case 36: i.op = Op::Fence; return true;
+        case 37: case 46: fail("atomic compare-exchange (including 64-bit) is not supported");
+        case 42: fail("legacy atomic store (including 64-bit) is not supported");
         case 38: case 59: // ATOMICRMW: pointer, value, operation, volatile, ordering, scope
             i.op = Op::AtomicRmw;
-            i.args.push_back(operand(r, at));
+            i.args.push_back(operand(r, at, &pointer));
             if (r.code == 59) i.args.push_back(operand(r, at, &t));
-            else { i.args.push_back(plain(r, at)); t = type_of(i.args.back()); }
+            else { i.args.push_back(plain(r, at)); t = pointee(pointer, i.args.back()); }
+            if (m.types.at(t).bits == 64) fail("64-bit atomicrmw is not supported");
             i.code = uint32_t(r.at(at));
             i.type = t;
             return true;
@@ -819,7 +834,7 @@ uint32_t Module::pointer_type(uint32_t space, uint32_t element) {
     return uint32_t(types.size() - 1);
 }
 
-Module parse_module(std::span<const uint8_t> bytes) {
+Module parse_module(std::span<const uint8_t> bytes, bool skip_bodies) {
     // Optional wrapper: magic, version, offset, size, CPU type.
     if (bytes.size() >= 20) {
         const auto word = [&](size_t at) {
@@ -831,6 +846,6 @@ Module parse_module(std::span<const uint8_t> bytes) {
             bytes = bytes.subspan(offset, length);
         }
     }
-    return Reader(bytes).run();
+    return Reader(bytes).run(skip_bodies);
 }
 } // namespace ipa::air

@@ -20,6 +20,7 @@ struct NecpDescriptor {
         std::vector<uint8_t> parameters;
         std::vector<uint8_t> online_result;
         bool unread = true;
+        bool routed = false; // online_result is evaluated against the attached ifnets
     };
     // A flow registration. It has a result once a socket of it is connected.
     struct Flow {
@@ -60,5 +61,9 @@ struct NecpSocketFlow {
     ~NecpSocketFlow() { if (auto o = owner.lock()) o->detach_socket(socket); }
 };
 struct NecpReadSource { std::shared_ptr<NecpDescriptor> file; };
-std::vector<uint8_t> necp_online_result(const NecpDescriptor::Id&, const std::vector<uint8_t>&, std::string& unsupported);
+std::vector<uint8_t> necp_online_result(const NecpDescriptor::Id&, const std::vector<uint8_t>&, bool network, std::string& unsupported);
+// NECP_CLIENT_PARAMETER_BOUND_INTERFACE: the index of the interface, 0 without one.
+uint32_t necp_bound_interface(const std::vector<uint8_t>& parameters, bool network);
+// The sockaddr that the client binds to; empty without one and for the wildcard.
+std::vector<uint8_t> necp_local_address(const std::vector<uint8_t>& parameters);
 }

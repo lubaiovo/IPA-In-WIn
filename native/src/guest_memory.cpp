@@ -1,5 +1,6 @@
 #include "guest_memory.h"
 #include "file_page.h"
+#include "layout.h"
 #include <atomic>
 #include <chrono>
 
@@ -11,7 +12,9 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <psapi.h>
 #else
@@ -32,6 +35,16 @@ std::set<GuestMemory*> live_memories;
 std::mutex purgeable_registry_mutex;
 std::vector<std::weak_ptr<PurgeableObject>> live_purgeable_objects;
 std::map<const void*, std::weak_ptr<SharedAnonymousObject>> live_anonymous_objects;
+
+// Objects leave these lists when somebody counts their pages, or here: a weak
+// pointer keeps the memory of a dead object, and Apps make thousands of them.
+void remember_purgeable(std::vector<std::weak_ptr<PurgeableObject>>& list, const std::shared_ptr<PurgeableObject>& object) {
+    if (list.size() == list.capacity()) {
+        std::erase_if(list, [](const auto& weak) { return weak.expired(); });
+        list.reserve(std::max<size_t>(64, list.size() * 2));
+    }
+    list.push_back(object);
+}
 
 std::shared_ptr<SharedAnonymousObject> anonymous_object_for(const std::shared_ptr<void>& section) {
     std::lock_guard registry(purgeable_registry_mutex);
@@ -169,11 +182,14 @@ bool host_ranges(uint8_t* base, uint64_t addr, uint64_t size, Operation operatio
     }
     return true;
 }
-bool isolate_placeholder(uint8_t* address) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (!VirtualQuery(address, &info, sizeof info) || info.State != MEM_RESERVE) return false;
+bool isolate_placeholder(uint8_t* address, const MEMORY_BASIC_INFORMATION& info) {
+    if (info.State != MEM_RESERVE) return false;
     if (info.AllocationBase == address && info.RegionSize == GuestMemory::kPage) return true;
     return VirtualFree(address, GuestMemory::kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != FALSE;
+}
+bool isolate_placeholder(uint8_t* address) {
+    MEMORY_BASIC_INFORMATION info{};
+    return VirtualQuery(address, &info, sizeof info) && isolate_placeholder(address, info);
 }
 // Turns exactly this range of placeholders into one: splits at both ends, then
 // joins the pieces earlier mappings left behind.
@@ -208,13 +224,209 @@ int posix_prot(int prot) {
 
 }  // namespace
 
+bool GuestMemory::accepts_file_view(uint64_t addr, uint64_t size) {
+    // Where the host maps single 16 KiB views (page_views above).
+    const auto inside = [&](uint64_t start, uint64_t end) { return addr >= start && addr < end && size <= end - addr; };
+    return size && (inside(layout::kMainImage, kCacheBase) || inside(kCacheEnd, kFileViewEnd));
+}
+
+#ifdef _WIN32
+constexpr uint64_t kHighestSpace = 0x700000000000; // the libraries of Windows are at 0x7ff...
+#endif
+
+// Of the range, what Windows has committed.
+static uint64_t committed_bytes(const uint8_t* at, uint64_t size) {
+    uint64_t sum = 0;
+#ifdef _WIN32
+    for (const uint8_t* const end = at + size; at < end;) {
+        MEMORY_BASIC_INFORMATION part{};
+        if (!VirtualQuery(at, &part, sizeof part) || !part.RegionSize) break;
+        const auto* next = std::min(end, static_cast<const uint8_t*>(part.BaseAddress) + part.RegionSize);
+        if (part.State == MEM_COMMIT) sum += uint64_t(next - at);
+        at = next;
+    }
+#else
+    (void)at; (void)size;
+#endif
+    return sum;
+}
+
+static Region::Counted::Kind usage_kind(const Region& r) {
+    if (r.tag.starts_with("dyld-cache") || r.tag.starts_with("commpage")) return Region::Counted::skipped;
+    if (r.commit_chunk) return Region::Counted::chunked; // only the pieces that were ever touched
+    if (r.sparse && !r.file_source) return Region::Counted::marked;
+    const bool file = r.file_eof || r.tag.starts_with("mmap:/") || r.tag.starts_with("exec:") || r.tag.starts_with("dyld-pager:");
+    return file ? Region::Counted::external : Region::Counted::internal;
+}
+
+void RegionMap::add(uint64_t start, const Region& region) {
+    auto& counted = const_cast<Region::Counted&>(region.counted);
+    counted.kind = usage_kind(region);
+    counted.size = region.size;
+    try {
+        if ((counted.shared = region.anonymous_object.get())) shared.emplace(counted.shared, start);
+        if ((counted.purgeable = region.purgeable_object != nullptr)) purgeable.insert(start);
+        if (counted.kind == Region::Counted::marked) marked.insert(start);
+    } catch (...) {
+        if (counted.shared) shared.erase({counted.shared, start});
+        if (counted.purgeable) purgeable.erase(start);
+        throw;
+    }
+    if (counted.kind == Region::Counted::skipped) return;
+    ++sums.regions;
+    sums.virtual_size += counted.size;
+    if (counted.kind == Region::Counted::internal) sums.internal += counted.size;
+    else if (counted.kind == Region::Counted::external) sums.external += counted.size;
+    else if (counted.kind == Region::Counted::chunked) committed += counted.committed = known_ ? *known_ : committed_bytes(base + start, counted.size);
+}
+
+void RegionMap::remove(uint64_t start, const Region& region) {
+    auto& counted = const_cast<Region::Counted&>(region.counted);
+    if (counted.shared) shared.erase({counted.shared, start});
+    if (counted.purgeable) purgeable.erase(start);
+    if (counted.kind > Region::Counted::skipped) {
+        --sums.regions;
+        sums.virtual_size -= counted.size;
+    }
+    if (counted.kind == Region::Counted::internal) sums.internal -= counted.size;
+    else if (counted.kind == Region::Counted::external) sums.external -= counted.size;
+    else if (counted.kind == Region::Counted::marked) marked.erase(start);
+    else if (counted.kind == Region::Counted::chunked) committed -= counted.committed;
+    counted.kind = Region::Counted::none;
+    counted.shared = nullptr;
+    counted.purgeable = false;
+    counted.size = counted.committed = 0;
+}
+
+std::pair<RegionMap::Map::iterator, bool> RegionMap::emplace(uint64_t start, Region region) {
+    const auto result = map_.emplace(start, std::move(region));
+    if (result.second) {
+        try { add(start, result.first->second); }
+        catch (...) { map_.erase(result.first); throw; }
+    }
+    return result;
+}
+
+RegionMap::Map::iterator RegionMap::erase(Map::iterator it) {
+    remove(it->first, it->second);
+    return map_.erase(it);
+}
+
+void RegionMap::merge(RegionMap& others) {
+    // Stage the index nodes with the entries, before detaching old views.
+    // All four transfers use existing nodes and cannot run out of memory.
+    for (const auto& [start, _] : others)
+        if (map_.contains(start)) throw std::logic_error("two map entries at one address");
+    map_.merge(others.map_);
+    marked.merge(others.marked);
+    shared.merge(others.shared);
+    purgeable.merge(others.purgeable);
+    sums.regions += others.sums.regions;
+    sums.virtual_size += others.sums.virtual_size;
+    sums.internal += others.sums.internal;
+    sums.external += others.sums.external;
+    committed += others.committed.exchange(0);
+    others.sums = {};
+}
+
+void RegionMap::clear() {
+    map_.clear();
+    marked.clear();
+    shared.clear();
+    purgeable.clear();
+    sums = {};
+    committed = 0;
+}
+
+void RegionMap::recount(Region& region) {
+    auto& counted = region.counted;
+    if (counted.kind == usage_kind(region) && counted.shared == region.anonymous_object.get() &&
+        counted.purgeable == bool(region.purgeable_object)) {
+        // A split changes only the length. Keep existing index nodes.
+        if (counted.kind != Region::Counted::skipped) sums.virtual_size += region.size - counted.size;
+        if (counted.kind == Region::Counted::internal) sums.internal += region.size - counted.size;
+        if (counted.kind == Region::Counted::external) sums.external += region.size - counted.size;
+        counted.size = region.size;
+        if (counted.kind == Region::Counted::chunked) {
+            committed -= counted.committed;
+            committed += counted.committed = known_ ? *known_ : committed_bytes(base + region.start, counted.size);
+        }
+        return;
+    }
+    remove(region.start, region);
+    add(region.start, region);
+}
+
+void RegionMap::split(Region& left, uint64_t address) {
+    Region right = left;
+    right.start = address;
+    right.size -= address - left.start;
+    // Of a large private allocation the shorter part is counted, and the rest is in the other.
+    const uint64_t whole = left.counted.committed, first = address - left.start;
+    const bool left_is_shorter = first < right.size;
+    uint64_t shorter = 0;
+    if (left.counted.kind == Region::Counted::chunked && whole)
+        shorter = left_is_shorter ? committed_bytes(base + left.start, first) : committed_bytes(base + address, right.size);
+    const uint64_t of_left = left_is_shorter ? shorter : whole - shorter;
+    const auto result = map_.emplace(address, std::move(right));
+    known_ = whole - of_left;
+    try { add(address, result.first->second); }
+    catch (...) { known_.reset(); map_.erase(result.first); throw; }
+    known_ = of_left;
+    left.size = first;
+    recount(left);
+    known_.reset();
+}
+
+// A host operation may change a prefix before failing. Only the surviving
+// chunked entries need repair, and their index membership is unchanged.
+void RegionMap::refresh_committed(uint64_t start, uint64_t size) {
+    auto it = map_.upper_bound(start);
+    if (it != map_.begin()) --it;
+    for (; it != map_.end() && it->first < start + size; ++it) {
+        auto& counted = it->second.counted;
+        if (counted.kind != Region::Counted::chunked || it->first + counted.size <= start) continue;
+        const auto bytes = committed_bytes(base + it->first, counted.size);
+        committed -= counted.committed;
+        committed += counted.committed = bytes;
+    }
+}
+
+void RegionMap::add_committed(const Region& region, uint64_t bytes) const {
+    region.counted.committed += bytes;
+    committed += bytes;
+}
+
 GuestMemory::GuestMemory() {
 #ifdef _WIN32
-    base_ = static_cast<uint8_t*>(VirtualAlloc2(GetCurrentProcess(), nullptr, kAddressLimit,
-        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+    // Far above the place where Windows looks for room on its own, which begins at the bottom. After each new reservation it
+    // looks from the start again, for the next thread's stack: past the reservations of all tasks that took it 30 to 90 ms,
+    // and every other thread of this process that needed memory waited meanwhile.
+    // The space and a guard on either side (kGuard) are reserved as one, so that nothing else can be next to it.
+    // Each guard then becomes a placeholder of its own, which nothing replaces.
+    const uint64_t whole = kAddressLimit + 2 * kGuard;
+    const auto take = [&](void* at) {
+        auto* const all = static_cast<uint8_t*>(VirtualAlloc2(GetCurrentProcess(), at, whole,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+        if (!all) return;
+        if (!VirtualFree(all, kGuard, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ||
+            !VirtualFree(all + kGuard + kAddressLimit, kGuard, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            VirtualFree(all, 0, MEM_RELEASE);
+            throw std::runtime_error("cannot split the guards from the guest address space");
+        }
+        base_ = all + kGuard;
+    };
+    const auto release_guards = [&] {
+        VirtualFree(base_ - kGuard, 0, MEM_RELEASE);
+        VirtualFree(base_ + kAddressLimit, 0, MEM_RELEASE);
+    };
+    for (uint64_t at = kHighestSpace; !base_ && at > kHighestSpace - 128 * whole; at -= whole)
+        take(reinterpret_cast<void*>(at - kGuard));
+    if (!base_) take(nullptr);
     if (base_) {
         if (!VirtualFree(ptr(kFileViewBase), kFileViewEnd - kFileViewBase, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ||
             !VirtualFree(ptr(kSectionBase), kSectionEnd - kSectionBase, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            release_guards();
             VirtualFree(base_, 0, MEM_RELEASE);
             throw std::runtime_error("cannot split guest shared-file view reservation");
         }
@@ -224,32 +436,35 @@ GuestMemory::GuestMemory() {
         };
         if (!VirtualFree(ptr(kCacheBase), kCacheEnd - kCacheBase, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ||
             !VirtualFree(ptr(image_base), kCacheBase - image_base, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ||
-            !reserve(0, image_base) || !reserve(kCacheBase, kCacheEnd - kCacheBase) ||
+            !reserve(0, image_base) ||
             !reserve(kSectionEnd, kAddressLimit - kSectionEnd)) {
             for (auto start : {uint64_t(0), image_base, kCacheBase, kCacheEnd, kFileViewBase, kFileViewEnd, kSectionBase, kSectionEnd})
                 VirtualFree(ptr(start), 0, MEM_RELEASE);
+            release_guards();
             throw std::runtime_error("cannot reserve guest private memory on either side of shared-file views");
         }
     }
 #else
-    void* p = mmap(nullptr, kAddressLimit, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    base_ = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+    void* p = mmap(nullptr, kAddressLimit + 2 * kGuard, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    base_ = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p) + kGuard;
 #endif
     if (!base_) throw std::runtime_error("cannot reserve guest address space");
+    regions_.base = base_;
 #ifdef _WIN32
-    // Zero and free of charge until used.
-    resident_ = static_cast<std::atomic<uint64_t>*>(VirtualAlloc(nullptr, kAddressLimit / kPage / 8, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    if (!resident_) throw std::runtime_error("cannot allocate the table of resident pages");
+    resident_ = std::make_unique<std::atomic<std::atomic<uint64_t>*>[]>(size_t(kAddressLimit / kPage / 64 / kResidentWords));
 #endif
     std::lock_guard lifetime(memory_lifetime_mutex);
     live_memories.insert(this);
 }
 
-GuestMemory::~GuestMemory() {
+GuestMemory::~GuestMemory() { release(); }
+
+void GuestMemory::release() {
     closing_ = true;
     if (cache_refresh_task_.valid()) cache_refresh_task_.wait();
     std::lock_guard lifetime(memory_lifetime_mutex);
     std::unique_lock lock(mutex_);
+    if (!base_) return;
     live_memories.erase(this);
     for (const auto& [address, entry] : file_view_pages_)
         if (entry->attached.load(std::memory_order_relaxed))
@@ -257,7 +472,8 @@ GuestMemory::~GuestMemory() {
     for (const auto& [start, region] : regions_) observe_anonymous_pages(start, region.size);
     for (const auto& [page, _] : wire_depth_) account_purgeable_wire(page, false);
 #ifdef _WIN32
-    VirtualFree(resident_, 0, MEM_RELEASE);
+    code_pages_.close();
+    for (uint64_t i = 0; i < kAddressLimit / kPage / 64 / kResidentWords; ++i) delete[] resident_[i].load();
     // Split placeholders, private pages and section views are each released
     // once, even when different protections split a Windows allocation.
     for (auto [begin, end] : {std::pair(kSectionBase, kSectionEnd), std::pair(image_base, kSectionBase)})
@@ -273,9 +489,26 @@ GuestMemory::~GuestMemory() {
         }
     VirtualFree(ptr(kSectionEnd), 0, MEM_RELEASE);
     VirtualFree(base_, 0, MEM_RELEASE);
+    VirtualFree(base_ - kGuard, 0, MEM_RELEASE);
+    VirtualFree(base_ + kAddressLimit, 0, MEM_RELEASE);
+    resident_.reset();
+    section_pages_.clear();
+    shared_pages_.clear();
+    cache_file_backings_.clear();
 #else
-    munmap(base_, kAddressLimit);
+    munmap(base_ - kGuard, kAddressLimit + 2 * kGuard);
 #endif
+    base_ = nullptr;
+    regions_.clear();
+    file_pages_.clear();
+    file_view_pages_.clear();
+    wire_depth_.clear();
+    // A finished service's Process survives for the shutdown report.
+    // Assigning {} selects initializer_list assignment and keeps capacity,
+    // including the 512 KiB free-space index of each defunct address space.
+    decltype(owned_purgeable_objects_){}.swap(owned_purgeable_objects_);
+    decltype(device_pages_){}.swap(device_pages_);
+    decltype(gaps_){}.swap(gaps_);
 }
 
 void report_host_memory(uint64_t wanted, unsigned long error) {
@@ -309,7 +542,7 @@ bool GuestMemory::host_commit(uint64_t addr, uint64_t size, int prot, bool fresh
         uint64_t n = size - committed;
         for (auto boundary : {image_base, kCacheBase, kCacheEnd, kFileViewEnd, kSectionBase, kSectionEnd})
             if (a < boundary) n = std::min(n, boundary - a);
-        if (page_views(a)) ok = commit_private(ptr(a), n, win_prot(prot));
+        if (page_views(a) || (a >= kCacheBase && a < kCacheEnd)) ok = commit_private(ptr(a), n, win_prot(prot));
         else ok = host_ranges(base_, a, n, [&](uint64_t part, uint64_t bytes, bool) {
             return VirtualAlloc(ptr(part), bytes, MEM_COMMIT, win_prot(prot)) != nullptr;
         });
@@ -317,6 +550,7 @@ bool GuestMemory::host_commit(uint64_t addr, uint64_t size, int prot, bool fresh
     }
     if (!ok) report_host_memory(size, GetLastError());
     if (!ok && fresh && committed) host_decommit(addr, committed);
+    if (!ok && !fresh) regions_.refresh_committed(addr, size);
 #else
     file_pages_.erase(file_pages_.lower_bound(addr), file_pages_.lower_bound(addr + size));
     // MAP_FIXED over our own reservation gives fresh zero pages.
@@ -334,7 +568,16 @@ bool GuestMemory::host_protect(uint64_t addr, uint64_t size, int prot) {
 #ifdef _WIN32
     return host_ranges(base_, addr, size, [&](uint64_t a, uint64_t n, bool) {
         DWORD old;
-        return VirtualProtect(ptr(a), n, win_prot(prot), &old) != FALSE;
+        DWORD protection = win_prot(prot);
+        if ((prot & kProtWrite) && a >= kCacheBase && a < kCacheEnd) {
+            // write_force also passes here. Never make a template writable.
+            const auto after = regions_.upper_bound(a);
+            if (after != regions_.begin()) {
+                const auto& r = std::prev(after)->second;
+                if (r.cache_template && a < r.start + r.size) protection = PAGE_WRITECOPY;
+            }
+        }
+        return VirtualProtect(ptr(a), n, protection, &old) != FALSE;
     });
 #else
     return mprotect(base_ + addr, size, posix_prot(prot)) == 0;
@@ -349,15 +592,16 @@ bool GuestMemory::host_decommit(uint64_t addr, uint64_t size) {
     bool ok = host_ranges(base_, addr, size, [&](uint64_t a, uint64_t n, bool view_area) {
         if (!view_area) {
             if (a >= kCacheBase && a < kCacheEnd) {
-                // A view of a cache file goes as a whole and leaves a reservation.
+                // A cache file view or one private data page leaves its
+                // placeholder, available for later MAP_FIXED or detach.
                 MEMORY_BASIC_INFORMATION info{};
                 if (!VirtualQuery(ptr(a), &info, sizeof info)) return false;
                 if (info.State == MEM_RESERVE) return true;
                 if (info.Type == MEM_MAPPED) {
-                    if (info.AllocationBase != ptr(a) || info.RegionSize != n ||
-                        !UnmapViewOfFile2(GetCurrentProcess(), ptr(a), MEM_PRESERVE_PLACEHOLDER)) return false;
-                    return VirtualAlloc2(GetCurrentProcess(), ptr(a), n, MEM_REPLACE_PLACEHOLDER | MEM_RESERVE, PAGE_NOACCESS, nullptr, 0) == ptr(a);
+                    return info.AllocationBase == ptr(a) && info.RegionSize == n &&
+                           UnmapViewOfFile2(GetCurrentProcess(), ptr(a), MEM_PRESERVE_PLACEHOLDER);
                 }
+                return VirtualFree(ptr(a), n, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != FALSE;
             }
             return VirtualFree(ptr(a), n, MEM_DECOMMIT) != FALSE;
         }
@@ -383,7 +627,10 @@ bool GuestMemory::host_decommit(uint64_t addr, uint64_t size) {
                 file_view_pages_.erase(tracked);
             }
             file_pages_.erase(a);
-            section_pages_.erase(a);
+            if (section != section_pages_.end() && section->first == a) {
+                shared_pages_.erase({section->second.anonymous_object.get(), a});
+                section_pages_.erase(section);
+            }
             return true;
         }
         // Anonymous section views are mapped one guest page at a time.
@@ -402,6 +649,7 @@ bool GuestMemory::host_decommit(uint64_t addr, uint64_t size) {
     void* p = mmap(base_ + addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
     bool ok = p != MAP_FAILED;
 #endif
+    if (!ok) regions_.refresh_committed(addr, size);
     if (ok) {
         for (auto it = wire_depth_.lower_bound(addr); it != wire_depth_.end() && it->first < addr + size; ++it)
             account_purgeable_wire(it->first, false);
@@ -425,33 +673,48 @@ void GuestMemory::observe_anonymous_pages(uint64_t address, uint64_t size) const
     const uint64_t end = address + size;
     auto it = regions_.upper_bound(address);
     if (it != regions_.begin()) --it;
+    constexpr size_t parts = kPage / 4096;
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> hosts;
+    std::vector<uint64_t> offsets;
     for (; it != regions_.end() && it->first < end; ++it) {
         const auto& region = it->second;
         const uint64_t low = std::max(address, region.start), high = std::min(end, region.start + region.size);
         if (low >= high) continue;
-        const auto first_section = section_pages_.lower_bound(low);
-        if (!region.anonymous_object && (first_section == section_pages_.end() || first_section->first >= high)) continue;
-        for (uint64_t at = low; at < high; at += kPage) {
-            auto object = region.anonymous_object;
-            uint64_t offset = at - region.object_origin;
-            if (!object) {
-                const auto section = section_pages_.find(at);
-                if (section == section_pages_.end() || !section->second.anonymous_object) continue;
-                object = section->second.anonymous_object;
-                offset = section->second.offset;
+        const auto observe = [&](SharedAnonymousObject& object, uint64_t from, uint64_t to, uint64_t offset) {
+            std::lock_guard lock(object.mutex);
+            const auto flush = [&] {
+                if (!hosts.empty() && QueryWorkingSetEx(GetCurrentProcess(), hosts.data(), DWORD(hosts.size() * sizeof(hosts[0]))))
+                    for (size_t i = 0; i < hosts.size(); ++i)
+                        if (hosts[i].VirtualAttributes.Valid)
+                            object.observed[offsets[i / parts] / 64] |= uint64_t{1} << (offsets[i / parts] % 64);
+                hosts.clear();
+                offsets.clear();
+            };
+            for (uint64_t at = from; at < to; at += kPage) {
+                const uint64_t page = (offset + at - from) / kPage;
+                const auto word = object.observed.find(page / 64);
+                if (word != object.observed.end() && (word->second >> (page % 64) & 1)) continue; // seen for good
+                if (is_resident(at)) {
+                    object.observed[page / 64] |= uint64_t{1} << (page % 64);
+                    continue;
+                }
+                // Sparse sections install a view only through touch_sparse, which
+                // records the page. Eager read-only views can fault in without a
+                // callback, so query their actual working set before they go away.
+                if (region.sparse) continue;
+                offsets.push_back(page);
+                for (size_t i = 0; i < parts; ++i) hosts.push_back({ptr(at + i * 4096), {}});
+                if (hosts.size() >= 1024) flush();
             }
-            bool seen = is_resident(at);
-            // Sparse sections install a view only through touch_sparse, which
-            // records the page. Eager read-only views can fault in without a
-            // callback, so query their actual working set before they go away.
-            if (!seen && !region.sparse) {
-                PSAPI_WORKING_SET_EX_INFORMATION pages[kPage / 4096]{};
-                for (size_t i = 0; i < kPage / 4096; ++i) pages[i].VirtualAddress = ptr(at + i * 4096);
-                if (QueryWorkingSetEx(GetCurrentProcess(), pages, sizeof pages))
-                    for (const auto& page : pages) seen = seen || page.VirtualAttributes.Valid;
-            }
-            if (seen) observe_anonymous_range(object, offset, kPage);
+            flush();
+        };
+        if (region.anonymous_object) {
+            observe(*region.anonymous_object, low, high, low - region.object_origin);
+            continue;
         }
+        for (auto page = section_pages_.lower_bound(low); page != section_pages_.end() && page->first < high; ++page)
+            if (page->second.anonymous_object)
+                observe(*page->second.anonymous_object, page->first, page->first + kPage, page->second.offset);
     }
 #else
     (void)address; (void)size;
@@ -469,6 +732,7 @@ void GuestMemory::bind_anonymous_object(const std::shared_ptr<SharedAnonymousObj
         }
         region.anonymous_object = object;
         region.aliased = true;
+        regions_.recount(region);
         observe_anonymous_pages(start, region.size);
     }
     for (auto& [at, page] : section_pages_) {
@@ -477,6 +741,8 @@ void GuestMemory::bind_anonymous_object(const std::shared_ptr<SharedAnonymousObj
             std::lock_guard object_lock(object->mutex);
             ++object->wired_offsets[page.offset];
         }
+        shared_pages_.emplace(object.get(), at);
+        if (page.anonymous_object != object) shared_pages_.erase({page.anonymous_object.get(), at});
         page.anonymous_object = object;
         auto region = std::prev(regions_.upper_bound(at));
         region->second.aliased = true;
@@ -492,31 +758,36 @@ bool GuestMemory::map_cache_views(const std::vector<FileView>& views, const std:
     std::unique_lock lock(mutex_);
     const auto existing = regions_.lower_bound(kCacheBase);
     if (existing != regions_.end() && existing->first < kCacheEnd) return false;
-    if (!VirtualFree(ptr(kCacheBase), kCacheEnd - kCacheBase, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return false;
-    bool ok = true;
+    std::map<uint64_t, uint64_t> ranges;
     for (const auto& v : views) {
+        if (v.addr < kCacheBase || v.addr >= kCacheEnd || !v.size || v.size > kCacheEnd - v.addr ||
+            ((v.addr | v.size) & (kPage - 1)) || (bool(v.cache_template) == bool(v.section))) return false;
+        auto next = ranges.lower_bound(v.addr);
+        if ((next != ranges.end() && v.addr + v.size > next->first) ||
+            (next != ranges.begin() && std::prev(next)->second > v.addr)) return false;
+        ranges.emplace_hint(next, v.addr, v.addr + v.size);
+    }
+    for (const auto& v : views) {
+        if (v.cache_template) {
+            Region region{v.addr, v.size, v.prot, tag, v.max_prot};
+            region.cache_template = v.cache_template;
+            region.object_origin = v.addr;
+            region.sparse = true;
+            region.immutable_submap_entry = !(v.max_prot & (kProtWrite | kProtExec));
+            if (!regions_.emplace(v.addr, std::move(region)).second) return false;
+            continue;
+        }
         HANDLE retained = nullptr;
         if (!DuplicateHandle(GetCurrentProcess(), static_cast<HANDLE>(v.section), GetCurrentProcess(),
                              &retained, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
         cache_file_backings_.push_back({v.addr, v.size, v.offset, v.file_id, std::shared_ptr<void>(retained, CloseHandle)});
-        if (v.addr < kCacheBase || v.addr >= kCacheEnd || v.size > kCacheEnd - v.addr || ((v.addr | v.size) & (kPage - 1)) ||
-            !isolate_range(v.addr, v.size) ||
+        if (!isolate_range(v.addr, v.size) ||
             MapViewOfFile3(static_cast<HANDLE>(v.section), GetCurrentProcess(), ptr(v.addr), v.offset, v.size,
-                           MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0) != ptr(v.addr)) { ok = false; break; }
+                           MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0) != ptr(v.addr)) return false;
         regions_.emplace(v.addr, Region{v.addr, v.size, v.prot, tag, v.max_prot, 0, 0, nullptr, false,
                                         !(v.max_prot & (kProtWrite | kProtExec)), v.file_id});
     }
-    // The holes become ordinary reservations again, for the private mappings.
-    for (uint64_t a = kCacheBase; a < kCacheEnd;) {
-        MEMORY_BASIC_INFORMATION info{};
-        if (!VirtualQuery(ptr(a), &info, sizeof info)) return false;
-        const uint64_t part = std::min<uint64_t>(info.RegionSize, kCacheEnd - a);
-        if (info.State == MEM_RESERVE &&
-            VirtualAlloc2(GetCurrentProcess(), ptr(a), part, MEM_REPLACE_PLACEHOLDER | MEM_RESERVE, PAGE_NOACCESS, nullptr, 0) != ptr(a))
-            return false;
-        a += part;
-    }
-    return ok;
+    return true;
 #else
     (void)views; (void)tag;
     return false;
@@ -607,11 +878,13 @@ bool GuestMemory::shared_object_residency(const std::shared_ptr<SharedAnonymousO
     std::lock_guard lifetime(memory_lifetime_mutex);
     for (auto* memory : live_memories) {
         std::shared_lock lock(memory->mutex_);
-        for (const auto& [start, region] : memory->regions_)
-            if (region.anonymous_object == object) memory->observe_anonymous_pages(start, region.size);
+        const auto& regions = memory->regions_;
+        for (auto it = regions.shared.lower_bound({object.get(), 0}); it != regions.shared.end() && it->first == object.get(); ++it)
+            memory->observe_anonymous_pages(it->second, regions.at(it->second).size);
 #ifdef _WIN32
-        for (const auto& [at, page] : memory->section_pages_)
-            if (page.anonymous_object == object) memory->observe_anonymous_pages(at, kPage);
+        const auto& pages = memory->shared_pages_;
+        for (auto it = pages.lower_bound({object.get(), 0}); it != pages.end() && it->first == object.get(); ++it)
+            memory->observe_anonymous_pages(it->second, kPage);
 #endif
     }
     std::lock_guard lock(object->mutex);
@@ -645,6 +918,7 @@ std::optional<uint64_t> GuestMemory::map_section(void* section, uint64_t size, s
         region.aliased = true;
     }
     const auto entry = regions_.emplace(addr, std::move(region)).first;
+    note_new(addr, size);
     if (MapViewOfFile3(static_cast<HANDLE>(section), GetCurrentProcess(), ptr(addr), 0, size, MEM_REPLACE_PLACEHOLDER,
                        PAGE_READWRITE, nullptr, 0) != ptr(addr)) {
         regions_.erase(entry);
@@ -663,6 +937,7 @@ bool GuestMemory::unmap_section(uint64_t addr, uint64_t size) {
     std::unique_lock lock(mutex_);
     const auto it = regions_.find(addr);
     if (it == regions_.end() || it->second.size != size || addr < kSectionBase || addr >= kSectionEnd) return false;
+    keep_device_pages(addr, size);
     observe_anonymous_pages(addr, size);
     if (!UnmapViewOfFile2(GetCurrentProcess(), ptr(addr), MEM_PRESERVE_PLACEHOLDER)) return false;
     forget_resident(addr, size);
@@ -680,16 +955,30 @@ bool GuestMemory::unmap_section(uint64_t addr, uint64_t size) {
 
 bool GuestMemory::map_file_pages(uint64_t addr, const std::vector<std::shared_ptr<FilePage>>& pages,
                                  int prot, int max_prot, std::string tag,
-                                 std::shared_ptr<const std::atomic<uint64_t>> eof, uint64_t file_offset) {
-    if (pages.empty() || addr % kPage || addr < kFileViewBase || addr >= kFileViewEnd ||
-        pages.size() > (kFileViewEnd - addr) / kPage) return false;
+                                 std::shared_ptr<const std::atomic<uint64_t>> eof, uint64_t file_offset, bool replace, bool private_vnode) {
+    if (private_vnode && (!eof || prot != kProtRead)) return false;
+    // vm_shared_region.c vm_commpage_enter -> arm/pmap/pmap.c
+    // pmap_insert_commpage. A fixed, shared, read-only page above the
+    // application map, still inside the fastmem placeholder area.
+    const bool commpage = (addr == layout::kCommPage || addr == layout::kCommPageRO) &&
+        pages.size() == 1 && !eof && !file_offset && prot == kProtRead && max_prot == kProtRead && tag == "commpage";
+    if (!commpage && (addr % kPage || !accepts_file_view(addr, pages.size() * kPage))) return false;
     std::unique_lock lock(mutex_);
     const uint64_t size = pages.size() * kPage;
+    if (replace) { // as map_locked for VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE
+        if (check_permanent_overwrite(addr, size)) return false;
+        forget_code(addr, size);
+        keep_device_pages(addr, size);
+        carve(addr, size);
+        if (!host_decommit(addr, size)) return false; // the old pages leave placeholders for the views
+    }
     auto next = regions_.lower_bound(addr);
     if ((next != regions_.end() && next->first < addr + size) ||
         (next != regions_.begin() && std::prev(next)->first + std::prev(next)->second.size > addr)) return false;
     Region region{addr, size, prot, std::move(tag), max_prot};
+    region.immutable_submap_entry = commpage;
     region.file_eof = eof;
+    region.private_vnode = private_vnode;
     region.object_origin = addr - file_offset;
     uint64_t at = addr;
     try {
@@ -726,6 +1015,7 @@ bool GuestMemory::map_file_pages(uint64_t addr, const std::vector<std::shared_pt
     }
     regions_.emplace(addr, std::move(region));
     note_gap(addr + size);
+    note_new(addr, size);
     return true;
 }
 
@@ -741,17 +1031,27 @@ bool GuestMemory::touch_file_view(const Region& region, uint64_t addr, uint64_t 
     for (auto it = file_view_pages_.lower_bound(page_floor(addr)); it != file_view_pages_.end() && it->first < end; ++it) {
         auto& entry = *it->second;
         if (entry.attached.load(std::memory_order_acquire)) continue;
-        // KERN_MEMORY_ERROR until the vnode covers this page again.
-        if (entry.offset >= page_ceil(region.file_eof->load(std::memory_order_acquire))) return false;
         const auto file = file_pages_.find(it->first);
         uint8_t* base = ptr(it->first);
-        if (file == file_pages_.end() || !isolate_placeholder(base) || !file->second->attach(base)) return false;
+        if (file == file_pages_.end()) return false;
+        // xnu-10002.81.5 ubc_subr.c ubc_setsize_ex: shrink publishes
+        // EOF before invalidating pages. Register before checking EOF:
+        // either views() sees us and revoke waits for this map lock, or
+        // add_view takes the page mutex after views() and we see the shrink.
+        auto* memory = const_cast<GuestMemory*>(this);
+        try { file->second->add_view(memory, it->first); }
+        catch (const std::bad_alloc&) { return false; }
+        if (entry.offset >= page_ceil(region.file_eof->load(std::memory_order_acquire)) ||
+            !isolate_placeholder(base) || !file->second->attach(base)) {
+            file->second->remove_view(memory, it->first);
+            return false;
+        }
         DWORD previous;
         if (!VirtualProtect(base, kPage, win_prot(region.prot), &previous)) {
             UnmapViewOfFile2(GetCurrentProcess(), base, MEM_PRESERVE_PLACEHOLDER);
+            file->second->remove_view(memory, it->first);
             return false;
         }
-        file->second->add_view(const_cast<GuestMemory*>(this), it->first);
         entry.attached.store(true, std::memory_order_release);
     }
     return true;
@@ -792,6 +1092,20 @@ void GuestMemory::forget_code(uint64_t addr, uint64_t size) {
     }
 }
 
+// xnu-10002.81.5 vm_map.c vm_map_delete step 5 removes all user
+// wirings, even when the permanent entry survives at protection 0/0.
+void GuestMemory::remove_user_wires(uint64_t start, uint64_t end) {
+    for (auto w = wire_depth_.lower_bound(start); w != wire_depth_.end() && w->first < end;) {
+        account_purgeable_wire(w->first, false);
+#ifdef _WIN32
+        VirtualUnlock(ptr(w->first), kPage);
+#else
+        munlock(ptr(w->first), kPage);
+#endif
+        w = wire_depth_.erase(w);
+    }
+}
+
 void GuestMemory::carve(uint64_t addr, uint64_t size) {
     const uint64_t end = addr + size;
     auto it = regions_.upper_bound(addr);
@@ -803,16 +1117,7 @@ void GuestMemory::carve(uint64_t addr, uint64_t size) {
         observe_anonymous_pages(std::max(addr, r.start), std::min(end, rend) - std::max(addr, r.start));
         // Replacing a VM entry releases that mapping's user wire, even when
         // the same object remains wired through an alias in another map.
-        for (auto w = wire_depth_.lower_bound(std::max(addr, r.start));
-             w != wire_depth_.end() && w->first < std::min(end, rend);) {
-            account_purgeable_wire(w->first, false);
-#ifdef _WIN32
-            VirtualUnlock(ptr(w->first), kPage);
-#else
-            munlock(ptr(w->first), kPage);
-#endif
-            w = wire_depth_.erase(w);
-        }
+        remove_user_wires(std::max(addr, r.start), std::min(end, rend));
         it = regions_.erase(it);
         if (r.start < addr) {
             Region left = r;
@@ -852,14 +1157,48 @@ bool GuestMemory::protect_region(const Region& region, uint64_t addr, uint64_t s
     // Detached vnode pages stay placeholders; touch_file_view applies the
     // region's protection when it attaches one.
     if (region.sparse || region.file_eof) {
-        return committed_runs(ptr(addr), size, [prot](uint8_t* base, uint64_t length) {
+        const auto protection = region.cache_template && (prot & kProtWrite) ? PAGE_WRITECOPY : win_prot(prot);
+        return committed_runs(ptr(addr), size, [protection](uint8_t* base, uint64_t length) {
             DWORD previous;
-            return VirtualProtect(base, length, win_prot(prot), &previous) != FALSE;
+            return VirtualProtect(base, length, protection, &previous) != FALSE;
         });
     }
 #endif
     return host_protect(addr, size, prot);
 }
+
+#ifdef _WIN32
+void GuestMemory::CodePages::close() {
+    if (view) UnmapViewOfFile(view);
+    if (section) CloseHandle(section);
+    *this = {};
+}
+
+// xnu-10002.81.5 osfmk/vm/vm_fault.c vm_fault_page: bring in the
+// requested page from its pager. Amortize only the Windows section and
+// staging view. Each guest view still owns one complete, private page.
+bool GuestMemory::CodePages::install(uint8_t* address, const uint8_t* source) {
+    // Keep the unused tail small even if the image is unloaded immediately.
+    constexpr size_t bytes = 8 * kPage;
+    if (!section) {
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(bytes), nullptr);
+        if (!section) return false;
+        view = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes));
+        if (!view) {
+            close();
+            return false;
+        }
+    }
+    std::memcpy(view + next, source, kPage);
+    // Never reuse an offset. The individual views retain the section
+    // independently after closing the staging view and handle.
+    const bool ok = MapViewOfFile3(section, GetCurrentProcess(), address, next, kPage,
+                                   MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0) == address;
+    next += kPage;
+    if (!ok || next == bytes) close();
+    return ok;
+}
+#endif
 
 bool GuestMemory::touch_sparse(const Region& region, uint64_t addr, uint64_t end) const {
 #ifdef _WIN32
@@ -872,14 +1211,21 @@ bool GuestMemory::touch_sparse(const Region& region, uint64_t addr, uint64_t end
     std::unique_lock<std::mutex> object_lock;
     if (region.purgeable_object && region.purgeable_object->section)
         object_lock = std::unique_lock(region.purgeable_object->mutex);
+    // A checked range can span a whole private commit chunk. While both
+    // locks are held, the committed run cannot be unmapped or decommitted.
+    // Keep marking only pages visited by this call, not the rest of the run.
+    uint64_t committed_end = 0;
     for (uint64_t page = page_floor(addr); page < end; page += kPage) {
-        if (is_resident(page)) {
+        const bool resident = is_resident(page);
+        if (resident || page < committed_end) {
+            if (!resident) set_resident(page / kPage);
             observe_anonymous_range(region.anonymous_object, page - region.object_origin, kPage);
             continue;
         }
         uint8_t* base = ptr(page);
         MEMORY_BASIC_INFORMATION info{};
         if (!VirtualQuery(base, &info, sizeof info)) return false;
+        if (region.commit_chunk && info.State == MEM_COMMIT) committed_end = page + info.RegionSize;
         const auto began = std::chrono::steady_clock::now();
         const auto zero_filled = [&] {
             sparse_zero_fills_.fetch_add(1, std::memory_order_relaxed);
@@ -887,8 +1233,30 @@ bool GuestMemory::touch_sparse(const Region& region, uint64_t addr, uint64_t end
                 zero_fill_observer(page, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                              std::chrono::steady_clock::now() - began).count()));
         };
-        if (info.State != MEM_COMMIT && region.anonymous_section) {
-            if (!isolate_placeholder(base)) return false;
+        if (info.State != MEM_COMMIT && region.cache_template) {
+            // XNU 10002.81.5 vm_shared_region.c maps the shared region
+            // copy-on-write. Publish one whole, already rebased page so
+            // concurrent fastmem loads cannot see staging bytes or zeros.
+            const auto& object = *region.cache_template;
+            const auto offset = page - region.object_origin;
+            if (object.prepare && !object.prepare(offset)) return false;
+            if (!isolate_placeholder(base, info)) return false;
+            const auto protection = (region.prot & kProtWrite) ? PAGE_WRITECOPY : PAGE_READONLY;
+            if (MapViewOfFile3(object.section.get(), GetCurrentProcess(), base,
+                               offset, kPage, MEM_REPLACE_PLACEHOLDER,
+                               protection, nullptr, 0) != base) {
+                report_host_memory(kPage, GetLastError());
+                return false;
+            }
+            if (win_prot(region.prot) == PAGE_NOACCESS) {
+                DWORD old;
+                if (!VirtualProtect(base, kPage, PAGE_NOACCESS, &old)) {
+                    UnmapViewOfFile2(GetCurrentProcess(), base, MEM_PRESERVE_PLACEHOLDER);
+                    return false;
+                }
+            }
+        } else if (info.State != MEM_COMMIT && region.anonymous_section) {
+            if (!isolate_placeholder(base, info)) return false;
             // MapViewOfFile3 allows a 16 KiB object offset with a matching
             // placeholder. SEC_RESERVE charges only pages committed here.
             if (MapViewOfFile3(region.anonymous_section.get(), GetCurrentProcess(), base, page - region.object_origin,
@@ -898,8 +1266,14 @@ bool GuestMemory::touch_sparse(const Region& region, uint64_t addr, uint64_t end
             bool ok = VirtualQuery(base, &view, sizeof view) != 0;
             const bool fresh = view.State != MEM_COMMIT;
             if (ok && fresh) ok = VirtualAlloc(base, kPage, MEM_COMMIT, PAGE_READWRITE) == base;
+            // A fresh SEC_RESERVE view was just committed read/write.
+            // For existing pages require the queried protection to cover
+            // the entire guest page (vm_map.c::vm_map_protect).
+            const DWORD wanted = win_prot(region.prot);
+            const bool matches = fresh ? wanted == PAGE_READWRITE
+                                       : view.RegionSize >= kPage && view.Protect == wanted;
             DWORD previous;
-            if (ok) ok = VirtualProtect(base, kPage, win_prot(region.prot), &previous) != FALSE;
+            if (ok && !matches) ok = VirtualProtect(base, kPage, wanted, &previous) != FALSE;
             if (!ok) {
                 const DWORD error = GetLastError();
                 UnmapViewOfFile2(GetCurrentProcess(), base, MEM_PRESERVE_PLACEHOLDER);
@@ -916,17 +1290,213 @@ bool GuestMemory::touch_sparse(const Region& region, uint64_t addr, uint64_t end
                     ++object.committed_pages;
                 }
             }
-        } else if (info.State != MEM_COMMIT) {
-            bool ok = page_views(page) ? commit_private(base, kPage, win_prot(region.prot))
-                : VirtualAlloc(base, kPage, MEM_COMMIT, win_prot(region.prot)) == base;
-            if (!ok) { report_host_memory(kPage, GetLastError()); return false; }
+        } else if (info.State != MEM_COMMIT && region.file_source && page_views(page)) {
+            // A page of a deferred file copy. Translated code of other threads
+            // reads a committed page without a fault, so a private page that
+            // is committed and then filled shows zeros for a moment. Fill a
+            // pagefile section first and map one complete page, with the
+            // region's protection: the page appears with its bytes. Like a
+            // private page it is mapped once, so writes stay in this task; the
+            // view areas unmap such a page by itself (host_decommit).
+            const uint64_t offset = page - region.file_origin;
+            const size_t file_bytes = offset < region.file_size ? size_t(std::min(kPage, region.file_size - offset)) : 0;
+            if (!isolate_placeholder(base, info)) {
+                report_host_memory(kPage, GetLastError());
+                return false;
+            }
+            // Fall back to a single page if the larger allocation fails.
+            if (region.prot == (kProtRead | kProtExec) && file_bytes == kPage &&
+                code_pages_.install(base, region.file_source.get() + offset)) {
+                set_resident(page / kPage);
+                observe_anonymous_range(region.anonymous_object, page - region.object_origin, kPage);
+                continue;
+            }
+            const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(kPage), nullptr);
+            bool ok = section != nullptr;
+            if (ok && file_bytes) {
+                void* staging = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, kPage);
+                ok = staging != nullptr;
+                if (ok) {
+                    std::memcpy(staging, region.file_source.get() + offset, file_bytes);
+                    UnmapViewOfFile(staging);
+                }
+            }
+            // A view is not mapped inaccessible: map it read-only, then close it.
+            const DWORD protection = win_prot(region.prot);
+            ok = ok && MapViewOfFile3(section, GetCurrentProcess(), base, 0, kPage, MEM_REPLACE_PLACEHOLDER,
+                                      protection == PAGE_NOACCESS ? PAGE_READONLY : protection, nullptr, 0) == base;
+            DWORD previous;
+            if (ok && protection == PAGE_NOACCESS) ok = VirtualProtect(base, kPage, PAGE_NOACCESS, &previous) != FALSE;
+            const DWORD error = GetLastError();
+            if (section) CloseHandle(section);
+            if (!ok) { report_host_memory(kPage, error); return false; }
+        } else if (info.State != MEM_COMMIT && region.commit_chunk) {
+            // The hole around this page, within its piece of the region.
+            const uint64_t piece = page & ~(region.commit_chunk - 1);
+            uint64_t from = std::max(region.start, piece), to = std::min(region.start + region.size, piece + region.commit_chunk);
+            for (uint64_t at = from; at < to;) {
+                MEMORY_BASIC_INFORMATION part{};
+                if (!VirtualQuery(ptr(at), &part, sizeof part)) return false;
+                const uint64_t next = at + part.RegionSize;
+                if (part.State == MEM_COMMIT) {
+                    if (at > page) { to = at; break; }
+                    from = next;
+                }
+                at = next;
+            }
+            if (!(page_views(page) ? commit_private(ptr(from), to - from, win_prot(region.prot))
+                                   : VirtualAlloc(ptr(from), to - from, MEM_COMMIT, win_prot(region.prot)) == ptr(from))) {
+                report_host_memory(to - from, GetLastError());
+                return false;
+            }
+            committed_end = to;
+            regions_.add_committed(region, to - from);
+            sparse_zero_fills_.fetch_add((to - from) / kPage - 1, std::memory_order_relaxed);
             zero_filled();
+        } else if (info.State != MEM_COMMIT) {
+            const bool from_file = bool(region.file_source);
+            // Outside the view areas a deferred file page is committed, then
+            // filled: read the file (which may wait for the disk) first, so
+            // that other threads can see zeros for one copy from cache only.
+            const uint64_t offset = page - region.file_origin;
+            const size_t file_bytes = from_file && offset < region.file_size ? size_t(std::min(kPage, region.file_size - offset)) : 0;
+            alignas(64) static thread_local uint8_t staged[kPage];
+            if (file_bytes) std::memcpy(staged, region.file_source.get() + offset, file_bytes);
+            const DWORD protection = from_file ? PAGE_READWRITE : win_prot(region.prot);
+            bool ok = (page_views(page) || (page >= kCacheBase && page < kCacheEnd)) ? commit_private(base, kPage, protection)
+                : VirtualAlloc(base, kPage, MEM_COMMIT, protection) == base;
+            if (!ok) { report_host_memory(kPage, GetLastError()); return false; }
+            if (from_file) {
+                if (file_bytes) std::memcpy(base, staged, file_bytes);
+                DWORD previous;
+                if (protection != win_prot(region.prot) && !VirtualProtect(base, kPage, win_prot(region.prot), &previous))
+                    return false;
+            } else {
+                zero_filled();
+            }
         }
-        const auto index = page / kPage;
-        resident_[index / 64].fetch_or(uint64_t{1} << (index % 64), std::memory_order_relaxed);
+        set_resident(page / kPage);
         observe_anonymous_range(region.anonymous_object, page - region.object_origin, kPage);
     }
 #endif
+    return true;
+}
+
+bool GuestMemory::defer_file_copy(uint64_t addr, uint64_t size, std::shared_ptr<const uint8_t> bytes, uint64_t offset,
+                                  uint64_t file_size) {
+#ifdef _WIN32
+    if (!bytes || !size || ((addr | size) & (kPage - 1)) || addr >= kAddressLimit || size > kAddressLimit - addr)
+        return false;
+    // Only inside one view area, where a page appears whole with its bytes
+    // (touch_sparse). Elsewhere a page would be committed before it is
+    // filled, and translated code of another thread could read the zeros:
+    // such a mapping is copied now.
+    if (!page_views(addr) || !page_views(addr + size - 1) || (addr < kCacheBase && addr + size > kCacheBase))
+        return false;
+    std::unique_lock lock(mutex_);
+    // Only an ordinary private region of its own: no shared object, alias,
+    // section pages or pages already given out.
+    const auto it = regions_.find(addr);
+    if (it == regions_.end() || it->second.size != size) return false;
+    auto& region = it->second;
+    if (region.sparse || region.anonymous_section || region.purgeable_object || region.anonymous_object ||
+        region.file_eof || region.aliased || region.is_shared || region.shared_cache_file_id || region.permanent)
+        return false;
+    if (const auto page = section_pages_.lower_bound(addr); page != section_pages_.end() && page->first < addr + size)
+        return false;
+    if (const auto page = file_pages_.lower_bound(addr); page != file_pages_.end() && page->first < addr + size)
+        return false;
+    if (const auto wired = wire_depth_.lower_bound(addr); wired != wire_depth_.end() && wired->first < addr + size)
+        return false;
+    if (!host_decommit(addr, size)) return false;
+    region.sparse = true;
+    region.file_source = std::move(bytes);
+    region.file_origin = addr - offset;
+    region.file_size = file_size;
+    regions_.recount(region);
+    return true;
+#else
+    (void)addr; (void)size; (void)bytes; (void)offset; (void)file_size;
+    return false;
+#endif
+}
+
+bool GuestMemory::map_file_copy(uint64_t addr, uint64_t size, int prot, std::string tag, int max_prot,
+                                std::shared_ptr<const uint8_t> bytes, uint64_t offset, uint64_t file_size) {
+#ifdef _WIN32
+    if (!bytes || !size || ((addr | size) & (kPage - 1)) || addr >= kAddressLimit || size > kAddressLimit - addr ||
+        !page_views(addr) || !page_views(addr + size - 1) || (addr < kCacheBase && addr + size > kCacheBase))
+        return false;
+    std::unique_lock lock(mutex_);
+    if (!base_) return false;
+    const auto next = regions_.lower_bound(addr);
+    if ((next != regions_.end() && next->first < addr + size) ||
+        (next != regions_.begin() && std::prev(next)->first + std::prev(next)->second.size > addr)) return false;
+    Region region{addr, size, prot, std::move(tag), max_prot};
+    region.object_origin = addr;
+    region.sparse = true;
+    region.file_source = std::move(bytes);
+    region.file_origin = addr - offset;
+    region.file_size = file_size;
+    regions_.emplace(addr, std::move(region));
+    note_gap(addr + size);
+    return true;
+#else
+    (void)addr; (void)size; (void)prot; (void)tag; (void)max_prot; (void)bytes; (void)offset; (void)file_size;
+    return false;
+#endif
+}
+
+bool GuestMemory::resolve_fastmem_fault(uint64_t addr, bool write) const {
+#ifdef _WIN32
+    if (addr >= kAddressLimit) return false;
+    // Only translated code gets here, which holds no lock, so waiting for a
+    // thread that changes the map is safe: the checked accessor would wait for
+    // it too. Leaving the fault to the fallback instead counts against the
+    // instruction, and after eight of them every later access of it is a
+    // checked call (FastmemCallback), also in the stored translation.
+    std::shared_lock lock(mutex_);
+    const uint64_t page = page_floor(addr);
+    if (is_resident(page)) {
+        // Another thread may have installed it since. Then the access works now.
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(ptr(addr), &info, sizeof info) || info.State != MEM_COMMIT) return false;
+        const DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        return (info.Protect & (write ? writable : writable | PAGE_READONLY | PAGE_EXECUTE_READ)) && !(info.Protect & PAGE_GUARD);
+    }
+    auto it = regions_.upper_bound(page);
+    if (it == regions_.begin()) return false;
+    const Region& region = std::prev(it)->second;
+    const int need = write ? kProtWrite : kProtRead;
+    if (!region.sparse || region.file_eof || page >= region.start + region.size || (region.prot & need) != need)
+        return false;
+    // A deferred file page outside the view areas is committed before its
+    // bytes are copied, and other threads can see zeros for a moment. An
+    // instruction that keeps reading such pages directly hits that moment
+    // more often than one dynarmic sends to the checked accessor, which takes
+    // sparse_mutex_ (Unity's il2cpp threw on 5 of 21 cold starts of the
+    // arrow.io benchmark when private-committed file pages were resolved here).
+    if (region.file_source && !page_views(page)) return false;
+    return touch_sparse(region, page, page + kPage) && is_resident(page);
+#else
+    (void)addr; (void)write;
+    return false;
+#endif
+}
+
+bool GuestMemory::copy_deferred_files(uint64_t addr, uint64_t size) {
+    // Caller holds the map lock exclusively. Whole regions, so none is split.
+    auto it = regions_.upper_bound(addr);
+    if (it != regions_.begin()) --it;
+    for (; it != regions_.end() && it->first < addr + size; ++it) {
+        auto& region = it->second;
+        if ((!region.file_source && !region.commit_chunk) || region.start + region.size <= addr) continue;
+        if (!touch_sparse(region, region.start, region.start + region.size)) return false;
+        region.file_source.reset();
+        region.file_origin = region.file_size = 0;
+        region.commit_chunk = 0;
+        regions_.recount(region);
+    }
     return true;
 }
 
@@ -956,11 +1526,7 @@ void GuestMemory::split_at(uint64_t address) {
     if (after == regions_.begin()) return;
     auto& left = std::prev(after)->second;
     if (address <= left.start || address >= left.start + left.size) return;
-    Region right = left;
-    right.start = address;
-    right.size -= address - left.start;
-    regions_.emplace(address, std::move(right));
-    left.size = address - left.start;
+    regions_.split(left, address);
 }
 
 int GuestMemory::check_permanent_overwrite(uint64_t addr, uint64_t size) {
@@ -987,6 +1553,11 @@ int GuestMemory::check_permanent_overwrite(uint64_t addr, uint64_t size) {
             last_removed = r.start + r.size;
             continue;
         }
+        // vm_map_delete revokes this entry even though vm_map_enter
+        // will fail. The caller's normal replacement path will not run.
+        forget_code(r.start, r.size);
+        keep_device_pages(r.start, r.size);
+        remove_user_wires(r.start, r.start + r.size);
         if (!protect_region(r, r.start, r.size, kProtNone)) return 6; // KERN_RESOURCE_SHORTAGE
         r.prot = r.max_prot = kProtNone;
     }
@@ -999,6 +1570,8 @@ int GuestMemory::check_permanent_overwrite(uint64_t addr, uint64_t size) {
         if (!can_restore) {
             for (it = regions_.lower_bound(first_removed); it != regions_.end() && it->first < last_removed;) {
                 if (it->second.permanent) { ++it; continue; }
+                forget_code(it->first, it->second.size);
+                keep_device_pages(it->first, it->second.size);
                 if (!host_decommit(it->first, it->second.size)) return 6;
                 const uint64_t removed = it->first;
                 it = regions_.erase(it);
@@ -1007,11 +1580,6 @@ int GuestMemory::check_permanent_overwrite(uint64_t addr, uint64_t size) {
         }
     }
     return 3; // KERN_NO_SPACE
-}
-
-int GuestMemory::permanent_overwrite(uint64_t addr, uint64_t size) {
-    std::unique_lock lock(mutex_);
-    return check_permanent_overwrite(addr, size);
 }
 
 bool GuestMemory::map(uint64_t addr, uint64_t size, int prot, std::string tag, bool fixed, int max_prot,
@@ -1029,9 +1597,14 @@ std::optional<uint64_t> GuestMemory::map_anywhere(uint64_t size, uint64_t hint, 
     if (mach_error) *mach_error = 3; // KERN_NO_SPACE
     if (!size || (size & (kPage - 1)) || size > limit) return {};
     std::unique_lock lock(mutex_);
-    const auto addr = find_free_locked(size, hint, align);
+    // xnu-10002.81.5 vm_map_store.c vm_map_store_find_space_forward:
+    // keep first fit. With page alignment a larger request cannot fit
+    // in the skipped prefix either. Always recheck the candidate itself.
+    const bool resume = align == kPage && hint == first_fit_.hint && size >= first_fit_.size;
+    const auto addr = find_free_locked(size, resume ? first_fit_.address : hint, align);
     if (!addr || *addr > limit - size ||
         !map_locked(*addr, size, prot, std::move(tag), false, max_prot, alias, purgeable, permanent, mach_error)) return {};
+    if (align == kPage) first_fit_ = {hint, size, *addr};
     return addr;
 }
 
@@ -1064,6 +1637,7 @@ int GuestMemory::map_jit(uint64_t size, uint64_t low, uint64_t limit, int prot, 
 
 bool GuestMemory::map_locked(uint64_t addr, uint64_t size, int prot, std::string tag, bool fixed, int max_prot,
                              uint8_t alias, bool purgeable, bool permanent, int* mach_error) {
+    if (!base_) return false;
     if (!fixed) {
         auto it = regions_.lower_bound(addr);
         if (it != regions_.end() && it->second.start < addr + size) return false;
@@ -1077,6 +1651,7 @@ bool GuestMemory::map_locked(uint64_t addr, uint64_t size, int prot, std::string
             return false;
         }
         forget_code(addr, size);
+        keep_device_pages(addr, size);
         carve(addr, size);
     }
     // vm_map.c::vm_map_enter distinguishes no address space from allocation
@@ -1092,7 +1667,14 @@ bool GuestMemory::map_locked(uint64_t addr, uint64_t size, int prot, std::string
                                  (addr >= kCacheEnd && addr + size <= kSectionBase);
     sparse = (purgeable && shareable_range) || (!purgeable && (tag == "mmap:jit" || (size >= (uint64_t{256} << 20) &&
              (max_prot & kProtWrite) && (tag == "vm_map" || tag == "mmap:anonymous"))));
-    if (sparse) {
+    // Below that size and in one kind of host range (host_commit): committed in pieces.
+    static const bool eager = std::getenv("IPA_EAGER_COMMIT") != nullptr;
+    uint64_t commit_chunk = 0;
+    if (!sparse && !purgeable && !eager && size >= (uint64_t{512} << 10) && (max_prot & kProtWrite) && !(prot & kProtExec) &&
+        (tag == "vm_map" || tag == "mmap:anonymous") && (shareable_range || addr >= kSectionEnd || addr + size <= image_base)) {
+        commit_chunk = std::clamp(std::bit_floor(size / 16), uint64_t{256} << 10, uint64_t{4} << 20);
+        if (fixed && !host_decommit(addr, size)) return false;
+    } else if (sparse) {
         if ((addr >= image_base && addr + size <= kCacheBase) || (addr >= kCacheEnd && addr + size <= kSectionBase)) {
             HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
                                                 DWORD(size >> 32), DWORD(size), nullptr);
@@ -1117,10 +1699,10 @@ bool GuestMemory::map_locked(uint64_t addr, uint64_t size, int prot, std::string
         object->size = size;
         object->section = backing;
         if (backing) object->committed.resize(size_t((size / kPage + 63) / 64));
-        owned_purgeable_objects_.push_back(object);
+        remember_purgeable(owned_purgeable_objects_, object);
         if (backing) {
             std::lock_guard registry(purgeable_registry_mutex);
-            live_purgeable_objects.push_back(object);
+            remember_purgeable(live_purgeable_objects, object);
         }
     }
     // xnu-10002.81.5 vm_shared_region.c::shared_region_make_permanent
@@ -1128,8 +1710,10 @@ bool GuestMemory::map_locked(uint64_t addr, uint64_t size, int prot, std::string
     const bool immutable_submap = (tag == "dyld-cache" || tag == "dyld-cache-dynamic-data") &&
                                   !(max_prot & (kProtWrite | kProtExec));
     regions_.emplace(addr, Region{addr, size, prot, std::move(tag), max_prot, alias, 0,
-                                  std::move(object), permanent, immutable_submap, 0, std::move(backing), addr, sparse});
+                                  std::move(object), permanent, immutable_submap, 0, std::move(backing), addr,
+                                  sparse || commit_chunk, commit_chunk});
     note_gap(addr + size); // the rest of the gap
+    if (!sparse) note_new(addr, size);
     if (mach_error) *mach_error = 0;
     return true;
 }
@@ -1148,19 +1732,42 @@ int GuestMemory::purgable_control(uint64_t address, int control, int& state, std
     if (control == set && (state & ~all_masks)) return 4;
 
     address = page_floor(address);
-    // vm_object_purge acts on the object, including aliases in other tasks.
-    // Pin map lifetimes, then take map locks in one global order. No ordinary
-    // memory operation takes the lifetime lock while holding a map lock.
-    std::lock_guard lifetime(memory_lifetime_mutex);
-    std::vector<std::unique_lock<std::shared_mutex>> map_locks;
-    map_locks.reserve(live_memories.size());
-    for (auto* memory : live_memories) map_locks.emplace_back(memory->mutex_);
-    auto next = regions_.upper_bound(address);
-    if (next == regions_.begin()) return 1; // KERN_INVALID_ADDRESS
-    const auto& entry = std::prev(next)->second;
-    if (address >= entry.start + entry.size) return 1;
-    if (control == set && !(entry.prot & kProtWrite)) return 2; // KERN_PROTECTION_FAILURE
-    const auto& object = entry.purgeable_object;
+    const auto lookup = [&]() -> const Region* {
+        auto next = regions_.upper_bound(address);
+        if (next == regions_.begin()) return nullptr;
+        const auto& entry = std::prev(next)->second;
+        return address < entry.start + entry.size ? &entry : nullptr;
+    };
+    // vm_map_purgable_control looks up the object under the target map's
+    // read lock. GET requires neither write permission nor a purge of any
+    // alias.
+    if (control == get) {
+        std::shared_lock lock(mutex_);
+        const auto* entry = lookup();
+        if (!entry) return 1;
+        if (!entry->purgeable_object) return 4;
+        state = entry->purgeable_object->state.load(std::memory_order_relaxed);
+        return 0;
+    }
+    // xnu-10002.81.5 vm_object.c vm_object_purge acts on every alias.
+    // Until export, all aliases (including clips and local remaps) and
+    // the owner ledger are protected by this one map.
+    std::unique_lock local(mutex_);
+    std::unique_lock lifetime(memory_lifetime_mutex, std::defer_lock);
+    std::vector<std::unique_lock<MapMutex>> map_locks;
+    const auto* entry = lookup();
+    if (entry && entry->purgeable_object && entry->purgeable_object->exported) {
+        // Never invert lifetime -> maps. Revalidate after the gap, even
+        // if a replacement has the same address and protections.
+        local.unlock();
+        lifetime.lock();
+        map_locks.reserve(live_memories.size());
+        for (auto* memory : live_memories) map_locks.emplace_back(memory->mutex_);
+        entry = lookup();
+    }
+    if (!entry) return 1; // KERN_INVALID_ADDRESS
+    if (!(entry->prot & kProtWrite)) return 2; // KERN_PROTECTION_FAILURE
+    const auto& object = entry->purgeable_object;
     if (!object) return 4;
     const int previous = object->state.load(std::memory_order_relaxed);
     if (control == set) {
@@ -1187,7 +1794,10 @@ int GuestMemory::purgable_control(uint64_t address, int control, int& state, std
                 unsupported = "purging an object previously mapped executable";
                 return 0;
             }
-            for (auto* memory : live_memories) {
+            std::vector<GuestMemory*> maps;
+            if (local.owns_lock()) maps.push_back(this);
+            else maps.assign(live_memories.begin(), live_memories.end());
+            for (auto* memory : maps) {
                 for (const auto& [base, region] : memory->regions_) {
                     if (region.purgeable_object != object) continue;
                     auto wired = memory->wire_depth_.lower_bound(base);
@@ -1207,7 +1817,7 @@ int GuestMemory::purgable_control(uint64_t address, int control, int& state, std
                 // Keep the old section until every view has been detached. If
                 // a detach fails, removed views can still fault the old bytes
                 // back in: neither object identity nor stored data was changed.
-                for (auto* memory : live_memories) {
+                for (auto* memory : maps) {
                     for (const auto& [base, region] : memory->regions_) {
                         if (region.purgeable_object == object && !memory->host_decommit(base, region.size)) {
                             unsupported = "host could not detach shared purgeable pages";
@@ -1215,7 +1825,7 @@ int GuestMemory::purgable_control(uint64_t address, int control, int& state, std
                         }
                     }
                 }
-                for (auto* memory : live_memories)
+                for (auto* memory : maps)
                     for (auto& [_, region] : memory->regions_)
                         if (region.purgeable_object == object) region.anonymous_section = replacement;
                 object->section = std::move(replacement);
@@ -1275,23 +1885,52 @@ std::optional<bool> GuestMemory::free_pages(uint64_t start, uint64_t end) {
         if (it == regions_.end() || it->first > start || it->first + it->second.size <= start) return false;
         const auto& r = it->second;
         const auto next = std::min(end, r.start + r.size);
-        if (r.prot & kProtExec || (r.tag != "vm_map" && r.tag != "mmap:anonymous")) return std::nullopt;
+        // vm_object.c deactivate_pages_in_object drops the pages of internal
+        // objects alone; those of a file keep their contents, and so does an
+        // object with a shadow or a copy (vm_map_msync: kill_pages is -1). To
+        // keep them is always right: the advice allows it and does not ask for it.
+        const bool drops = !(r.prot & kProtExec) && (r.tag == "vm_map" || r.tag == "mmap:anonymous");
+        if (drops && !outside_device_pages(start, next, [&](uint64_t from, uint64_t to) {
 #ifdef _WIN32
-        if (r.sparse) {
-            if (!committed_runs(ptr(start), next - start, [](uint8_t* p, uint64_t n) {
+            // MADV_FREE holds the map shared: it can invalidate a sample
+            // without changing MapMutex::version.
+            std::lock_guard reset(reset_mutex_);
+            ++reset_version_;
+            if (r.commit_chunk) forget_resident(from, to - from);
+            if (r.sparse) return committed_runs(ptr(from), to - from, [](uint8_t* p, uint64_t n) {
                 return VirtualAlloc(p, n, MEM_RESET, PAGE_READWRITE) != nullptr;
-            })) return std::nullopt;
-        } else if (!host_ranges(base_, start, next - start, [&](uint64_t a, uint64_t n, bool) {
+            });
+            return host_ranges(base_, from, to - from, [&](uint64_t a, uint64_t n, bool) {
                 forget_resident(a, n); // Windows can take these pages away
-        return VirtualAlloc(ptr(a), n, MEM_RESET, PAGE_READWRITE) != nullptr;
-            })) return std::nullopt;
+                return VirtualAlloc(ptr(a), n, MEM_RESET, PAGE_READWRITE) != nullptr;
+            });
 #else
-        if (madvise(ptr(start), next - start, MADV_FREE)) return std::nullopt;
+            return madvise(ptr(from), to - from, MADV_FREE) == 0;
 #endif
+        })) return std::nullopt;
         start = next;
         ++it;
     }
     return true;
+}
+
+// Runs operation(from, to) for the parts of the range that no buffer of the
+// device holds. XNU-10002.81.5 IOMemoryDescriptor.cpp: prepare wires
+// the pages until complete. vm_object.c deactivate_pages_in_object
+// leaves the contents of wired pages alone.
+template<class Operation>
+bool GuestMemory::outside_device_pages(uint64_t from, uint64_t to, Operation operation) const {
+    std::vector<std::pair<uint64_t, uint64_t>> held;
+    for (const auto& item : device_pages_) {
+        if (item.start >= to || from >= item.end) continue;
+        if (const auto pages = item.pages.lock()) held.emplace_back(item.start, item.end);
+    }
+    std::sort(held.begin(), held.end());
+    for (const auto& [start, end] : held) {
+        if (from < start && !operation(from, start)) return false;
+        from = std::max(from, end);
+    }
+    return from >= to || operation(from, to);
 }
 
 bool GuestMemory::mark_reusable(uint64_t addr, uint64_t size) {
@@ -1304,15 +1943,111 @@ bool GuestMemory::mark_reusable(uint64_t addr, uint64_t size) {
 #ifdef _WIN32
     for (auto it = std::prev(regions_.upper_bound(addr)); it != regions_.end() && it->first < addr + size; ++it) {
         const auto lo = std::max(it->first, addr), hi = std::min(it->first + it->second.size, addr + size);
-        if (!committed_runs(ptr(lo), hi - lo, [](uint8_t* p, uint64_t n) {
-            return VirtualAlloc(p, n, MEM_RESET, PAGE_READWRITE) != nullptr;
+        if (!outside_device_pages(lo, hi, [&](uint64_t from, uint64_t to) {
+            if (!committed_runs(ptr(from), to - from, [](uint8_t* p, uint64_t n) {
+                return VirtualAlloc(p, n, MEM_RESET, PAGE_READWRITE) != nullptr;
+            })) return false;
+            if (!it->second.sparse || it->second.commit_chunk) forget_resident(from, to - from);
+            return true;
         })) return false;
-        if (!it->second.sparse) forget_resident(lo, hi - lo);
     }
     return true;
 #else
     return madvise(base_ + addr, size, MADV_FREE) == 0;
 #endif
+}
+
+std::shared_ptr<DevicePages> GuestMemory::hold_for_device(uint64_t addr, uint64_t size) {
+    if (!size || addr >= kAddressLimit || size > kAddressLimit - addr) return {};
+    const uint64_t start = page_floor(addr), length = page_ceil(addr + size) - start;
+    std::unique_lock lock(mutex_);
+    std::erase_if(device_pages_, [](const auto& held) { return held.pages.expired(); });
+    // Another object over the same pages, as when an image is drawn again.
+    for (const auto& held : device_pages_) {
+        if (held.start != start || held.end != start + length) continue;
+        if (auto pages = held.pages.lock(); pages && pages->kept.empty()) return pages;
+    }
+    auto pages = std::make_shared<DevicePages>();
+    pages->start = start;
+    pages->size = length;
+    device_pages_.push_back({start, start + length, pages});
+    return pages;
+}
+
+std::shared_ptr<DevicePages> GuestMemory::held_for_device(uint64_t addr) const {
+    std::shared_lock lock(mutex_);
+    for (auto it = device_pages_.rbegin(); it != device_pages_.rend(); ++it) {
+        if (addr < it->start || addr >= it->end) continue;
+        if (auto pages = it->pages.lock(); pages && pages->kept.empty()) return pages;
+    }
+    return {};
+}
+
+void GuestMemory::keep_device_pages(uint64_t addr, uint64_t size) {
+    for (const auto& held : device_pages_) {
+        if (held.start >= addr + size || addr >= held.end) continue;
+        const auto pages = held.pages.lock();
+        if (!pages) continue;
+        const uint64_t end = std::min(addr + size, pages->start + pages->size);
+        for (uint64_t page = std::max(addr, pages->start); page < end; page += kPage) {
+            // A page the task cannot read has no bytes to take here: a later
+            // use of it stops with its address.
+            if (pages->kept.contains(page) || !covered(page, kPage, kProtRead, true)) continue;
+            auto bytes = std::make_unique_for_overwrite<uint8_t[]>(kPage);
+            std::memcpy(bytes.get(), ptr(page), kPage);
+            pages->kept.emplace(page, std::move(bytes));
+        }
+    }
+}
+
+// Runs operation(host bytes or null, address, offset, length) for each part of
+// the range, null when the task's own mapping has the part.
+template<class Operation>
+bool GuestMemory::each_device_piece(const DevicePages* pages, uint64_t addr, uint64_t n, Operation operation) const {
+    if (!pages || pages->kept.empty()) return operation(static_cast<uint8_t*>(nullptr), addr, uint64_t{0}, n);
+    for (uint64_t at = 0; at < n;) {
+        const uint64_t page = page_floor(addr + at), part = std::min(n - at, page + kPage - (addr + at));
+        const auto kept = pages->kept.find(page);
+        if (!operation(kept == pages->kept.end() ? nullptr : kept->second.get() + (addr + at - page), addr + at, at, part)) return false;
+        at += part;
+    }
+    return true;
+}
+
+bool GuestMemory::device_check(const DevicePages* pages, uint64_t addr, uint64_t size, int need) const {
+    std::shared_lock lock(mutex_);
+    return each_device_piece(pages, addr, size, [&](uint8_t* kept, uint64_t at, uint64_t, uint64_t part) {
+        return kept || checked_access(at, part, need);
+    });
+}
+
+bool GuestMemory::device_read(const DevicePages* pages, uint64_t addr, void* out, size_t n) const {
+    std::shared_lock lock(mutex_);
+    return each_device_piece(pages, addr, n, [&](uint8_t* kept, uint64_t at, uint64_t offset, uint64_t part) {
+        if (!kept && !checked_access(at, part, kProtRead)) return false;
+        std::memcpy(static_cast<uint8_t*>(out) + offset, kept ? kept : base_ + at, size_t(part));
+        return true;
+    });
+}
+
+std::optional<GuestMemory::LockedAccess> GuestMemory::device_access(const DevicePages* pages, uint64_t addr, uint64_t size, int need) const {
+    std::shared_lock lock(mutex_);
+    if ((pages && !pages->kept.empty()) || !checked_access(addr, size, need)) return std::nullopt;
+    return LockedAccess{std::move(lock), ptr(addr)};
+}
+
+bool GuestMemory::device_write(const DevicePages* pages, uint64_t addr, const void* in, size_t n) {
+    std::shared_lock lock(mutex_);
+    return each_device_piece(pages, addr, n, [&](uint8_t* kept, uint64_t at, uint64_t offset, uint64_t part) {
+        if (!kept && !checked_access(at, part, kProtWrite)) return false;
+        std::memcpy(kept ? kept : base_ + at, static_cast<const uint8_t*>(in) + offset, size_t(part));
+        return true;
+    });
+}
+
+bool GuestMemory::device_pages_unmapped(const DevicePages& pages) const {
+    std::shared_lock lock(mutex_);
+    return !pages.kept.empty();
 }
 
 bool GuestMemory::unmap(uint64_t addr, uint64_t size, bool remove_shared_region, int* mach_error) {
@@ -1324,6 +2059,7 @@ bool GuestMemory::unmap(uint64_t addr, uint64_t size, bool remove_shared_region,
 
 bool GuestMemory::unmap_locked(uint64_t addr, uint64_t size, bool remove_shared_region, int* mach_error) {
     const uint64_t end = addr + size;
+    keep_device_pages(addr, size);
     forget_code(addr, size);
     split_at(addr);
     split_at(end);
@@ -1334,6 +2070,7 @@ bool GuestMemory::unmap_locked(uint64_t addr, uint64_t size, bool remove_shared_
             return false;
         }
         if (r.permanent && !remove_shared_region) {
+            remove_user_wires(r.start, r.start + r.size);
             if (!protect_region(r, r.start, r.size, kProtNone)) return false;
             r.prot = r.max_prot = kProtNone;
             ++it;
@@ -1370,14 +2107,21 @@ std::optional<bool> GuestMemory::advise_reusable(uint64_t start, uint64_t end, i
         if (malloc_region && (region.prot != (kProtRead | kProtWrite) || region.max_prot != 7)) return false;
         if (advice == 7) {
             if (!(region.prot & kProtWrite)) return false;
-            if (region.tag != "vm_map" && region.tag != "mmap:anonymous") return unsupported("region " + region.tag);
-            if (region.prot & kProtExec) return unsupported("executable region");
+            // Only the pages of internal objects are dropped (see free_pages), and
+            // to keep them all is as right: the range counts as reusable alone.
+            if ((region.tag != "vm_map" && region.tag != "mmap:anonymous") || (region.prot & kProtExec)) {
+                if (alias == 3 || alias == 9) region.alias = 8;
+                continue;
+            }
             const auto lo = std::max(start, region.start), hi = std::min(end, region.start + region.size);
             // vm_object.c deactivate_pages_in_object leaves wired pages (and
             // their contents) alone; the pages between them are discarded.
             std::optional<std::string> failed;
             const auto discard = [&](uint64_t from, uint64_t to) {
                 if (from >= to) return true;
+                // Just this part is counted: an allocator advises page after page of a large region, and other
+                // threads, also with the IPC domain locked, wait for the map meanwhile.
+                const uint64_t held = region.commit_chunk ? committed_bytes(ptr(from), to - from) : 0;
                 // Private, unshared anonymous pages may be discarded immediately.
                 // Recommit zero pages with their old protection and logical mapping.
                 if (region.anonymous_section) {
@@ -1395,14 +2139,19 @@ std::optional<bool> GuestMemory::advise_reusable(uint64_t start, uint64_t end, i
 #endif
                     failed = std::string(region.sparse ? "decommit" : "recommit") + " failed (" + std::to_string(error) + ")";
                 }
+                if (held && !failed) regions_.add_committed(region, committed_bytes(ptr(from), to - from) - held);
                 return !failed;
+            };
+            const auto failure = [&] {
+                if (region.commit_chunk) regions_.refresh_committed(lo, hi - lo);
+                return unsupported(*failed);
             };
             uint64_t from = lo;
             for (auto wired = wire_depth_.lower_bound(lo); wired != wire_depth_.end() && wired->first < hi; ++wired) {
-                if (!discard(from, wired->first)) return unsupported(*failed);
+                if (!outside_device_pages(from, wired->first, discard)) return failure();
                 from = wired->first + kPage;
             }
-            if (!discard(from, hi)) return unsupported(*failed);
+            if (from < hi && !outside_device_pages(from, hi, discard)) return failure();
             if (alias == 3 || alias == 9) region.alias = 8;
         } else if (advice == 8 && alias == 8) region.alias = 9;
     }
@@ -1416,12 +2165,19 @@ bool GuestMemory::attach_page(uint64_t address, const SectionPage& page, int pro
     // cannot leave a Windows view without a backing record.
     auto [entry, inserted] = section_pages_.emplace(address, page);
     if (!inserted) return false;
+    try {
+        if (page.anonymous_object) shared_pages_.emplace(page.anonymous_object.get(), address);
+    } catch (...) {
+        section_pages_.erase(entry);
+        throw;
+    }
     if (MapViewOfFile3(page.handle.get(), GetCurrentProcess(), ptr(address), page.offset, kPage,
                        MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0) == ptr(address)) {
         DWORD previous;
         if (VirtualProtect(ptr(address), kPage, win_prot(prot), &previous)) return true;
         UnmapViewOfFile2(GetCurrentProcess(), ptr(address), MEM_PRESERVE_PLACEHOLDER);
     }
+    shared_pages_.erase({page.anonymous_object.get(), address});
     section_pages_.erase(entry);
     return false;
 }
@@ -1457,7 +2213,7 @@ int GuestMemory::export_memory_entry(uint64_t source, uint64_t size, int request
     // named. Attach its accounting metadata to every existing alias while
     // their lifetimes and map tables are stable. This is an export-only cost.
     std::lock_guard lifetime(memory_lifetime_mutex);
-    std::vector<std::unique_lock<std::shared_mutex>> map_locks;
+    std::vector<std::unique_lock<MapMutex>> map_locks;
     map_locks.reserve(live_memories.size());
     for (auto* memory : live_memories) map_locks.emplace_back(memory->mutex_);
     return extract_locked(source, size, requested_prot, protection_is_mask, backing, allowed_prot,
@@ -1478,6 +2234,7 @@ int GuestMemory::extract_locked(uint64_t source, uint64_t size, int requested_pr
         size = std::min(size, first.start + first.size - source);
     }
     if (!covered(source, size, kProtNone)) return 1;
+    if (!copy_deferred_files(source, size)) return 6;
     int permitted = 7, maximum = 7;
     for (auto it = std::prev(regions_.upper_bound(source)); it != regions_.end() && it->first < source + size; ++it) {
         permitted &= it->second.prot;
@@ -1520,6 +2277,10 @@ int GuestMemory::extract_locked(uint64_t source, uint64_t size, int requested_pr
     // cannot be migrated from a private allocation without changing wiring.
     for (auto it = std::prev(regions_.upper_bound(source)); it != regions_.end() && it->first < source + size; ++it) {
         const auto& region = it->second;
+        if (region.private_vnode) {
+            unsupported = "sharing an unshadowed private vnode view";
+            return 0;
+        }
         if (region.purgeable_object && !region.purgeable_object->section) {
             unsupported = "exporting a private host purgeable object";
             return 0;
@@ -1603,6 +2364,7 @@ int GuestMemory::extract_locked(uint64_t source, uint64_t size, int requested_pr
                         detached.object_origin = original.start;
                         detached.sparse = true;
                         detached.anonymous_object = object;
+                        regions_.recount(detached);
                     } else if (!host_protect(at, kPage, original.prot)) {
                         unsupported = "restoring source protection after a failed shared export";
                     }
@@ -1613,6 +2375,7 @@ int GuestMemory::extract_locked(uint64_t source, uint64_t size, int requested_pr
             region.object_origin = region.start;
             region.sparse = true;
             region.anonymous_object = std::move(object);
+            regions_.recount(region);
         }
         for (auto it = std::prev(regions_.upper_bound(source)); it != regions_.end() && it->first < source + size; ++it) {
             auto& region = it->second;
@@ -1634,6 +2397,7 @@ int GuestMemory::extract_locked(uint64_t source, uint64_t size, int requested_pr
                 for (auto at = start; at < end; at += kPage)
                     piece.file_pages.push_back(file_pages_.at(at));
             } else if (region.anonymous_section) {
+                if (!local_remap && region.purgeable_object) region.purgeable_object->exported = true;
                 if (!local_remap && !region.purgeable_object && !region.readonly_file_section) {
                     const auto object = region.anonymous_object ? region.anonymous_object : anonymous_object_for(region.anonymous_section);
                     for (auto* memory : live_memories) memory->bind_anonymous_object(object);
@@ -1799,14 +2563,19 @@ int GuestMemory::map_memory_entry(uint64_t& target, uint64_t size, const std::sh
             if (copied != size) return 4;
             // Prepare metadata before committing; every failure leaves the
             // destination absent and preserves the source/entry references.
-            std::map<uint64_t, Region> prepared;
+            RegionMap prepared;
+            prepared.base = base_;
             prepared.emplace(address, Region{address, size, current, "vm_map:memory-copy", maximum});
             prepared.at(address).inheritance = inheritance;
-            if (overwrite) forget_code(address, size);
+            if (overwrite) {
+                forget_code(address, size);
+                keep_device_pages(address, size);
+            }
             if (!host_commit(address, size, kProtRead | kProtWrite, !overwrite)) return 6;
             std::memcpy(ptr(address), bytes.data(), size);
             if (!host_protect(address, size, current)) {
                 host_decommit(address, size);
+                if (overwrite) regions_.refresh_committed(address, size);
                 return 6;
             }
             if (overwrite) carve(address, size);
@@ -1832,7 +2601,8 @@ int GuestMemory::install_shared_locked(uint64_t address, uint64_t size, const Me
     // Stage all references (including overlapping source pages) before
     // vm_map_remap_range_allocate. Only a checked fault attaches a new view.
     try {
-        std::map<uint64_t, Region> prepared;
+        RegionMap prepared;
+        prepared.base = base_;
         decltype(file_pages_) files;
         decltype(file_view_pages_) views;
         uint64_t consumed = 0;
@@ -1911,6 +2681,7 @@ int GuestMemory::remap_shared(uint64_t& target, uint64_t source, uint64_t size, 
     // reusing a source address cannot change the identity of the destination.
     std::unique_lock lock(mutex_);
     if (!covered(source, size, kProtNone)) return 1;
+    if (!copy_deferred_files(source, size)) return 6;
     if (anywhere) {
         overwrite = false; // vm_map_locate_space never removes entries
         if (mask == UINT64_MAX) return 3;
@@ -1972,7 +2743,7 @@ int GuestMemory::remap_shared(uint64_t& target, uint64_t source, uint64_t size, 
 }
 
 int GuestMemory::remap_copy(uint64_t target, uint64_t source, uint64_t size, bool overwrite,
-                            int& current, int& maximum, std::string& unsupported, uint8_t inheritance) {
+                            int& current, int& maximum, std::string& unsupported, uint8_t inheritance, bool asked) {
     // xnu-10002.81.5 osfmk/vm/vm_map.c vm_map_remap_extract collects the
     // intersection for the legacy OUT arguments and preserves each entry's
     // own protections. An eager private copy has independent subsequent writes.
@@ -1983,33 +2754,46 @@ int GuestMemory::remap_copy(uint64_t target, uint64_t source, uint64_t size, boo
         return 0;
     }
     std::vector<Region> pieces;
-    current = maximum = 7;
+    if (!asked) current = maximum = 7;
     for (auto it = std::prev(regions_.upper_bound(source)); it != regions_.end() && it->first < source + size; ++it) {
         auto piece = it->second;
+        if (asked && !(piece.max_prot & kProtRead)) return 2; // KERN_PROTECTION_FAILURE: required_max_prot
         if (piece.purgeable_object) {
             unsupported = "copying a purgeable VM object";
             return 0;
         }
         const auto start = std::max(source, piece.start);
         piece.size = std::min(source + size, piece.start + piece.size) - start;
-        piece.start = target + (start - source);
-        if (piece.sparse && !touch_sparse(piece, start, start + piece.size)) return 6;
+        // vm_map_remap_extract clips the new entry only. A chunk fault
+        // needs the original source end, even for a copy of its last page.
+        if (piece.sparse && !touch_sparse(it->second, start, start + piece.size)) return 6;
         if (piece.file_eof && !touch_file_view(piece, start, start + piece.size)) {
             // vm_map_copyin would copy-on-write the vnode object and fault later.
             unsupported = "copying vnode pages beyond EOF";
             return 0;
         }
+        piece.start = target + (start - source);
         piece.file_eof.reset();
+        piece.private_vnode = false;
         piece.is_shared = false;
         piece.inheritance = inheritance;
         piece.anonymous_section.reset();
         piece.anonymous_object.reset();
+        piece.cache_template.reset();
         piece.sparse = piece.aliased = false; // the private memmove below materializes this snapshot
+        piece.file_source.reset();
+        piece.file_origin = piece.file_size = 0;
+        piece.commit_chunk = 0;
+        piece.readonly_file_section = false;
         piece.tag = "vm_remap:copy";
         piece.shared_cache_file_id = 0;
         // vm_map.c::vm_map_entry_copy clears vme_permanent; only the
         // VM_PROT_COPY remap variant restores it in vm_map_remap_extract.
         piece.permanent = piece.immutable_submap_entry = false;
+        if (asked) {
+            piece.prot = current;
+            piece.max_prot = maximum;
+        }
         current &= piece.prot;
         maximum &= piece.max_prot;
         pieces.push_back(std::move(piece));
@@ -2029,10 +2813,24 @@ int GuestMemory::remap_copy(uint64_t target, uint64_t source, uint64_t size, boo
 #ifdef _WIN32
         const uint64_t low = std::max(target, old.start), high = std::min(target + size, old.start + old.size);
         const auto page = section_pages_.lower_bound(low);
-        if (old.anonymous_section || (page != section_pages_.end() && page->first < high)) views.emplace_back(low, high - low);
+        // A deferred private Mach-O segment is backed by one-page views or
+        // placeholders. Detach just the replaced range, leaving both sides
+        // with their original file offsets for subsequent first faults.
+        if (old.anonymous_section || old.file_source || (page != section_pages_.end() && page->first < high))
+            views.emplace_back(low, high - low);
 #endif
-        if ((old.prot & kProtExec) || (old.tag != "vm_map" && old.tag != "mmap:anonymous" && old.tag != "vm_remap:copy")) {
-            unsupported = "overwriting an executable or non-anonymous destination";
+        // xnu-10002.81.5 vm_map.c:19167 vm_map_remap_range_allocate
+        // uses vm_map_delete for VM_FLAGS_OVERWRITE. The data segments
+        // installed by exec.cpp map_image are private entries. Replacing a
+        // non-executable one does not write the image or change its other
+        // mappings. Retain the protections of the extracted source above.
+        const bool image_data = old.tag.starts_with("exec:") && !(old.max_prot & kProtExec) &&
+                                !old.file_eof && !old.is_shared && !old.aliased;
+        if ((old.prot & kProtExec) || (!image_data && old.tag != "vm_map" &&
+            old.tag != "mmap:anonymous" && old.tag != "vm_remap:copy")) {
+            unsupported = "overwriting unsupported destination " + old.tag + " protection " +
+                std::to_string(old.prot) + "/" + std::to_string(old.max_prot) +
+                " length " + std::to_string(size);
             return 0;
         }
     }
@@ -2050,6 +2848,7 @@ int GuestMemory::remap_copy(uint64_t target, uint64_t source, uint64_t size, boo
         std::memcpy(snapshot.get(), bytes, size);
         bytes = snapshot.get();
     }
+    keep_device_pages(target, size);
     for (const auto& [low, length] : views)
         if (!host_decommit(low, length)) {
             unsupported = "host could not detach the overwritten shared pages";
@@ -2058,15 +2857,18 @@ int GuestMemory::remap_copy(uint64_t target, uint64_t source, uint64_t size, boo
     if (!host_ranges(base_, target, size, [&](uint64_t a, uint64_t n, bool view_area) {
         // A placeholder is a hole here; anything else in this area is committed.
         MEMORY_BASIC_INFORMATION info{};
-        if (view_area && VirtualQuery(ptr(a), &info, sizeof info) && info.State == MEM_RESERVE) return commit_private(ptr(a), n);
+        if ((view_area || (a >= kCacheBase && a < kCacheEnd)) &&
+            VirtualQuery(ptr(a), &info, sizeof info) && info.State == MEM_RESERVE) return commit_private(ptr(a), n);
         return VirtualAlloc(ptr(a), n, MEM_COMMIT, PAGE_READWRITE) != nullptr;
     })) {
+        if (overwrite) regions_.refresh_committed(target, size);
         if (views.empty()) return 6; // KERN_RESOURCE_SHORTAGE
         unsupported = "host has no memory to replace the overwritten shared pages";
         return 0;
     }
 #endif
     if (!host_protect(target, size, kProtRead | kProtWrite)) {
+        if (overwrite) regions_.refresh_committed(target, size);
         unsupported = "host could not prepare destination pages";
         return 0;
     }
@@ -2095,23 +2897,124 @@ bool GuestMemory::set_access_behavior(uint64_t start, uint64_t end, uint8_t beha
     return true;
 }
 
+int GuestMemory::mach_protect(uint64_t addr, uint64_t size, int prot, bool set_max, bool copy,
+                              std::string& unsupported) {
+    // xnu-10002.81.5 vm/vm_map.c::vm_map_protect. Hold the map exclusively
+    // from checking all entries through committing the new protection.
+    // Otherwise concurrent fixed replacement could evade the max_prot check.
+    if ((addr | size) & (kPage - 1)) return 4;
+    if (!size) return 0;
+    if (addr >= kAddressLimit || size > kAddressLimit - addr) return 1;
+    std::unique_lock lock(mutex_);
+    bool shared = false;
+    auto it = regions_.upper_bound(addr);
+    if (it == regions_.begin()) return 1;
+    --it;
+    for (auto at = addr; at < addr + size; ++it) {
+        if (it == regions_.end() || it->first > at) return 1; // KERN_INVALID_ADDRESS
+        const auto& r = it->second;
+        at = r.start + r.size;
+        if (at <= addr) return 1;
+        // xnu-10002.81.5 vm_fault.c vm_fault_page: writes to a private
+        // mapping belong to its shadow. Materialize that shadow before
+        // allowing writable fastmem access, as for VM_PROT_COPY.
+        if (r.private_vnode && !set_max && (prot & kProtWrite)) shared = true;
+        if (copy) {
+            // VM_PROT_COPY remaps over the original range. The private
+            // writable data case used by dyld already has private bytes.
+            if (r.permanent || r.immutable_submap_entry) return check_permanent_overwrite(addr, size);
+            if (r.purgeable_object) {
+                unsupported = "VM_PROT_COPY on a purgeable object";
+                return 0;
+            }
+            if (((r.prot | prot) & kProtExec) || !(r.max_prot & kProtWrite) || !(r.prot & kProtRead)) {
+                unsupported = "VM_PROT_COPY on executable, unreadable or immutable mapping";
+                return 0;
+            }
+            shared |= r.aliased || bool(r.file_eof);
+        }
+        if (prot & ~r.max_prot) return 2; // KERN_PROTECTION_FAILURE
+    }
+    if (shared) {
+#ifdef _WIN32
+        // vm_map.c vm_map_protect -> vm_map_remap(copy=TRUE). Snapshot
+        // shared objects before dropping any view. Each new section is
+        // private and fully populated before fastmem can fault it in.
+        std::vector<Region> copies;
+        for (auto src = std::prev(regions_.upper_bound(addr)); src != it; ++src) {
+            const auto& r = src->second;
+            if (!copy && !r.private_vnode) continue;
+            if (!r.aliased && !r.file_eof) continue;
+            const auto start = std::max(addr, r.start);
+            const auto length = std::min(addr + size, r.start + r.size) - start;
+            if (!page_views(start)) {
+                unsupported = "VM_PROT_COPY outside host section-view ranges";
+                return 0;
+            }
+            if (!covered(start, length, kProtRead, true)) {
+                if (!r.file_eof) return 6;
+                unsupported = "VM_PROT_COPY of unavailable vnode pages";
+                return 0;
+            }
+            HANDLE handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                                DWORD(length >> 32), DWORD(length), nullptr);
+            if (!handle) { report_host_memory(length, GetLastError()); return 6; }
+            std::shared_ptr<void> section(handle, CloseHandle);
+            void* view = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, SIZE_T(length));
+            if (!view) return 6;
+            std::memcpy(view, ptr(start), length);
+            UnmapViewOfFile(view);
+            Region replacement{start, length, r.prot, "vm_remap:copy", r.max_prot, r.alias, r.behavior};
+            replacement.inheritance = r.inheritance;
+            replacement.anonymous_section = std::move(section);
+            replacement.object_origin = start;
+            replacement.sparse = true;
+            copies.push_back(std::move(replacement));
+        }
+        split_at(addr);
+        split_at(addr + size);
+        for (auto& replacement : copies) {
+            keep_device_pages(replacement.start, replacement.size);
+            if (!host_decommit(replacement.start, replacement.size)) {
+                unsupported = "host could not detach VM_PROT_COPY views";
+                return 0;
+            }
+            auto& entry = regions_.at(replacement.start);
+            entry = std::move(replacement);
+            regions_.recount(entry);
+        }
+#else
+        unsupported = "VM_PROT_COPY of shared objects on this host";
+        return 0;
+#endif
+    }
+    return protect_locked(addr, size, prot, set_max) ? 0 : 1;
+}
+
 bool GuestMemory::protect(uint64_t addr, uint64_t size, int prot, bool set_max) {
     if ((addr | size) & (kPage - 1)) return false;
     std::unique_lock lock(mutex_);
+    return protect_locked(addr, size, prot, set_max);
+}
+
+bool GuestMemory::protect_locked(uint64_t addr, uint64_t size, int prot, bool set_max) {
     if (!covered(addr, size, kProtNone)) return false;
     const auto end = addr + size;
     split_at(addr);
     split_at(end);
     auto first = regions_.lower_bound(addr), last = regions_.lower_bound(end);
-    if (set_max) for (auto it = first; it != last; ++it)
-        if (prot & ~it->second.max_prot) return false;
+    for (auto it = first; it != last; ++it)
+        if (((set_max || it->second.immutable_submap_entry) && (prot & ~it->second.max_prot)) ||
+            (!set_max && it->second.private_vnode && (prot & kProtWrite))) return false;
     if (!(prot & kProtExec) || (prot & kProtWrite)) forget_code(addr, size);
     for (auto it = first; it != last; ++it) {
         auto& r = it->second;
         // vm_map.c::vm_map_protect intersects current permission with a lowered maximum.
         const int current = set_max ? r.prot & prot : prot;
         if (current != r.prot && !protect_region(r, r.start, r.size, current)) {
-            for (auto undo = first; undo != it; ++undo)
+            // One VM entry can span several host allocations. A later
+            // VirtualProtect failure also leaves a prefix of this entry.
+            for (auto undo = first; undo != std::next(it); ++undo)
                 protect_region(undo->second, undo->first, undo->second.size, undo->second.prot);
             return false;
         }
@@ -2132,7 +3035,7 @@ std::optional<uint64_t> GuestMemory::find_free(uint64_t size, uint64_t hint, uin
 
 std::optional<uint64_t> GuestMemory::find_free_locked(uint64_t size, uint64_t hint, uint64_t align) const {
     size = page_ceil(size);
-    if (!size || size > kAddressLimit) return std::nullopt;
+    if (!base_ || !size || size > kAddressLimit) return std::nullopt;
     const auto end_of = [](const auto& entry) { return entry->second.start + entry->second.size; };
     uint64_t gap = std::max<uint64_t>(hint, kPage); // where free memory starts, up to `it`
     auto it = regions_.upper_bound(gap);
@@ -2171,6 +3074,9 @@ void GuestMemory::note_gap(uint64_t address) {
     const auto next = regions_.upper_bound(address);
     const uint64_t start = next == regions_.begin() ? 0 : std::prev(next)->second.start + std::prev(next)->second.size;
     if (start > address || start >= kAddressLimit) return;
+    // As in vm_map_store_entry_unlink, back up for a newly opened
+    // hole. A removal may extend an earlier gap across the previous fit.
+    if (start < first_fit_.address) first_fit_ = {};
     auto& longest = gaps_[size_t(start / kGapChunk)];
     longest = std::max(longest, uint32_t(((next == regions_.end() ? kAddressLimit : next->second.start) - start) / kPage));
 }
@@ -2180,14 +3086,39 @@ bool GuestMemory::permits(uint64_t addr, uint64_t size, int need) const {
     return covered(addr, size, need);
 }
 
+bool GuestMemory::checked_access(uint64_t addr, uint64_t size, int need) const {
+    // XNU vm_map_lookup and vm_fault: the entry still determines
+    // permissions, and a first access must materialize the backing.
+    // Reuse only a page already checked and touched by this thread. A
+    // dynamic file EOF or shared object accounting needs the normal path.
+    if (!size || size > kPage - (addr & (kPage - 1)) || addr >= kAddressLimit)
+        return covered(addr,size,need,true);
+    struct Hit { uint64_t id, version, page; int prot; };
+    static thread_local Hit recent[64]{};
+    const uint64_t page = page_floor(addr);
+    auto& hit = recent[((page >> 14) ^ (page >> 20)) & 63];
+    if (hit.page == page && hit.id == mutex_.id && hit.version == mutex_.version)
+        return (hit.prot & need) == need;
+    auto next = regions_.upper_bound(addr);
+    if (next == regions_.begin()) return false;
+    const Region& r = std::prev(next)->second;
+    if (r.start > page || r.start + r.size < page + kPage || r.file_eof ||
+        r.anonymous_object || r.purgeable_object)
+        return covered(addr,size,need,true);
+    if ((r.prot & need) != need) return false;
+    if (r.sparse && !touch_sparse(r,addr,addr+size)) return false;
+    hit = {mutex_.id,mutex_.version,page,r.prot};
+    return true;
+}
+
 bool GuestMemory::check(uint64_t addr, uint64_t size, int need) const {
     std::shared_lock lock(mutex_);
-    return covered(addr, size, need, need != kProtNone);
+    return need == kProtNone ? covered(addr,size,need) : checked_access(addr,size,need);
 }
 
 std::optional<GuestMemory::LockedAccess> GuestMemory::lock_access(uint64_t addr, uint64_t size, int need) const {
     std::shared_lock lock(mutex_);
-    if (!covered(addr, size, need, true)) return std::nullopt;
+    if (!checked_access(addr, size, need)) return std::nullopt;
     return LockedAccess{std::move(lock), ptr(addr)};
 }
 
@@ -2196,14 +3127,31 @@ bool GuestMemory::fetch_instructions(uint64_t addr, uint32_t* words, size_t coun
     if (count > kAddressLimit / sizeof(*words)) return false;
     const size_t bytes = count * sizeof(*words);
     std::shared_lock lock(mutex_);
-    if (!covered(addr, bytes, kProtExec, true)) return false;
+    if (!checked_access(addr, bytes, kProtExec)) return false;
+    std::memcpy(words, ptr(addr), bytes);
+    return true;
+}
+
+// Old translation hints may now point into an unrelated mapping. Only
+// fault in executable pages of the initial images and the shared cache,
+// or a specifically tracked bundle mapping, under the same map lock.
+bool GuestMemory::fetch_image_instructions(uint64_t addr, uint32_t* words, size_t count, std::string_view mapping) const {
+    std::shared_lock lock(mutex_);
+    const auto next = regions_.upper_bound(addr);
+    if (next == regions_.begin()) return false;
+    const auto& r = std::prev(next)->second;
+    if (addr - r.start >= r.size || count > (r.size - (addr - r.start)) / sizeof(*words) ||
+        (r.prot & (kProtExec | kProtWrite)) != kProtExec ||
+        (mapping.empty() ? !(r.tag == "dyld-cache" || r.tag.starts_with("exec:")) : r.tag != mapping)) return false;
+    const size_t bytes = count * sizeof(*words);
+    if (!checked_access(addr, bytes, kProtExec)) return false;
     std::memcpy(words, ptr(addr), bytes);
     return true;
 }
 
 std::optional<uint64_t> GuestMemory::read_atomic(uint64_t addr, size_t width) const {
     std::shared_lock lock(mutex_);
-    if ((width != 4 && width != 8) || (addr & (width - 1)) || !covered(addr, width, kProtRead, true)) return {};
+    if ((width != 4 && width != 8) || (addr & (width - 1)) || !checked_access(addr, width, kProtRead)) return {};
     if (width == 4) return std::atomic_ref(*reinterpret_cast<uint32_t*>(ptr(addr))).load();
     return std::atomic_ref(*reinterpret_cast<uint64_t*>(ptr(addr))).load();
 }
@@ -2215,6 +3163,15 @@ std::optional<Region> GuestMemory::region_at(uint64_t addr) const {
     --it;
     if (it->second.start + it->second.size <= addr) return std::nullopt;
     return it->second;
+}
+
+std::optional<GuestMemory::ObjectAt> GuestMemory::object_at(uint64_t addr) const {
+    std::shared_lock lock(mutex_);
+    auto it = regions_.upper_bound(addr);
+    if (it == regions_.begin()) return std::nullopt;
+    const auto& region = std::prev(it)->second;
+    if (region.start + region.size <= addr) return std::nullopt;
+    return ObjectAt{region.anonymous_object, region.object_origin};
 }
 
 std::optional<std::pair<const void*, uint64_t>> GuestMemory::object_identity(uint64_t addr) const {
@@ -2270,18 +3227,38 @@ uint64_t GuestMemory::mapped_bytes() const {
 }
 
 GuestMemory::TaskUsage GuestMemory::task_usage() const {
+    static const bool check = std::getenv("IPA_CHECK_USAGE") != nullptr;
     std::shared_lock lock(mutex_);
+    std::unique_lock faults(sparse_mutex_, std::defer_lock);
+    if (check) faults.lock();
+    TaskUsage usage{regions_.sums.internal + regions_.committed, regions_.sums.external, regions_.sums.regions,
+                    regions_.sums.virtual_size};
+    for (const auto start : regions_.marked) usage.internal += count_resident(start, regions_.at(start).size) * kPage;
+    if (check) {
+        const auto walked = walk_usage();
+        if (usage.internal != walked.internal || usage.external != walked.external || usage.regions != walked.regions ||
+            usage.virtual_size != walked.virtual_size) {
+            std::fprintf(stderr, "[memory] the sums are wrong: internal %#llx for %#llx, external %#llx for %#llx, "
+                         "%llu for %llu regions of %#llx for %#llx\n", usage.internal + 0ull, walked.internal + 0ull,
+                         usage.external + 0ull, walked.external + 0ull, usage.regions + 0ull, walked.regions + 0ull,
+                         usage.virtual_size + 0ull, walked.virtual_size + 0ull);
+            std::abort();
+        }
+    }
+    return usage;
+}
+
+GuestMemory::TaskUsage GuestMemory::walk_usage() const {
     TaskUsage usage;
     for (const auto& [start, r] : regions_) {
-        if (r.tag.starts_with("dyld-cache") || r.tag.starts_with("commpage")) continue;
+        const auto kind = usage_kind(r);
+        if (kind == Region::Counted::skipped) continue;
         ++usage.regions;
         usage.virtual_size += r.size;
-        if (r.sparse) {
-            usage.internal += count_resident(start, r.size) * kPage;
-            continue;
-        }
-        const bool file = r.file_eof || r.tag.starts_with("mmap:/") || r.tag.starts_with("exec:") || r.tag.starts_with("dyld-pager:");
-        (file ? usage.external : usage.internal) += r.size;
+        if (kind == Region::Counted::external) usage.external += r.size;
+        else if (kind == Region::Counted::internal) usage.internal += r.size;
+        else if (kind == Region::Counted::chunked) usage.internal += committed_bytes(base_ + start, r.size);
+        else usage.internal += count_resident(start, r.size) * kPage;
     }
     return usage;
 }
@@ -2318,12 +3295,38 @@ void GuestMemory::account_purgeable_wire(uint64_t address, bool added) {
     }
 }
 
+#ifdef _WIN32
+// Windows locks pages against the minimum working set, which starts at 50 host pages. xnu wires against the task and
+// global wire limits instead, so make room for the rest of the request and try again.
+static bool lock_host_pages(void* at, uint64_t size, uint64_t rest) {
+    if (VirtualLock(at, size)) return true;
+    if (GetLastError() != ERROR_WORKING_SET_QUOTA) return false;
+    static std::mutex quota_mutex;
+    std::lock_guard changing(quota_mutex);
+    SIZE_T minimum = 0, maximum = 0;
+    DWORD quota = 0;
+    if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &quota)) return false;
+    const SIZE_T more = SIZE_T(rest) + (SIZE_T(1) << 20);
+    minimum += more;
+    // Windows removes every page above the maximum at once, even when it is not enforced later. For an App of 3 GB that
+    // takes a quarter of a second, and all its threads then fault their pages in again. Leave room for all of it.
+    MEMORYSTATUSEX memory{sizeof memory};
+    if (GlobalMemoryStatusEx(&memory)) maximum = std::max(maximum, SIZE_T(memory.ullTotalPhys));
+    if (maximum < minimum + more) maximum = minimum + more;
+    return SetProcessWorkingSetSizeEx(GetCurrentProcess(), minimum, maximum,
+                                      QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE) && VirtualLock(at, size);
+}
+#endif
+
 int GuestMemory::wire_pages(uint64_t address, uint64_t size, bool wiring) {
     // xnu-10002.81.5 kern_mman.c::mlock/munlock, vm_map.c::vm_map_{wire,unwire}.
     const uint64_t start = page_floor(address), end = page_ceil(address + size);
     if (size && (size > UINT64_MAX - address || end <= start)) return 22;
     if (wiring && !size) return 0;
     if (start == end) return 0;
+    // vm_map_wire_nested waits for an entry that another thread is wiring (in_transition).
+    std::unique_lock one_at_a_time(wiring_mutex_, std::defer_lock);
+    if (wiring) one_at_a_time.lock();
     std::unique_lock lock(mutex_);
     if (!covered(start, wiring ? end - start : kPage, kProtNone)) return 12;
     auto release = [&](uint64_t page) {
@@ -2351,52 +3354,65 @@ int GuestMemory::wire_pages(uint64_t address, uint64_t size, bool wiring) {
         }
         return 0;
     }
+    // vm_map_wire_nested counts the wire first and marks the entries in_transition. Then it unlocks the map for
+    // vm_fault_wire. To bring in and lock a large range can take half a second, and every thread that maps memory
+    // would wait for it, with the kernel lock in its hand. A range that is removed meanwhile loses its wires.
+    std::vector<uint64_t> added; // the pages without a wire before
     for (uint64_t page = start; page < end; page += kPage) {
-        auto it = wire_depth_.find(page);
-        if (it != wire_depth_.end()) {
-            if (it->second < UINT16_MAX) { ++it->second; continue; }
-        } else {
-#ifdef _WIN32
-            const auto& r = std::prev(regions_.upper_bound(page))->second;
-            bool locked = !r.sparse || (r.prot && touch_sparse(r, page, page + kPage));
-            if (locked && !VirtualLock(ptr(page), kPage)) {
-                // Windows locks pages against the minimum working set, which
-                // starts at 50 host pages. xnu wires against the task and
-                // global wire limits instead, so make room for the rest of
-                // the request and try again.
-                locked = false;
-                SIZE_T minimum = 0, maximum = 0;
-                DWORD quota = 0;
-                if (GetLastError() == ERROR_WORKING_SET_QUOTA &&
-                    GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &quota)) {
-                    const SIZE_T more = SIZE_T(end - page) + (SIZE_T(1) << 20);
-                    minimum += more;
-                    if (maximum < minimum + more) maximum = minimum + more;
-                    locked = SetProcessWorkingSetSizeEx(GetCurrentProcess(), minimum, maximum,
-                                                        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE) &&
-                             VirtualLock(ptr(page), kPage) != FALSE;
-                }
-            }
-#else
-            bool locked = mlock(ptr(page), kPage) == 0;
-#endif
-            if (locked) {
-                wire_depth_.emplace(page, 1);
-                account_purgeable_wire(page, true);
-                continue;
-            }
+        const auto [it, inserted] = wire_depth_.try_emplace(page, 0u);
+        if (it->second == UINT16_MAX) {
+            for (uint64_t undo = start; undo < page; undo += kPage) release(undo);
+            return covered(page, kPage, kProtRead) ? 35 : 13;
         }
-        for (uint64_t undo = start; undo < page; undo += kPage) release(undo);
-        return covered(page, kPage, kProtRead) ? 35 : 13;
+        ++it->second;
+        if (!inserted) continue;
+        account_purgeable_wire(page, true);
+        added.push_back(page);
     }
-    return 0;
-}
-
-uint64_t GuestMemory::TaskUsage::available_memory() const {
-    // xnu-10002.81.5 kern_memorystatus.c::memorystatus_available_memory_internal.
-    // No guest task has dirty tracking or an explicit Jetsam footprint limit.
-    constexpr uint64_t limit = uint64_t(INT32_MAX) & ~uint64_t((1 << 20) - 1);
-    return limit > internal ? limit - internal : 0;
+    lock.unlock();
+    constexpr size_t batch = 64; // pages, 1 MiB
+    std::optional<uint64_t> failed;
+    for (size_t i = 0; i < added.size() && !failed;) {
+        size_t n = 1;
+        while (n < batch && i + n < added.size() && added[i + n] == added[i] + n * kPage) ++n;
+        const uint64_t from = added[i], to = from + n * kPage;
+        i += n;
+        mutex_.let_writers_in();
+        std::shared_lock reading(mutex_);
+        const auto fetch = [&](uint64_t page) {
+            const auto after = regions_.upper_bound(page);
+            if (after == regions_.begin()) return false;
+            const auto& r = std::prev(after)->second;
+#ifdef _WIN32
+            return page < r.start + r.size && (!r.sparse || (r.prot && touch_sparse(r, page, page + kPage)));
+#else
+            return page < r.start + r.size;
+#endif
+        };
+        const auto wired = [&](uint64_t page) { return wire_depth_.contains(page); }; // not removed since
+        bool whole = true;
+        for (uint64_t page = from; page < to && whole; page += kPage) whole = wired(page) && fetch(page);
+#ifdef _WIN32
+        whole = whole && lock_host_pages(ptr(from), to - from, end - from);
+        for (uint64_t page = from; page < to && !whole; page += kPage) {
+            if (!wired(page)) continue;
+            if (!fetch(page) || !lock_host_pages(ptr(page), kPage, end - page)) { failed = page; break; }
+        }
+        // xnu-10002.81.5 osfmk/vm/vm_fault.c vm_fault_wire: a successfully wired page is resident immediately. In
+        // particular a clean shared-cache mapping cannot wait for the next background working-set scan to reflect
+        // its wire.
+        for (uint64_t page = from; page < to && !failed; page += kPage)
+            if (wired(page)) set_resident(page / kPage);
+#else
+        for (uint64_t page = from; page < to; page += kPage)
+            if (wired(page) && (!fetch(page) || mlock(ptr(page), kPage))) { failed = page; break; }
+#endif
+    }
+    if (!failed) return 0;
+    lock.lock();
+    const int error = covered(*failed, kPage, kProtRead) ? 35 : 13;
+    for (uint64_t undo = start; undo < end; undo += kPage) release(undo);
+    return error;
 }
 
 void GuestMemory::add_vm_events(uint64_t& zero_fills, uint64_t& purges) const {
@@ -2416,6 +3432,7 @@ std::optional<std::vector<uint8_t>> GuestMemory::residency(uint64_t addr, uint64
     GetSystemInfo(&info);
     const size_t stride = kPage / info.dwPageSize;
     std::vector<PSAPI_WORKING_SET_EX_INFORMATION> host;
+    bool snapshot = out.size() > 1024;
 #endif
     for (size_t i = 0; i < out.size();) {
         const uint64_t at = addr + i * kPage;
@@ -2429,18 +3446,35 @@ std::optional<std::vector<uint8_t>> GuestMemory::residency(uint64_t addr, uint64
         size_t pages = size_t(std::min(addr + size, r.start + r.size) - at) / kPage;
         const bool file = r.file_eof || r.tag.starts_with("mmap:/") || r.tag.starts_with("dyld-cache");
 #ifdef _WIN32
-        if (!r.sparse) {
+        const bool marked = r.sparse && !r.commit_chunk;
+        if (!marked) {
             pages = std::min(pages, size_t(1024));
             host.resize(pages * stride);
             for (size_t p = 0; p < host.size(); ++p) host[p].VirtualAddress = ptr(at + p * info.dwPageSize);
+            // kern_mman.c mincore queries long ranges in parts. For a
+            // multi-batch result let writers through during the host walk.
+            // Keep the file flags, holes and wires from one map version:
+            // after a conflict restart once under the ordinary read lock.
+            const auto version = mutex_.version;
+            if (snapshot) lock.unlock();
             if (!QueryWorkingSetEx(GetCurrentProcess(), host.data(), DWORD(host.size() * sizeof host[0]))) return {};
+            if (snapshot) {
+                lock.lock();
+                if (version != mutex_.version) {
+                    snapshot = false;
+                    std::fill_n(out.begin(), i, uint8_t{0x80});
+                    if (wired_bytes) *wired_bytes = 0;
+                    i = 0;
+                    continue;
+                }
+            }
         }
 #endif
         for (size_t j = 0; j < pages; ++j) {
             const uint64_t address = at + j * kPage;
             bool present = true;
 #ifdef _WIN32
-            present = r.sparse ? is_resident(address) : std::any_of(&host[j * stride],
+            present = marked ? is_resident(address) : std::any_of(&host[j * stride],
                 &host[j * stride] + stride, [](const auto& v) { return v.VirtualAttributes.Valid; });
 #endif
             out[i + j] = uint8_t((file ? 0 : 0x80) | (present ? file ? 3 : 7 : 0));
@@ -2453,16 +3487,34 @@ std::optional<std::vector<uint8_t>> GuestMemory::residency(uint64_t addr, uint64
 
 void GuestMemory::forget_resident(uint64_t start, uint64_t size) {
 #ifdef _WIN32
+    bool any = false;
     for (uint64_t page = start / kPage, end = (start + size + kPage - 1) / kPage; page < end;) {
         const uint64_t n = std::min(end - page, 64 - page % 64);
         const uint64_t mask = (n == 64 ? ~uint64_t{0} : (uint64_t{1} << n) - 1) << (page % 64);
-        auto& word = resident_[page / 64];
-        if (word.load(std::memory_order_relaxed) & mask) word.fetch_and(~mask, std::memory_order_relaxed);
+        if (auto* group = resident_[page / 64 / kResidentWords].load(std::memory_order_acquire)) {
+            auto& word = group[page / 64 % kResidentWords];
+            if (word.load(std::memory_order_relaxed) & mask) {
+                word.fetch_and(~mask, std::memory_order_relaxed);
+                any = true;
+            }
+        }
         page += n;
     }
+    if (any) note_new(start, size); // it may stay mapped (madvise) and be used again
 #else
     (void)start; (void)size;
 #endif
+}
+
+void GuestMemory::set_resident(uint64_t page) const {
+    auto& slot = resident_[page / 64 / kResidentWords];
+    auto* group = slot.load(std::memory_order_acquire);
+    if (!group) {
+        auto* fresh = new std::atomic<uint64_t>[kResidentWords]{};
+        if (slot.compare_exchange_strong(group, fresh, std::memory_order_acq_rel)) group = fresh;
+        else delete[] fresh;
+    }
+    group[page / 64 % kResidentWords].fetch_or(uint64_t{1} << (page % 64), std::memory_order_relaxed);
 }
 
 uint64_t GuestMemory::count_resident(uint64_t start, uint64_t size) const {
@@ -2470,7 +3522,7 @@ uint64_t GuestMemory::count_resident(uint64_t start, uint64_t size) const {
     for (uint64_t page = start / kPage, end = (start + size) / kPage; page < end;) {
         const uint64_t n = std::min(end - page, 64 - page % 64);
         const uint64_t mask = (n == 64 ? ~uint64_t{0} : (uint64_t{1} << n) - 1) << (page % 64);
-        count += uint64_t(std::popcount(resident_[page / 64].load(std::memory_order_relaxed) & mask));
+        count += uint64_t(std::popcount(resident_word(page / 64) & mask));
         page += n;
     }
     return count;
@@ -2480,6 +3532,11 @@ bool GuestMemory::refresh_resident(uint64_t start, uint64_t size, bool backgroun
 #ifdef _WIN32
     constexpr uint64_t host_page = 4096, parts = kPage / host_page, chunk = 64 * 8; // guest pages
     std::vector<PSAPI_WORKING_SET_EX_INFORMATION> host;
+    // Snapshot up to 128 MiB of marks at once (1 KiB). Reacquiring a
+    // reader lock for every empty batch can starve behind busy writers.
+    constexpr uint64_t words = 128;
+    uint64_t marks[words], first = 0, limit = 0, version = 0, reset_version = 0;
+    uintptr_t base = 0;
     for (uint64_t page = start / kPage, end = (start + size) / kPage; page < end;) {
         const uint64_t last = std::min(end, (page / chunk + 1) * chunk);
         if (background) {
@@ -2489,21 +3546,53 @@ bool GuestMemory::refresh_resident(uint64_t start, uint64_t size, bool backgroun
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         host.clear();
-        // A mapping that goes and one that takes its place wait for the marks.
-        std::shared_lock lock(mutex_);
+        // Every task looks through its system libraries at the same time, and
+        // Windows answers under the one lock of the process's working set. With
+        // 20 tasks they fought for it: 0.5 s of CPU time each instead of 0.04 s,
+        // for 1.4 s of every 10, and page faults waited too. One at a time.
+        static std::mutex quiet;
+        std::unique_lock turn(quiet, std::defer_lock);
+        if (background) turn.lock();
+        if (page >= limit) {
+            first = page / 64;
+            limit = std::min(end, (page / (words * 64) + 1) * words * 64);
+            std::shared_lock lock(mutex_);
+            if (!base_) return false;
+            base = reinterpret_cast<uintptr_t>(base_);
+            version = mutex_.version;
+            std::lock_guard reset(reset_mutex_);
+            reset_version = reset_version_;
+            for (uint64_t w = first; w < (limit + 63) / 64; ++w) marks[w - first] = resident_word(w);
+        }
         for (; page < last; ++page) {
-            const uint64_t word = resident_[page / 64].load(std::memory_order_relaxed);
+            const uint64_t word = marks[page / 64 - first];
             if (word == ~uint64_t{0}) { page |= 63; continue; }
             if (word >> (page % 64) & 1) continue;
-            for (uint64_t i = 0; i < parts; ++i) host.push_back({ptr(page * kPage + i * host_page), {}});
+            for (uint64_t i = 0; i < parts; ++i)
+                host.push_back({reinterpret_cast<void*>(base + page * kPage + i * host_page), {}});
         }
         page = last;
         if (host.empty()) continue;
-        if (!QueryWorkingSetEx(GetCurrentProcess(), host.data(), DWORD(host.size() * sizeof host[0]))) return false;
+        // QueryWorkingSetEx takes VA values, never reads through them. While
+        // Windows walks its working set, keep no map iterator or guest view.
+        // xnu-10002.81.5 vm_map.c vm_map_delete: the old mapping's resident
+        // pages must not be credited to a replacement at the same address.
+        const auto query = [&] {
+            return QueryWorkingSetEx(GetCurrentProcess(), host.data(), DWORD(host.size() * sizeof host[0]));
+        };
+        if (!query()) return false;
+        std::erase_if(host, [](const auto& entry) { return !entry.VirtualAttributes.Valid; });
+        if (host.empty()) continue;
+        std::shared_lock lock(mutex_);
+        if (!base_) return false;
+        std::lock_guard reset(reset_mutex_);
+        // Negative results never clear a mark. Revalidate only positives on
+        // a conflict, once under lock so even a busy map makes progress.
+        if ((version != mutex_.version || reset_version != reset_version_) && !query()) return false;
         for (const auto& entry : host)
             if (entry.VirtualAttributes.Valid) {
                 const uint64_t at = uint64_t(static_cast<uint8_t*>(entry.VirtualAddress) - base_) / kPage;
-                resident_[at / 64].fetch_or(uint64_t{1} << (at % 64), std::memory_order_relaxed);
+                set_resident(at);
             }
     }
     return true;
@@ -2513,37 +3602,130 @@ bool GuestMemory::refresh_resident(uint64_t start, uint64_t size, bool backgroun
 #endif
 }
 
-bool GuestMemory::refresh_resident(bool shared_region) const {
-    std::vector<std::pair<uint64_t, uint64_t>> own, shared;
+void GuestMemory::note_new(uint64_t start, uint64_t size) const {
+    std::lock_guard lock(new_ranges_mutex_);
+    if (!new_ranges_.empty() && new_ranges_.back().second == start) new_ranges_.back().second += size;
+    else if (new_ranges_.size() < kNewRanges) new_ranges_.emplace_back(start, start + size);
+}
+
+bool GuestMemory::refresh_resident(bool shared_region, bool caller) const {
+    std::vector<std::pair<uint64_t, uint64_t>> own, shared, fresh;
+    // Of another task, what it touched is looked for once a second: a caller of
+    // host_statistics that XNU limits gets numbers as old as that (host.c
+    // HOST_STATISTICS_TIME_WINDOW), and Apps call it several times in a row on
+    // the main thread. A WebKit process has 200 MB that it reserved and never
+    // used, 48000 host pages to look at each time.
+    // For the task itself XNU reads a ledger (task_info, getrusage), and Apps ask
+    // for every frame or every download. A small task is looked at each time. The
+    // search takes several milliseconds in a large App, where it may use one part
+    // in fifty of the time: between two searches only memory that is new is looked
+    // at, and pages first touched in the rest are counted a little later.
+    constexpr uint64_t small_task = 128ull << 20;
+    uint64_t own_size = 0;
+    bool look = true;
+    const auto began = std::chrono::steady_clock::now();
+    if (caller) {
+        std::lock_guard refreshing(refresh_mutex_);
+        look = own_refresh_ == std::chrono::steady_clock::time_point{} || began - own_refresh_ >= 50 * own_refresh_cost_;
+    } else {
+        std::lock_guard refreshing(refresh_mutex_);
+        const auto now = began;
+        look = peer_refresh_ == std::chrono::steady_clock::time_point{} || now - peer_refresh_ >= std::chrono::seconds(1);
+        if (look) peer_refresh_ = now;
+    }
     {
         std::shared_lock lock(mutex_);
+        if (caller) {
+            std::lock_guard ranges(new_ranges_mutex_);
+            if (new_ranges_.size() == kNewRanges) look = true; // some were not noted
+            fresh = new_ranges_;
+        }
         for (const auto& [start, region] : regions_) {
-            if (region.sparse) continue; // touch_sparse already accounted for every committed page
-            auto& list = region.shared_cache_file_id ? shared : own;
+            if (region.sparse && !region.commit_chunk) continue; // touch_sparse already accounted for every committed page
+            // The writable part of the system libraries is 84000 host pages in each
+            // task. Looked at in the call it was most of the 60 to 370 ms that
+            // host_statistics took with 20 tasks: it waits with the rest of the
+            // shared region. task_info does not count it (resident_size).
+            const bool later = region.shared_cache_file_id || region.tag.starts_with("dyld-cache");
+            if (later ? !shared_region : !look && !caller) continue;
+            auto& list = later ? shared : own;
+            if (!later) own_size += region.size;
             if (!list.empty() && list.back().first + list.back().second == start) list.back().second += region.size;
             else list.emplace_back(start, region.size);
         }
+        if (caller && own_size <= small_task) look = true;
+        if (caller && look) { // with mutex_ held nothing is mapped meanwhile
+            std::lock_guard ranges(new_ranges_mutex_);
+            new_ranges_.clear();
+        }
+    }
+    if (caller && !look) {
+        // The parts of `own` (in order, apart) that are new.
+        std::vector<std::pair<uint64_t, uint64_t>> parts;
+        std::sort(fresh.begin(), fresh.end());
+        uint64_t done = 0;
+        for (auto [from, to] : fresh) {
+            from = std::max(from, done);
+            if (from >= to) continue;
+            done = to;
+            auto it = std::upper_bound(own.begin(), own.end(), from, [](uint64_t at, const auto& part) { return at < part.first; });
+            if (it != own.begin()) --it;
+            for (; it != own.end() && it->first < to; ++it) {
+                const uint64_t a = std::max(from, it->first), b = std::min(to, it->first + it->second);
+                if (a < b) parts.emplace_back(a, b - a);
+            }
+        }
+        own = std::move(parts);
     }
     for (const auto& [start, size] : own)
         if (!refresh_resident(start, size)) return false;
+    if (caller && look) {
+        std::lock_guard refreshing(refresh_mutex_);
+        own_refresh_ = std::chrono::steady_clock::now();
+        own_refresh_cost_ = std::min<std::chrono::steady_clock::duration>(own_refresh_ - began, std::chrono::milliseconds(20));
+    }
     if (!shared_region) return true;
     // Most of the 4 GiB of system code is never used, and what is used hardly
-    // changes: after the first count, another thread looks for more of it.
-    auto count = [this, shared = std::move(shared)](bool background) {
-        for (const auto& [start, size] : shared)
-            if (!refresh_resident(start, size, background)) return false;
-        return true;
+    // changes: another thread looks for it, at most every 10 seconds. The
+    // first count too: done in the caller it took 0.6 s of an App's launch
+    // with the IPC domain locked (host_statistics64, sysctl hw.usermem). Until
+    // it finishes, the shared region counts the pages marked so far, as a
+    // later count does until its own refresh.
+    auto count = [this, shared = std::move(shared)] {
+        // Many regions are a few pages: they share a pause.
+        uint64_t since = 0;
+        for (const auto& [start, size] : shared) {
+            if (closing_) return;
+            const bool pause = (since += size) >= 512 * kPage;
+            if (pause) since = 0;
+            if (!refresh_resident(start, size, pause)) return;
+        }
     };
     std::lock_guard refreshing(refresh_mutex_);
+    // To replace the task of a refresh that still runs would wait for it.
+    if (cache_refresh_task_.valid() && cache_refresh_task_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return true;
     const auto now = std::chrono::steady_clock::now();
-    if (cache_refresh_ == std::chrono::steady_clock::time_point{}) {
-        if (!count(false)) return false;
+    if (cache_refresh_ == std::chrono::steady_clock::time_point{} || now - cache_refresh_ > std::chrono::seconds(10)) {
         cache_refresh_ = now;
-    } else if (now - cache_refresh_ > std::chrono::seconds(10)) {
-        cache_refresh_ = now;
-        cache_refresh_task_ = std::async(std::launch::async, [count = std::move(count)] { count(true); });
+        cache_refresh_task_ = std::async(std::launch::async, [count = std::move(count)] {
+            const BelowNormalPriority quiet; // every task has one of these
+            count();
+        });
     }
     return true;
+}
+
+BelowNormalPriority::BelowNormalPriority() {
+#ifdef _WIN32
+    before_ = GetThreadPriority(GetCurrentThread());
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+}
+
+BelowNormalPriority::~BelowNormalPriority() {
+#ifdef _WIN32
+    if (before_ != THREAD_PRIORITY_ERROR_RETURN) SetThreadPriority(GetCurrentThread(), before_);
+#endif
 }
 
 bool GuestMemory::resident_size(uint64_t& virtual_size, uint64_t& resident) const {
@@ -2566,15 +3748,126 @@ bool GuestMemory::resident_size(uint64_t& virtual_size, uint64_t& resident) cons
 #endif
 }
 
-bool GuestMemory::count_vm_pages(VmPageCounts& counts) const {
+bool GuestMemory::count_vm_pages(VmPageCounts& counts, bool wired_only, bool caller) const {
 #ifdef _WIN32
-    if (!refresh_resident(true)) return false;
+    if (!wired_only && !refresh_resident(true, caller)) return false;
+    // The host is asked about the COW pages after the lock: other threads wait to map memory meanwhile.
     std::shared_lock lock(mutex_);
+    // The guest page is 16 KiB, while Windows splits a COW view into
+    // 4 KiB host pages. Charge one private guest page when any resident
+    // part has become private. A clean shared page counts once across
+    // tasks, including when it is wired through just one mapping.
+    struct CowPage { const void* section; uint64_t offset, at; bool wired; };
+    std::vector<CowPage> cow;
+    const auto version = mutex_.version;
+    constexpr size_t parts = kPage / 4096, batch = 512;
+    const auto account = [&] {
+        const auto base = reinterpret_cast<uintptr_t>(base_);
+        lock.unlock();
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> hosts;
+        for (size_t i = 0; i < cow.size(); ++i) {
+            const auto& page = cow[i];
+            if (i % batch == 0) {
+                hosts.clear();
+                for (size_t k = i; k < std::min(i + batch, cow.size()); ++k)
+                    for (size_t j = 0; j < parts; ++j)
+                        hosts.push_back({reinterpret_cast<void*>(base + cow[k].at + j * 4096), {}});
+                if (!QueryWorkingSetEx(GetCurrentProcess(), hosts.data(), DWORD(hosts.size() * sizeof(hosts[0])))) return false;
+                // A different mapping at the same VA says nothing about
+                // whether the old template page was copied. Discard its sample.
+                std::shared_lock check(mutex_);
+                if (version != mutex_.version) {
+                    for (size_t k = i; k < std::min(i + batch, cow.size()); ++k) {
+                        auto& old = cow[k];
+                        auto after = regions_.upper_bound(old.at);
+                        if (after == regions_.begin()) { old.section = nullptr; continue; }
+                        const auto& now = std::prev(after)->second;
+                        if (old.at >= now.start + now.size || now.cache_template.get() != old.section ||
+                            old.at - now.object_origin != old.offset || wire_depth_.contains(old.at) != old.wired ||
+                            (!wired_only && !is_resident(old.at))) old.section = nullptr;
+                    }
+                }
+            }
+            if (!page.section) continue;
+            bool copied = false;
+            for (size_t j = 0; j < parts; ++j) {
+                const auto& attributes = hosts[i % batch * parts + j].VirtualAttributes;
+                copied |= attributes.Valid && !attributes.Shared;
+            }
+            if (!copied) {
+                auto [seen, added] = counts.object_pages.emplace(std::make_pair(page.section, page.offset),
+                    VmPageCounts::ObjectPage{page.wired, false});
+                if (!added) {
+                    if (page.wired && !seen->second.wired) {
+                        seen->second.wired = true;
+                        --counts.active; --counts.external; ++counts.wired;
+                    }
+                    continue;
+                }
+                if (!page.wired) ++counts.external;
+            }
+            if (page.wired) ++counts.wired;
+            else ++counts.active;
+        }
+        return true;
+    };
+    const auto queue_cow = [&](const Region& region, uint64_t at, bool wired) {
+        if (cow.empty() || cow.back().section != region.cache_template.get()) counts.templates.insert(region.cache_template);
+        cow.push_back({region.cache_template.get(), at - region.object_origin, at, wired});
+    };
+    const auto object_key = [&](const Region& region, uint64_t at, const FilePage* file) {
+        std::pair<const void*, uint64_t> object{};
+        if (region.purgeable_object && region.purgeable_object->section)
+            object = {region.purgeable_object.get(), at - region.object_origin};
+        else if (file) object.first = file;
+        else if (region.aliased && region.anonymous_section)
+            object = {region.anonymous_section.get(), at - region.object_origin};
+        else if (region.aliased) {
+            if (const auto part = section_pages_.find(at); part != section_pages_.end())
+                object = {part->second.handle.get(), part->second.offset};
+        }
+        return object;
+    };
+    if (wired_only) {
+        // XNU 10002.81.5 kern_mib.c HW_USERMEM reads vm_page_wire_count.
+        // vm_map_wire / vm_map_unwire: depth belongs to a mapping, but
+        // the charge belongs to a physical page. A successful VirtualLock
+        // already established residency. No need to walk unrelated pages.
+        for (const auto& [at, depth] : wire_depth_) {
+            auto after = regions_.upper_bound(at);
+            if (after == regions_.begin()) return false;
+            const auto& region = std::prev(after)->second;
+            if (!depth || at >= region.start + region.size) return false;
+            if (region.cache_template) {
+                queue_cow(region, at, true);
+            } else if (region.shared_cache_file_id) {
+                auto& bits = counts.cache_pages[region.shared_cache_file_id].wired;
+                if (bits.empty()) bits.resize((kCacheEnd - kCacheBase) / kPage / 64);
+                const auto index = (at - kCacheBase) / kPage;
+                const auto mask = uint64_t{1} << (index % 64);
+                if (!(bits[index / 64] & mask)) ++counts.wired;
+                bits[index / 64] |= mask;
+            } else {
+                const auto file = file_pages_.find(at);
+                const auto key = object_key(region, at, file == file_pages_.end() ? nullptr : file->second.get());
+                if (!key.first || counts.object_pages.try_emplace(key, VmPageCounts::ObjectPage{true, false}).second)
+                    ++counts.wired;
+            }
+        }
+        return account();
+    }
     counts.zero_fills += zero_fills_ + sparse_zero_fills_.load(std::memory_order_relaxed);
     counts.purges += purges_;
     for (const auto& [start, region] : regions_) {
         const uint64_t end = start + region.size;
         const auto wired = wire_depth_.lower_bound(start), wired_end = wire_depth_.lower_bound(end);
+        if (region.cache_template) {
+            for (uint64_t at = start; at < end; at += kPage) {
+                if (!is_resident(at)) continue;
+                queue_cow(region, at, wired != wired_end && wire_depth_.contains(at));
+            }
+            continue;
+        }
         if (region.shared_cache_file_id) {
             auto& pages = counts.cache_pages[region.shared_cache_file_id];
             pages.present.resize((kCacheEnd - kCacheBase) / kPage / 64);
@@ -2583,7 +3876,7 @@ bool GuestMemory::count_vm_pages(VmPageCounts& counts) const {
                 const uint64_t index = (at - kCacheBase) / kPage;
                 // Whole words where the file covers them.
                 if (index % 64 == 0 && end - at >= 64 * kPage && at / kPage % 64 == 0) {
-                    pages.present[index / 64] |= resident_[at / kPage / 64].load(std::memory_order_relaxed);
+                    pages.present[index / 64] |= resident_word(at / kPage / 64);
                     at += 63 * kPage;
                 } else if (is_resident(at)) {
                     pages.present[index / 64] |= uint64_t{1} << (index % 64);
@@ -2608,15 +3901,7 @@ bool GuestMemory::count_vm_pages(VmPageCounts& counts) const {
             const bool is_wired = wire_depth_.contains(at);
             const auto page = file_pages_.find(at);
             const bool external = page != file_pages_.end();
-            std::pair<const void*, uint64_t> object{};
-            if (region.purgeable_object && region.purgeable_object->section)
-                object = {region.purgeable_object.get(), at - region.object_origin};
-            else if (external) object.first = page->second.get();
-            else if (region.aliased && region.anonymous_section) object = {region.anonymous_section.get(), at - region.object_origin};
-            else if (region.aliased) {
-                if (const auto part = section_pages_.find(at); part != section_pages_.end())
-                    object = {part->second.handle.get(), part->second.offset};
-            }
+            const auto object = object_key(region, at, external ? page->second.get() : nullptr);
             if (object.first) {
                 // A shared page wired through any alias leaves the active queue.
                 auto [seen, added] = counts.object_pages.emplace(object,
@@ -2642,27 +3927,25 @@ bool GuestMemory::count_vm_pages(VmPageCounts& counts) const {
     // reference, or this task maps only a slice. Canonical object keys avoid
     // charging physical pages again when another task counts an alias.
     std::set<std::shared_ptr<PurgeableObject>> objects;
-    for (const auto& [_, region] : regions_)
-        if (region.purgeable_object && region.purgeable_object->section) objects.insert(region.purgeable_object);
+    for (const auto start : regions_.purgeable)
+        if (const auto& object = regions_.at(start).purgeable_object; object->section) objects.insert(object);
     for (const auto& weak : owned_purgeable_objects_)
         if (auto object = weak.lock(); object && object->section) objects.insert(std::move(object));
     for (const auto& object : objects) add_purgeable_object_pages(counts, object);
     std::set<std::shared_ptr<SharedAnonymousObject>> anonymous_objects;
-    for (const auto& [start, region] : regions_) {
-        if (region.anonymous_object) {
-            observe_anonymous_pages(start, region.size);
-            anonymous_objects.insert(region.anonymous_object);
-        }
+    for (const auto& [_, start] : regions_.shared) {
+        const auto& region = regions_.at(start);
+        observe_anonymous_pages(start, region.size);
+        anonymous_objects.insert(region.anonymous_object);
     }
-    for (const auto& [at, page] : section_pages_) {
-        if (page.anonymous_object) {
-            observe_anonymous_pages(at, kPage);
-            anonymous_objects.insert(page.anonymous_object);
-        }
+    for (const auto& [_, at] : shared_pages_) {
+        observe_anonymous_pages(at, kPage);
+        anonymous_objects.insert(section_pages_.at(at).anonymous_object);
     }
     for (const auto& object : anonymous_objects) add_anonymous_object_pages(counts, object);
-    return true;
+    return account();
 #else
+    (void)wired_only;
     (void)counts;
     return false;
 #endif
@@ -2702,15 +3985,15 @@ bool GuestMemory::count_purgeable_pages(VmPageCounts& counts) const {
     std::vector<Part> parts;
     {
         std::shared_lock lock(mutex_);
-        for (const auto& [start, region] : regions_)
-            if (region.purgeable_object && !region.sparse) parts.push_back({start, region.size});
+        for (const auto start : regions_.purgeable)
+            if (const auto& region = regions_.at(start); !region.sparse) parts.push_back({start, region.size});
     }
     for (const auto& part : parts)
         if (!refresh_resident(part.start, part.size)) return false;
     std::shared_lock lock(mutex_);
-    for (const auto& [start, region] : regions_) {
+    for (const auto start : regions_.purgeable) {
+        const auto& region = regions_.at(start);
         const auto& object = region.purgeable_object;
-        if (!object) continue;
         const bool volatile_object = object->state == 1 || object->state == 2; // VOLATILE or EMPTY
         const uint64_t pages = count_resident(start, region.size) * kPage;
         // vm_map.c::vm_map_query_volatile visits writable offset-zero
@@ -2723,8 +4006,8 @@ bool GuestMemory::count_purgeable_pages(VmPageCounts& counts) const {
                 std::lock_guard object_lock(object->mutex);
                 counts.volatile_resident += object->committed_pages * kPage;
             } else {
-                for (const auto& [other_start, other] : regions_)
-                    if (other.purgeable_object == object)
+                for (const auto other_start : regions_.purgeable)
+                    if (const auto& other = regions_.at(other_start); other.purgeable_object == object)
                         counts.volatile_resident += count_resident(other_start, other.size) * kPage;
             }
         }
@@ -2748,8 +4031,11 @@ bool GuestMemory::count_purgeable_pages(VmPageCounts& counts) const {
         const bool is_volatile = object->state == 1 || object->state == 2;
         const uint64_t volatile_bytes = is_volatile ? pages - wired : 0, nonvolatile_bytes = is_volatile ? wired : pages;
         if (const int tag = object->ledger_tag; tag > 0 && tag < 6) {
-            counts.tagged_nofootprint[tag] += volatile_bytes;
-            counts.tagged_footprint[tag] += nonvolatile_bytes;
+            // "network" (2) has no footprint ledger: these fields then hold
+            // network_volatile and network_nonvolatile, whatever the flag says.
+            const bool hidden = object->no_footprint && tag != 2;
+            counts.tagged_nofootprint[tag] += volatile_bytes + (hidden ? nonvolatile_bytes : 0);
+            counts.tagged_footprint[tag] += hidden ? 0 : nonvolatile_bytes;
         } else {
             counts.ledger_volatile += volatile_bytes;
             counts.ledger_nonvolatile += nonvolatile_bytes;
@@ -2778,40 +4064,59 @@ bool GuestMemory::take_purgeable_ownership(const std::shared_ptr<PurgeableObject
     std::unique_lock lock(mutex_);
     for (const auto& weak : owned_purgeable_objects_)
         if (weak.lock() == object) return true;
-    try { owned_purgeable_objects_.push_back(object); }
+    try { remember_purgeable(owned_purgeable_objects_, object); }
     catch (const std::bad_alloc&) { return false; }
     return true;
 }
 
 bool GuestMemory::read(uint64_t addr, void* out, size_t n) const {
     std::shared_lock lock(mutex_);
-    if (!covered(addr, n, kProtRead, true)) return false;
+    if (!checked_access(addr, n, kProtRead)) return false;
     std::memcpy(out, base_ + addr, n);
     return true;
 }
 
+std::optional<bool> GuestMemory::refresh(uint64_t addr, uint8_t* snapshot, size_t n) const {
+    std::shared_lock lock(mutex_);
+    if (!covered(addr, n, kProtRead, true)) return std::nullopt;
+    // Keep the identical prefix, then stream the rest as in read(). This
+    // avoids a second full scan for changes near the bottom of a bitmap.
+    constexpr size_t chunk = 64 * 1024;
+    for (size_t at = 0; at < n; at += chunk) {
+        if (std::memcmp(snapshot + at, base_ + addr + at, std::min(chunk, n - at)) == 0) continue;
+        std::memcpy(snapshot + at, base_ + addr + at, n - at);
+        return true;
+    }
+    return false;
+}
+
 bool GuestMemory::write(uint64_t addr, const void* in, size_t n) {
     std::shared_lock lock(mutex_);
-    if (!covered(addr, n, kProtWrite, true)) return false;
+    if (!checked_access(addr, n, kProtWrite)) return false;
     std::memcpy(base_ + addr, in, n);
     return true;
 }
 
 bool GuestMemory::write_force(uint64_t addr, const void* in, size_t n) {
+    if (!n) return true;
     std::unique_lock lock(mutex_);
     if (!covered(addr, n, kProtNone, true)) return false;
     forget_code(addr, n);
+    for (auto it = std::prev(regions_.upper_bound(addr)); it != regions_.end() && it->first < addr + n; ++it)
+        if (it->second.private_vnode) return false;
     // Temporarily open every touched page for writing on the host side.
     const uint64_t s = page_floor(addr), e = page_ceil(addr + n);
-    if (!host_protect(s, e - s, kProtRead | kProtWrite)) return false;
-    std::memcpy(base_ + addr, in, n);
+    // host_ranges can open a prefix before a read-only section refuses
+    // write access. Restore the guest protections on either outcome.
+    bool ok = host_protect(s, e - s, kProtRead | kProtWrite);
+    if (ok) std::memcpy(base_ + addr, in, n);
     for (uint64_t a = s; a < e;) {
         auto it = std::prev(regions_.upper_bound(a));
         const uint64_t re = std::min(it->second.start + it->second.size, e);
-        host_protect(a, re - a, it->second.prot);
+        if (!host_protect(a, re - a, it->second.prot)) ok = false;
         a = re;
     }
-    return true;
+    return ok;
 }
 
 std::optional<std::string> GuestMemory::cstring(uint64_t addr, size_t max) const {
@@ -2820,7 +4125,7 @@ std::optional<std::string> GuestMemory::cstring(uint64_t addr, size_t max) const
     while (out.size() < max) {
         // Validate one page at a time so long strings stay cheap.
         const uint64_t page_end = page_floor(addr) + kPage;
-        if (!covered(addr, 1, kProtRead, true)) return std::nullopt;
+        if (!checked_access(addr, 1, kProtRead)) return std::nullopt;
         const size_t span = std::min(max - out.size(), static_cast<size_t>(page_end - addr));
         const void* nul = std::memchr(base_ + addr, 0, span);
         if (nul) {

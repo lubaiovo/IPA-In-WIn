@@ -53,6 +53,20 @@ int main(void) {
     CHECK(!renameatx_np(AT_FDCWD, "two/d", AT_FDCWD, "two/e", RENAME_SWAP));
     CHECK(found("two/e/inner") == 1 && found("two/d/inner") == -ENOENT);
     CHECK(renamex_np("two/e", "two/e/inner", RENAME_SWAP) && errno == EINVAL);
+    // What is below a directory goes with it. Names that only begin the same stay, in whatever order they are kept:
+    // '-' and '.' come before '/', '0' after it.
+    static const char *const beside[] = {"two/n", "two/n-1", "two/n.d", "two/n0", "two/n00"};
+    for (int i = 0; i < 5; ++i) {
+        char inner[32];
+        snprintf(inner, sizeof inner, "%s/%d", beside[i], i);
+        CHECK(!mkdir(beside[i], 0755) && !mkdir(inner, 0755));
+    }
+    CHECK(!mkdir("two/n/0/deep", 0755) && !rename("two/n", "two/n.e") && found("two/n") == -ENOENT && found("two/n/0") == -ENOENT);
+    CHECK(found("two/n.e/0/deep") == 1 && found("two/n-1/1") == 1 && found("two/n.d/2") == 1 && found("two/n0/3") == 1 && found("two/n00/4") == 1);
+    CHECK(!renamex_np("two/n.e", "two/n0", RENAME_SWAP) && found("two/n0/0/deep") == 1 && found("two/n.e/3") == 1);
+    CHECK(found("two/n0/3") == -ENOENT && found("two/n.e/0") == -ENOENT && found("two/n00/4") == 1 && found("two/n.d/2") == 1);
+    CHECK(!rmdir("two/n0/0/deep") && !rmdir("two/n0/0") && !rmdir("two/n0") && !rmdir("two/n.e/3") && !rmdir("two/n.e"));
+    CHECK(!rmdir("two/n-1/1") && !rmdir("two/n-1") && !rmdir("two/n.d/2") && !rmdir("two/n.d") && !rmdir("two/n00/4") && !rmdir("two/n00"));
     // O_SEARCH (O_EXEC | O_DIRECTORY): a directory descriptor for *at lookups
     // only, without FREAD; O_EXEC alone on a directory is EISDIR, and O_EXEC
     // needs an execute bit on a regular file (vfs_subr.c vn_authorize_open_existing).

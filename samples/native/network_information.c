@@ -2,7 +2,8 @@
 // (nwi_state_copy and its accessors): every listed interface must exist in
 // getifaddrs with an address of the listed family, the lists must end where
 // nwi_ifstate_get_next stops, and the interface names must match the lists.
-// Run with --network; without it the device has no network information.
+// Run with --network; without it the device has no network information and
+// its one interface is lo0 (xnu if_loop.c loopattach, in6_ifattach.c).
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -64,12 +65,41 @@ static int check_ifconf(int online) {
         if (family == AF_INET) ++ipv4;
         offset += length;
     }
-    return online ? links && ipv4 : conf.ifc_len == 0;
+    return online ? links && ipv4 : links == 1 && ipv4 == 1;
+}
+
+// Apps read the first entry of getifaddrs without a check: it is never empty.
+static int check_loopback(int online) {
+    struct ifaddrs *list = NULL, *item;
+    if (getifaddrs(&list) || !list) return 0;
+    int link = 0, v4 = 0, v6 = 0, local = 0, others = 0;
+    for (item = list; item; item = item->ifa_next) {
+        if (strcmp(item->ifa_name, "lo0")) { ++others; continue; }
+        const struct sockaddr *a = item->ifa_addr, *mask = item->ifa_netmask;
+        if ((item->ifa_flags & 0xffff) != (IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_MULTICAST)) return 0;
+        if (a->sa_family == AF_LINK) {
+            const struct if_data *data = item->ifa_data;
+            link += data && data->ifi_type == 24 && data->ifi_mtu == 16384;
+        } else if (a->sa_family == AF_INET) {
+            v4 += ((const struct sockaddr_in *)a)->sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+                  ((const struct sockaddr_in *)mask)->sin_addr.s_addr == htonl(0xff000000);
+        } else if (a->sa_family == AF_INET6) {
+            const struct in6_addr *in6 = &((const struct sockaddr_in6 *)a)->sin6_addr;
+            v6 += IN6_IS_ADDR_LOOPBACK(in6);
+            local += IN6_IS_ADDR_LINKLOCAL(in6);
+        }
+    }
+    freeifaddrs(list);
+    char name[IF_NAMESIZE];
+    const unsigned index = if_nametoindex("lo0");
+    if (!index || !if_indextoname(index, name) || strcmp(name, "lo0")) return 0;
+    return link == 1 && v4 == 1 && v6 == 1 && (online ? others > 0 : local == 1 && !others);
 }
 
 int main(void) {
     nwi_state_t state = nwi_state_copy();
     if (!check_ifconf(state != NULL)) return 2;
+    if (!check_loopback(state != NULL)) return 3;
     if (!state) {
         printf("no network information\n");
         return 1;

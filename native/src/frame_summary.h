@@ -21,6 +21,8 @@ class FrameSummary {
     Group groups_[2];
     bool seen_[2]{}, previous_metal_ = false, finished_ = false;
     int64_t previous_ = 0, window_start_ = 0;
+    bool have_previous_ = false;
+    uint64_t discarded_stale_ = 0, discarded_invalid_timestamp_ = 0;
     std::mutex mutex_;
 
     static const char* source(bool metal) { return metal ? "CAMetalLayer" : "UIWindow"; }
@@ -44,13 +46,27 @@ public:
     void record(FILE* log, bool metal, int64_t accepted, int64_t work, int64_t launch) {
         std::lock_guard lock(mutex_);
         if (finished_) return;
+        // A pre-launch acceptance or negative duration cannot describe a present.
+        // Reject before it can claim the first frame, timing anchor or stale count.
+        if (launch < 0 || accepted < launch || work < 0) {
+            ++discarded_invalid_timestamp_;
+            return;
+        }
+        // Callbacks may reach telemetry in a different order than acceptance.
+        // Do not roll back the timestamp or source used for the next gap.
+        if (have_previous_ && accepted < previous_) {
+            ++discarded_stale_;
+            return;
+        }
         if (!seen_[metal]) {
             std::fprintf(log, "[frame-first] source=%s runner_start_to_accept_us=%lld present_work_us=%lld\n",
                 source(metal), static_cast<long long>(accepted-launch), static_cast<long long>(work));
             seen_[metal] = true;
         }
-        if (!previous_) window_start_ = accepted;
-        else {
+        if (!have_previous_) {
+            window_start_ = accepted;
+            have_previous_ = true;
+        } else {
             auto& g = groups_[metal];
             const auto gap = accepted - previous_;
             g.gaps[g.count++] = gap;
@@ -68,7 +84,12 @@ public:
     }
     void finish(FILE* log) {
         std::lock_guard lock(mutex_);
-        flush(log, previous_);
+        if (finished_) return;
+        if (have_previous_) flush(log, previous_);
+        if (discarded_stale_ || discarded_invalid_timestamp_)
+            std::fprintf(log, "[frame-summary-diagnostics] discarded_stale=%llu discarded_invalid_timestamp=%llu\n",
+                static_cast<unsigned long long>(discarded_stale_),
+                static_cast<unsigned long long>(discarded_invalid_timestamp_));
         finished_ = true;
     }
 };

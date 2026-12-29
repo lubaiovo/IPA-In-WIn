@@ -20,7 +20,9 @@
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <UIKit/UIKit.h>
 #import <Vision/Vision.h>
+#include <dlfcn.h>
 #include <netinet/in.h>
+#include <objc/message.h>
 #include <stdio.h>
 
 static void step(const char* name) {
@@ -82,6 +84,14 @@ static BOOL await(BOOL* done) {
     printf("advertising identifier zero %d\n",
            [ASIdentifierManager.sharedManager.advertisingIdentifier.UUIDString isEqualToString:@"00000000-0000-0000-0000-000000000000"]);
     printf("vendor identifier %d\n", UIDevice.currentDevice.identifierForVendor != nil);
+    // AdServices waits 1.5 seconds on the main thread when nobody answers it
+    dlopen("/System/Library/Frameworks/AdServices.framework/AdServices", RTLD_NOW);
+    NSError* attribution = nil;
+    CFAbsoluteTime asked = CFAbsoluteTimeGetCurrent();
+    NSString* token = ((NSString* (*)(id, SEL, NSError**))objc_msgSend)(NSClassFromString(@"AAAttribution"),
+                                                                       sel_registerName("attributionTokenWithError:"), &attribution);
+    CFAbsoluteTime waited = CFAbsoluteTimeGetCurrent() - asked;
+    printf("attribution token %d error %ld at once %d (%.0f ms)\n", token != nil, (long)attribution.code, waited < 1, waited * 1000);
 
     step("devicecheck");
     printf("devicecheck supported %d\n", DCDevice.currentDevice.supported);

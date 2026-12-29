@@ -1,7 +1,7 @@
 // Constrained workqueue requests while earlier work items are blocked.
 // xnu-10002.81.5 pthread_workqueue.c workq_constrained_allowance counts only
 // threads that run, or blocked within WQ_STALLED_WINDOW_USECS, against the
-// QoS parallelism; blocked threads leave room up to 5 x ncpu constrained threads.
+// QoS parallelism; blocked threads leave room up to the pool limit (workqueue_limit.c).
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
 #include <stdio.h>

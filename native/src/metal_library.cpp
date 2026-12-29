@@ -1,6 +1,8 @@
 #include "metal_library.h"
+#include "graphics_cache.h"
 #include "d3d12_metal.h"
 #include "guest_memory.h"
+#include "host_wait.h"
 #include "display_profiles.h"
 #define BOOST_ALL_NO_LIB
 #include <boost/json.hpp>
@@ -77,6 +79,7 @@ std::vector<MetalShaderBinding> shader_bindings(const json::object& meta) {
 struct Translator {
     fs::path python, script, cache;
     std::string identity; // digest of the translator sources
+    bool patch_stages = true;
 };
 std::string sha256(std::initializer_list<std::span<const char>> parts) {
     BCRYPT_HASH_HANDLE hash = nullptr;
@@ -103,7 +106,11 @@ const Translator& translator() {
         exe.resize(len);
         fs::path location = fs::path(exe).parent_path();
         Translator t{location / L"python/python.exe", location / L"scripts/compile_metal_library.py", location / L"host-cache"};
-        if (location.lexically_normal() == fs::u8path(dev_build_dir).lexically_normal()) {
+        // Match display_settings.cpp::library_directory. The Studio launch
+        // path can name the same development directory via an NTFS junction.
+        // An installed copy must still use its own packaged interpreter.
+        std::error_code error;
+        if (fs::equivalent(location, fs::u8path(dev_build_dir), error)) {
             auto root = fs::u8path(dev_library_dir).parent_path();
             t.python = root / L".venv/Scripts/python.exe";
             t.script = root / L"scripts/compile_metal_library.py";
@@ -112,8 +119,14 @@ const Translator& translator() {
         if (!fs::is_regular_file(t.script) || !fs::is_regular_file(t.python))
             throw std::runtime_error("MSL translator or Python runtime is missing");
         std::vector<char> sources;
-        for (auto name : {L"compile_metal_library.py", L"compile_native_msl.py", L"msl_to_hlsl.py"}) {
+        for (auto name : {L"compile_metal_library.py", L"compile_native_msl.py", L"msl_to_hlsl.py", L"metal_tessellation.py"}) {
             auto bytes = read_output(t.script.parent_path() / name);
+            // Both sides of the internal patchStages request must ship.
+            // Check the protocol markers while hashing the same files.
+            if (std::wstring_view(name) == L"compile_metal_library.py" || std::wstring_view(name) == L"metal_tessellation.py") {
+                const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                if (text.find("# IPA_AIR_PATCH_STAGES_V1") == text.npos) t.patch_stages = false;
+            }
             sources.insert(sources.end(), bytes.begin(), bytes.end());
         }
         t.identity = sha256({sources});
@@ -199,14 +212,15 @@ void store_cached(const fs::path& path, const CompiledLibrary& library, const js
 }
 
 void invoke(const fs::path& dir, uint32_t shader_model, uint32_t wave_size) {
-    const auto& [python, script, cache, identity] = translator();
-    std::wstring cmd = L"\"" + python.wstring() + L"\" -E -s \"" + script.wstring() + L"\" \"" + dir.wstring() +
+    const auto& t = translator();
+    std::wstring cmd = L"\"" + t.python.wstring() + L"\" -E -s \"" + t.script.wstring() + L"\" \"" + dir.wstring() +
                        L"\" " + std::to_wstring(shader_model) + L" " + std::to_wstring(wave_size);
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION child{};
-    if (!CreateProcessW(python.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+    if (!CreateProcessW(t.python.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                         nullptr, dir.c_str(), &startup, &child)) throw std::runtime_error("cannot start MSL translator");
     Microsoft::WRL::Wrappers::FileHandle process(child.hProcess), thread(child.hThread);
+    const HostWait waiting;
     if (WaitForSingleObject(process.Get(), 60000) != WAIT_OBJECT_0) {
         TerminateProcess(process.Get(), 124);
         WaitForSingleObject(process.Get(), 5000);
@@ -217,7 +231,24 @@ void invoke(const fs::path& dir, uint32_t shader_model, uint32_t wave_size) {
 }
 }
 
-std::filesystem::path shader_cache_directory() { return translator().cache.parent_path(); }
+bool metal_patch_stages_available() {
+    // Merely querying a device must still work without the optional compiler.
+    try { return translator().patch_stages; }
+    catch (const std::exception&) { return false; }
+}
+
+std::filesystem::path shader_cache_directory() {
+    return graphics_cache::root.empty() ? translator().cache.parent_path() : graphics_cache::root;
+}
+
+fs::path graphics_cache::common() { return shader_cache_directory() / L"ui-v1"; }
+
+fs::path graphics_cache::local() {
+    if (preparing) return common();
+    if (bundle.empty()) return shader_cache_directory();
+    static const auto directory = shader_cache_directory() / L"apps" / sha256({bundle});
+    return directory;
+}
 
 static CompiledLibrary compile_source(const std::vector<char>& source, const std::vector<char>& options,
                                       uint32_t shader_model, uint32_t wave_size) {
@@ -244,13 +275,25 @@ static CompiledLibrary compile_source(const std::vector<char>& source, const std
     return library;
 }
 
+std::array<std::vector<uint8_t>, 2> compile_patch_stages(const IPAMetalTessellation& t) {
+    // No guest source. The VS/HS pair depends only on the domain and the
+    // factor settings, so share it across layouts, functions and index types.
+    const auto options = json::serialize(json::object{{"patchStages", json::array{
+        t.type, t.partition, t.maximum, t.winding, t.step, t.scale_enabled}}});
+    auto lib = compile_source({}, {options.begin(), options.end()}, 0x62, 0);
+    if (auto* e = lib.result.if_contains("error")) throw std::runtime_error(std::string(e->as_string()));
+    if (lib.programs.size() != 2 || lib.programs[0].empty() || lib.programs[1].empty())
+        throw std::runtime_error("missing patch VS/HS");
+    return {std::move(lib.programs[0]), std::move(lib.programs[1])};
+}
+
 uint64_t compile_metal_library(MetalGraphics& gpu, GuestMemory& mem, uint64_t address, std::unique_lock<std::mutex>& metal_lock) {
     auto r = mem.load<IPAMetalLibraryRequest>(address);
     if (!r || !r->result_capacity || !mem.check(r->result, r->result_capacity, kProtWrite))
         throw std::invalid_argument("MTLDevice library request/result buffer");
     const auto source = read_guest(mem, r->source, r->source_length), options = read_guest(mem, r->options, r->options_length);
     const auto model = gpu.shader_model();
-    const auto wave_size = gpu.required_wave_size();
+    const auto wave_size = gpu.narrow_wave_size() ? gpu.narrow_wave_size() : gpu.required_wave_size();
     // Translation and DXC touch no MetalGraphics state. Other guest threads
     // keep submitting and presenting while a library is compiled.
     metal_lock.unlock();
@@ -272,15 +315,28 @@ uint64_t compile_metal_library(MetalGraphics& gpu, GuestMemory& mem, uint64_t ad
                     functions[i] = json::object{{"name",name},{"type",type},{"id",0}};
                     continue;
                 }
+                if (meta.contains("patch") && !meta.contains("hull_offset")) {
+                    // Reflection only. The vertex layout isn't known until pipeline creation.
+                    functions[i] = json::object{{"name",name},{"type",type},{"id",0},{"patch",meta.at("patch")}};
+                    continue;
+                }
                 // msl_to_hlsl: a vertex function that reads vertex_id,
                 // instance_id or their bases takes them from b0, space3.
                 MetalVertexInterface linkage;
                 if (auto* p = meta.if_contains("base_ids"); p && p->as_bool()) linkage.base_ids = true;
+                if (meta.contains("patch")) {
+                    linkage.hull_offset = meta.at("hull_offset").to_number<uint32_t>();
+                    linkage.domain_offset = meta.at("domain_offset").to_number<uint32_t>();
+                    if (!linkage.hull_offset || linkage.hull_offset >= linkage.domain_offset ||
+                        linkage.domain_offset >= library.programs[i].size())
+                        throw std::runtime_error("invalid Metal tessellation program lengths");
+                }
                 auto id = gpu.new_function(name, profile, json::serialize(meta),
                     std::string(meta.at("dxil_sha256").as_string()), std::move(library.programs[i]), shader_bindings(meta),
                     std::move(linkage));
                 owned.push_back(id);
                 json::object function{{"name",name},{"type",type},{"id",id}};
+                if (auto* patch = meta.if_contains("patch")) function["patch"] = *patch;
                 if (auto* layout = meta.if_contains("interface")) function["interface"] = *layout;
                 // Declared resources, for MTLRenderPipelineReflection/MTLComputePipelineReflection.
                 if (auto* arguments = meta.if_contains("arguments")) function["arguments"] = *arguments;

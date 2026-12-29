@@ -52,9 +52,10 @@ static int guarded_error(int32_t pid, size_t size, int expected) {
 }
 
 static int query_unlimited(int32_t pid, size_t size, uint32_t flags) {
-    // No host-side Jetsam limit was installed for these independent tasks.
+    // No jetsam limit was set for these tasks: kern.max_task_pmem of the
+    // iPhone16,2 device tree.
     // Release XNU leaves the two v2 increase fields zero.
-    const int32_t expected[] = {-1, 0, -1, 0, 0, 0};
+    const int32_t expected[] = {3376, 0, 3376, 0, 0, 0};
     struct guarded_output out;
     memset(&out, guard_byte, sizeof(out));
     if (query(pid, flags, out.bytes, size) != 0) {
@@ -72,6 +73,31 @@ static int query_unlimited(int32_t pid, size_t size, uint32_t flags) {
     memcpy(words, out.bytes, sizeof(words));
     printf("memorystatus limits: %d/%d %d/%d %d/%d\n",
            words[0], words[1], words[2], words[3], words[4], words[5]);
+    return 0;
+}
+
+static int excess(int privileged) {
+    // kern_memorystatus.c memorystatus_cmd_get_memlimit_excess_np.
+    const int self = getpid();
+    uint64_t data[3] = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
+    struct entry { int pid; unsigned flags; void *buffer; size_t size; int error; } cases[] = {
+        {0, 0, &data[1], 8, EINVAL}, {self, 0, NULL, 8, EINVAL},
+        {self, 1, &data[1], 8, EINVAL}, {-1, 0, &data[1], 7, EINVAL},
+        {self, 0, &data[1], 9, EINVAL}, {self, 0, &data[1], 65537, EINVAL},
+        {-1, 0, (void *)(uintptr_t)1, 8, ESRCH}, {self, 0, (void *)(uintptr_t)1, 8, EFAULT},
+        {self, 0, &data[1], 8, 0}
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        struct entry e = cases[i];
+        int expected = privileged ? e.error : EPERM;
+        errno = 0;
+        int status = (int)syscall(440, 13, e.pid, e.flags, e.buffer, e.size);
+        if ((expected ? status != -1 || errno != expected : status != 0) ||
+            data[0] != UINT64_MAX || data[1] != (expected ? UINT64_MAX : 0) || data[2] != UINT64_MAX)
+            return 10 + (int)i;
+    }
+    puts(privileged ? "excess: zero unlimited, eight-byte copyout, validation and ESRCH" :
+                      "excess: EPERM before validation");
     return 0;
 }
 
@@ -128,7 +154,20 @@ static int authorized(int32_t peer) {
 }
 
 int main(int argc, char **argv) {
+    // kern_memorystatus.c memorystatus_cmd_get_jetsam_snapshot: no
+    // default or freezer history before the first jetsam kill.
+    if (argc == 1) {
+        if (syscall(440, 3, 0, 0x80, NULL, 0) != -1 || errno != EPERM) return 11;
+    } else if (!strcmp(argv[1], "authorized")) {
+        char guard = 'x';
+        if (syscall(440, 3, 0, 0, NULL, 0) || syscall(440, 3, 0, 0x80, NULL, 0) ||
+            syscall(440, 3, 0, 0x80, &guard, 65537) || guard != 'x') return 12;
+        if (syscall(440, 3, 0, 0x81, NULL, 0) != -1 || errno != EINVAL) return 13;
+        if (syscall(440, 3, 0, 4, NULL, 0) != -1 || errno != EINVAL) return 14;
+    }
     if (argc == 1) return denied();
+    if (!strcmp(argv[1], "excess")) return excess(1);
+    if (!strcmp(argv[1], "excess-denied")) return excess(0);
     // authorized [peer-pid], or a peer PID alone for an authorized test build.
     int first_pid = !strcmp(argv[1], "authorized") ? 2 : 1;
     int32_t peer = 0;

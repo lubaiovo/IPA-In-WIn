@@ -22,6 +22,11 @@ int main(void) {
     if (!chflags(link_path, 0) || errno != ENOENT) return 6;
     if (!chflags("/System/Library/CoreServices/SystemVersion.plist", 0) || errno != EROFS) return 7;
     if (!fchflags(99, 0) || errno != EBADF) return 8;
+    // FSIOC_CAS_BSDFLAGS, as copyfile sets the flags of its copy.
+    struct { unsigned expected, wanted, actual; } swap = {0, 0, ~0u};
+    if (ffsctl(fd, 0xc00c4114, &swap, 0) || swap.actual) return 9;
+    swap.expected = UF_HIDDEN; swap.actual = ~0u;
+    if (fsctl(path, 0xc00c4114, &swap, 0) || swap.actual || stat(path, &after) || after.st_flags) return 10;
     puts("file flags cleared, ctime advanced, read-only volume and missing vnode rejected");
     return 0;
 }

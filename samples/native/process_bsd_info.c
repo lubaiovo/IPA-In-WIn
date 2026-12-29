@@ -33,7 +33,7 @@ int main(void) {
     struct timeval now;
     if (gettimeofday(&now, NULL) || proc_pidinfo(pid, 3, 0, &a, sizeof a) != sizeof a ||
         a.pid != (unsigned)pid || a.uid != getuid() || a.gid != getgid() ||
-        a.status != 2 || a.flags != 0x4010 || a.tdev != UINT32_MAX ||
+        a.status != 2 || a.flags != 0x4030 || a.pgid != (unsigned)pid || a.tdev != UINT32_MAX ||
         strcmp(a.comm, "NativeProcessBs") || strcmp(a.name, "NativeProcessBsdInfo") ||
         !a.sec || a.usec >= 1000000 || a.sec > (uint64_t)now.tv_sec ||
         (a.sec == (uint64_t)now.tv_sec && a.usec > (uint64_t)now.tv_usec)) return 1;

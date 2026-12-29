@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Profile:
-    def __init__(self, path):
+    def __init__(self, path, *, pid=None, thread_name=None):
         data = Path(path).read_bytes()
         assert data[:8] in (b"IPAPROF1", b"IPAPROF2")
         at = 8
@@ -39,18 +39,41 @@ class Profile:
 
         self.threads = {}
         for _ in range(numbers(1)[0]):
-            ident, pid, tid = numbers(3)
-            self.threads[ident] = (pid, text().strip("\0") or f"thread-{ident}")
+            ident, guest_pid, tid = numbers(3)
+            self.threads[ident] = (guest_pid, text().strip("\0") or f"thread-{ident}")
         count, = numbers(1)
-        self.blocks = list(struct.iter_unpack("<5Q", data[at:at + 40 * count]))
+        selected = None
+        if pid is not None or thread_name is not None:
+            selected = {i for i, (p, name) in self.threads.items()
+                        if (pid is None or pid == p) and (thread_name is None or thread_name == name)}
+            if not selected:
+                raise ValueError("no such thread in this profile")
+        block_data = memoryview(data)[at:at + 40 * count]
         at += 40 * count
         self.samples = []
         for _ in range(numbers(1)[0]):
             time_us, thread, frames = struct.unpack_from("<3Q", data, at)
             at += 24
             ticks, frames = frames >> 32 or 1, frames & 0xFFFFFFFF
-            self.samples.append((time_us, thread, struct.unpack_from(f"<{frames}Q", data, at), ticks))
+            if selected is None or thread in selected:
+                self.samples.append((time_us, thread, struct.unpack_from(f"<{frames}Q", data, at), ticks))
             at += 8 * frames
+        blocks = struct.iter_unpack("<5Q", block_data)
+        if selected is None:
+            self.blocks = list(blocks)
+            indexed = self.blocks
+        else:
+            # Any thread can emit a block the main thread later runs. Index
+            # all generations covering a sampled address, even if emitted by
+            # another thread. Only the per-emitter totals are filtered by id.
+            addresses = sorted({pc for _, _, frames, _ in self.samples for pc in frames})
+            self.blocks, indexed = [], []
+            for block in blocks:
+                if block[4] in selected:
+                    self.blocks.append(block)
+                pos = bisect.bisect_left(addresses, block[0])
+                if pos < len(addresses) and addresses[pos] < block[0] + block[1]:
+                    indexed.append(block)
         self.names = {}
         for _ in range(numbers(1)[0]):
             address, = numbers(1)
@@ -62,7 +85,7 @@ class Profile:
             self.code[start] = data[at:at + size]
             at += size
         # (start, time, size, pc), searched by host address.
-        self.index = sorted((start, time_us, size, location & 0x00FFFFFFFFFFFFFF) for start, size, location, time_us, _ in self.blocks)
+        self.index = sorted((start, time_us, size, location & 0x00FFFFFFFFFFFFFF) for start, size, location, time_us, _ in indexed)
         self.starts = [row[0] for row in self.index]
 
     def guest_pc(self, address, time_us):
@@ -152,10 +175,12 @@ def main():
     parser.add_argument("--to", dest="end", type=float, default=1e9)
     parser.add_argument("--top", type=int, default=18)
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--pid", type=int, help="select a guest process, including its block emission totals")
+    parser.add_argument("--thread-name", help="exact thread name within the selected processes, e.g. main")
     parser.add_argument("--code", type=lambda text: int(text, 16), help="show the host code of the block at this guest address")
     parser.add_argument("--timeline", type=float, metavar="SECONDS", help="show the busiest threads of every step of this length")
     options = parser.parse_args()
-    profile = Profile(options.file)
+    profile = Profile(options.file, pid=options.pid, thread_name=options.thread_name)
     begin, end = options.begin * 1e6, options.end * 1e6
     if options.code:
         return print_code(profile, options.code, begin, end)

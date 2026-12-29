@@ -1,4 +1,4 @@
-#include "code_signature.h"
+#include "install_entitlements.h"
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -112,6 +112,56 @@ std::optional<bool> cryptex_trust_member(const std::string& path, const Verified
             std::equal(code.cdhash.begin(), code.cdhash.end(), payload.begin() + at)) return true;
     }
     return false;
+}
+
+// The installed bundle container carries the same DER slot as exec.
+// Decode into a plist only for the installation database, never for
+// authorizing system calls. Reject duplicate keys and unknown types.
+bool install_entitlements(const VerifiedCode& code, CfValue& result) {
+    if (code.der_entitlements.size() <= 8) return false;
+    Bytes input = Bytes(code.der_entitlements).subspan(8);
+    const bool legacy = input.front() == 0x31;
+    if (!legacy) {
+        Bytes doc, ver;
+        if (!take(input, 0x70, doc) || !input.empty() || !take(doc, 2, ver) ||
+            ver.size() != 1 || ver.front() != 1) return false;
+        input = doc;
+    }
+    const uint8_t dictionary = legacy ? 0x31 : 0xb0;
+    const auto decode = [&](auto&& self, Bytes& in, CfValue& out, unsigned depth) -> bool {
+        if (depth > 32 || in.empty()) return false;
+        const auto tag = in.front();
+        Bytes value;
+        if (!take(in, tag, value)) return false;
+        if (tag == dictionary) {
+            out = CfValue::dictionary();
+            std::set<std::string_view> keys;
+            while (!value.empty()) {
+                Bytes item, name;
+                CfValue child;
+                if (!take(value, 0x30, item) || !take(item, 0x0c, name) ||
+                    !keys.insert(text(name)).second || !self(self, item, child, depth + 1) || !item.empty())
+                    return false;
+                out.entries.emplace_back(CfValue::text(std::string(text(name))), std::move(child));
+            }
+        } else if (tag == 0x30) {
+            out = CfValue::array();
+            while (!value.empty())
+                if (!self(self, value, out.items.emplace_back(), depth + 1)) return false;
+        } else if (tag == 0x0c) out = CfValue::text(std::string(text(value)));
+        else if (tag == 1 && value.size() == 1 && (value[0] == 0 || value[0] == 255 || (legacy && value[0] == 1)))
+            out = CfValue::flag(value[0] != 0);
+        else if (tag == 2 && !value.empty() && value.size() <= 8) {
+            uint64_t bits = value.front() & 128 ? UINT64_MAX : 0;
+            for (auto b : value) bits = (bits << 8) | b;
+            out = CfValue::number(int64_t(bits));
+        } else if (tag == 4) {
+            out.type = CfValue::Type::Data;
+            out.data.assign(value.begin(), value.end());
+        } else return false;
+        return true;
+    };
+    return decode(decode, input, result, 0) && input.empty() && result.type == CfValue::Type::Dictionary;
 }
 
 std::optional<bool> signed_boolean_entitlement(const VerifiedCode& code, std::string_view key) {

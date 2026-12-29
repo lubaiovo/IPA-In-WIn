@@ -25,6 +25,7 @@ struct TranslatorVisitor final {
     TranslationOptions options;
     std::optional<LocationDescriptor> next_location;
     bool repeated_loop = false;
+    std::optional<u64> cas_retry_pc;
     bool CanRepeatLoop(u64 target) const;
     bool RepeatLoop();
 
@@ -720,6 +721,9 @@ struct TranslatorVisitor final {
     bool FMINP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd);
 
     // Data Processing - FP and SIMD - SIMD Three same extra
+    bool USDOT_vec(bool Q, Vec Vm, Vec Vn, Vec Vd);
+    bool USDOT_element(bool Q, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd);
+    bool SUDOT_element(bool Q, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd);
     bool SDOT_vec(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd);
     bool UDOT_vec(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd);
     bool FCMLA_vec(bool Q, Imm<2> size, Vec Vm, Imm<2> rot, Vec Vn, Vec Vd);

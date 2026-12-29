@@ -80,21 +80,25 @@ class Stepper final : public QWidget {
 
   protected:
     void paintEvent(QPaintEvent *) override;
+    bool eventFilter(QObject *, QEvent *) override;
 
   private:
     QSpinBox *box;
 };
 
-// A short message over the lower edge of the window.
+// A short message in the window, over the lower edge of `area`.
 class Toast final : public QWidget {
   public:
-    explicit Toast(QWidget *window);
+    Toast(QWidget *window, QWidget *area);
     void say(const QString &text, int milliseconds = 4200);
 
   protected:
     void paintEvent(QPaintEvent *) override;
+    bool eventFilter(QObject *, QEvent *) override;
 
   private:
+    void place();
+    QWidget *area;
     QString text;
     double shown = 0;
     QVariantAnimation *fade;
@@ -112,6 +116,7 @@ class Dialog : public QDialog {
     Button *defaultButton() const { return standard; }
     QList<Button *> buttons() const { return list; }
     QString text() const; // everything the dialog says
+    void fit(); // the height to the words, which may have changed
     static void notify(QWidget *parent, const QString &title, const QString &text);
 
   protected:

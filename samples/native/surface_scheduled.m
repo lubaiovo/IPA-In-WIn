@@ -3,7 +3,7 @@
 #import <Metal/Metal.h>
 #include <stdio.h>
 
-int main(void) {
+static int consume(IOSurfaceLockOptions readOptions) {
     @autoreleasepool {
         const size_t w = 37, h = 19, row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, w * 4);
         NSDictionary *options = @{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h),
@@ -34,12 +34,13 @@ int main(void) {
             IOSurfaceLockOptions avoid = kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync;
             busy = IOSurfaceLock(surface, avoid, NULL);
             if (!busy && IOSurfaceUnlock(surface, avoid, NULL)) return;
-            if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL)) return;
+            uint32_t seed = 0, after = 0;
+            if (IOSurfaceLock(surface, readOptions, &seed)) return;
             for (size_t y = 0; y < h; ++y) {
                 for (size_t x = 0; x < w; ++x) red += ((uint32_t *)(base + y * row))[x] == 0xffff0000;
                 for (size_t x = 4 * w; x < row; ++x) if (base[y * row + x] != 0x55) return;
             }
-            if (IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL)) return;
+            if (IOSurfaceUnlock(surface, readOptions, &after) || after != seed) return;
             // A second lock needs no GPU work. Retirement must not replay the download.
             if (IOSurfaceLock(surface, kIOSurfaceLockAvoidSync, NULL)) return;
             base[0] = 0x33;
@@ -53,4 +54,10 @@ int main(void) {
         CFRelease(surface);
         return ok ? 0 : 4;
     }
+}
+
+int main(void) {
+    int result = consume(kIOSurfaceLockReadOnly);
+    // Espresso 21D61 uses the additional ordering bit in the lock trap.
+    return result ? result : consume(kIOSurfaceLockReadOnly | 4);
 }

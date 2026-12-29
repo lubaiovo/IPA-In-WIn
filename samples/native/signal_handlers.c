@@ -66,7 +66,30 @@ static int registers(void) {
     return 0;
 }
 
+// kill with a group or -1 (xnu kern_sig.c killpg1). An App leads its own
+// process group, and nothing else runs beside this one.
+static int groups(void) {
+    const pid_t me = getpid();
+    CHECK(getpgrp() == me && !install(SIGUSR1, plain, 0));
+    calls = 0;
+    CHECK(!kill(0, SIGUSR1) && calls == 1);
+    CHECK(!kill(-me, SIGUSR1) && calls == 2 && !killpg(me, SIGUSR1) && calls == 3);
+    CHECK(!kill(-1, SIGUSR1) && calls == 4);
+    CHECK(!kill(0, 0) && !kill(-me, 0) && !kill(-1, 0) && calls == 4);
+    CHECK(kill(-99999, 0) == -1 && errno == ESRCH && kill(-99999, SIGUSR1) == -1 && errno == ESRCH);
+    CHECK(kill(0, 32) == -1 && errno == EINVAL && kill(-1, -1) == -1 && errno == EINVAL && calls == 4);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    // Without the POSIX argument a broadcast leaves the caller out; a group does not.
+    CHECK(syscall(37, -1, SIGUSR1, 0) == -1 && errno == ESRCH && calls == 4);
+    CHECK(!syscall(37, 0, SIGUSR1, 0) && calls == 5);
+#pragma clang diagnostic pop
+    return 0;
+}
+
 int main(void) {
+    CHECK(!groups());
+    calls = 0;
     CHECK(!install(SIGUSR1, plain, 0));
     CHECK(!raise(SIGUSR1) && calls == 1 && number == SIGUSR1);
     CHECK(!kill(getpid(), SIGUSR1) && calls == 2);

@@ -52,7 +52,8 @@ int main(void) {
 
     struct sockaddr_in address = { .sin_len = sizeof(address), .sin_family = AF_INET,
                                    .sin_port = htons(443), .sin_addr.s_addr = htonl(0xc0000201) };
-    CHECK(connect(other, (struct sockaddr *)&address, sizeof(address)) == -1 && errno == EADDRNOTAVAIL);
+    // Only lo0 is attached: in_pcbladdr finds no route to TEST-NET-1.
+    CHECK(connect(other, (struct sockaddr *)&address, sizeof(address)) == -1 && errno == ENETUNREACH);
     CHECK(bind(other, (struct sockaddr *)&address, sizeof(address)) == -1 && errno == EADDRNOTAVAIL);
     address.sin_addr.s_addr = htonl(0xe0000001);
     CHECK(connect(other, (struct sockaddr *)&address, sizeof(address)) == -1 && errno == EAFNOSUPPORT);

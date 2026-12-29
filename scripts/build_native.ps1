@@ -5,9 +5,36 @@ param(
     [ValidateSet('Release', 'RelWithDebInfo', 'Debug')]
     [string]$Config = 'Release',
     [switch]$Clean,
-    [switch]$StageRunner
+    [switch]$StageRunner,
+    # Preserve all shared test executables during another candidate's run.
+    [switch]$RunnerOnly,
+    # Also build a separately named probe against this candidate's graphics library.
+    [switch]$StageSurfaceProbe,
+    # Use exactly the candidate's AIR translator for offline metallib checks.
+    [switch]$StageAirTool,
+    # Stage the memory and audio probes separately too.
+    [switch]$StageCacheProbe,
+    # Keep a running regression's candidate unchanged while working on the next one.
+    [ValidatePattern('^s[0-9]+[a-z]?$')]
+    [string]$StageName,
+    # Optional location for the large linker PDBs of a numbered build.
+    [string]$StageSymbolDirectory,
+    # Fewer compilers at once when little memory is left (C1060).
+    [ValidateRange(1, 32)]
+    [int]$Jobs = 8
 )
 $ErrorActionPreference = 'Stop'
+(Get-Process -Id $PID).PriorityClass = 'Idle' # tests and builds never get in the way of the user's programs
+if ($StageName -and !$StageRunner) { throw '-StageName requires -StageRunner' }
+if ($StageSurfaceProbe -and (!$StageName -or !$RunnerOnly)) { throw '-StageSurfaceProbe requires -RunnerOnly -StageName' }
+if ($StageAirTool -and (!$StageName -or !$RunnerOnly)) { throw '-StageAirTool requires -RunnerOnly -StageName' }
+if ($StageCacheProbe -and (!$StageName -or !$RunnerOnly)) { throw '-StageCacheProbe requires -RunnerOnly -StageName' }
+if ($StageSymbolDirectory) {
+    if (!$StageName -or !$RunnerOnly) { throw '-StageSymbolDirectory requires -RunnerOnly -StageName' }
+    $symbolPath = Get-Item -LiteralPath $StageSymbolDirectory
+    if (!$symbolPath.PSIsContainer) { throw 'Expected a symbol directory' }
+    $StageSymbolDirectory = $symbolPath.FullName.Replace('\', '/')
+}
 $root = Split-Path $PSScriptRoot -Parent
 $sdkPython = Join-Path $root '.venv/Scripts/python.exe'
 if (!(Test-Path -LiteralPath $sdkPython)) { $sdkPython = 'python' }
@@ -110,6 +137,16 @@ $ninja = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja
 
 $build = Join-Path $root ".build\native\$Config"
 $runnerName = if ($StageRunner) { 'ipa-runner-staged' } else { 'ipa-runner' }
+$surfaceName = 'd3d12-surface-probe'
+$airToolName = 'metallib-tool'
+if ($StageAirTool) { $airToolName += "-$StageName" }
+$cacheProbeName = 'cache-cow-probe'
+$vmSuffix = ''
+if ($StageCacheProbe) { $vmSuffix = "-$StageName"; $cacheProbeName += $vmSuffix }
+if ($StageSurfaceProbe) { $surfaceName += "-$StageName" }
+if ($StageName) {
+    $runnerName = "ipa-runner-$StageName"
+}
 if ($Clean -and (Test-Path $build)) { Remove-Item -Recurse -Force $build }
 $reports = Join-Path $root '.build\reports'
 New-Item -ItemType Directory -Force $reports | Out-Null
@@ -121,10 +158,30 @@ $ErrorActionPreference = 'Continue'
 $buildCpu = Join-Path $PSScriptRoot 'build_cpu.py'
 & $sdkPython $buildCpu $cmake -S (Join-Path $root 'native') -B $build -G Ninja `
     "-DCMAKE_BUILD_TYPE=$Config" "-DCMAKE_MAKE_PROGRAM=$ninja" `
+    "-DCMAKE_PROJECT_ipa_runner_INCLUDE:FILEPATH=$PSScriptRoot/native_probes.cmake" `
     "-DIPA_RUNNER_OUTPUT_NAME=$runnerName" `
+    "-DIPA_SURFACE_PROBE_NAME=$surfaceName" `
+    "-DIPA_AIR_TOOL_NAME=$airToolName" `
+    "-DIPA_CACHE_PROBE_NAME=$cacheProbeName" `
+    "-DIPA_VM_PROBE_SUFFIX=$vmSuffix" `
+    "-DIPA_STAGE_SYMBOL_DIRECTORY:PATH=$StageSymbolDirectory" `
     '-DCMAKE_C_COMPILER=cl' '-DCMAKE_CXX_COMPILER=cl' `
     '-DCMAKE_POLICY_VERSION_MINIMUM=3.5' '-DCMAKE_POLICY_DEFAULT_CMP0167=OLD' '-Wno-dev' *>&1 | Tee-Object -FilePath $log
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed (see $log)" }
-& $sdkPython $buildCpu $cmake --build $build --parallel 8 --target ipa-runner metallib-tool dyld-cache-tool d3d12-surface-probe trust-cache-probe sparse-vm-probe jit-placement-probe memory-entry-probe surface-cache-probe *>&1 | Tee-Object -FilePath $log -Append
+$targets = @('ipa-runner')
+if ($StageSurfaceProbe) { $targets += 'd3d12-surface-probe' }
+if ($StageSurfaceProbe -or !$RunnerOnly) {
+    $targets += @('wait-groups-probe', 'translator-probe', 'd3d12-audit-probe', 'd3d12-lock-probe', 'd3d12-pipeline-probe')
+}
+if ($StageAirTool) { $targets += 'metallib-tool' }
+if ($StageCacheProbe) {
+    $targets += @('cache-cow-probe', 'sparse-vm-probe', 'jit-placement-probe',
+                  'memory-entry-probe', 'surface-cache-probe', 'audio-burst-probe')
+}
+if (!$RunnerOnly) {
+    $targets += @('metallib-tool', 'dyld-cache-tool', 'd3d12-surface-probe', 'trust-cache-probe', 'cache-cow-probe',
+                  'sparse-vm-probe', 'jit-placement-probe', 'memory-entry-probe', 'surface-cache-probe', 'audio-burst-probe')
+}
+& $sdkPython $buildCpu $cmake --build $build --parallel $Jobs --target @targets *>&1 | Tee-Object -FilePath $log -Append
 if ($LASTEXITCODE -ne 0) { throw "build failed (see $log)" }
 Write-Host "built $build\$runnerName.exe"

@@ -178,7 +178,7 @@ static int check_process_domain(bool large) {    int (*routine)(int, xpc_object_
     return first || second != EALREADY;
 }
 
-static int check_library_search(bool lookup) {
+static int check_library_search(bool lookup, bool intents) {
     int (*call)(int, xpc_object_t, xpc_object_t *) = dlsym(RTLD_DEFAULT, "_xpc_domain_routine");
     if (!call) return 30;
     xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
@@ -188,7 +188,8 @@ static int check_library_search(bool lookup) {
     if (call(800, request, &reply) || !reply || xpc_dictionary_get_count(reply)) return 31;
     xpc_release(reply);
     xpc_object_t paths = xpc_dictionary_create(NULL, NULL, 0);
-    xpc_dictionary_set_uint64(paths, "/System/Library/Frameworks/AVKit.framework/AVKit", 2);
+    xpc_dictionary_set_uint64(paths, intents ? "/System/Library/Frameworks/Intents.framework/Intents" :
+                                              "/System/Library/Frameworks/AVKit.framework/AVKit", 2);
     xpc_dictionary_set_uint64(paths, "/System/Library/Frameworks/Foundation.framework/Foundation", 2);
     xpc_dictionary_set_value(request, "paths", paths);
     xpc_release(paths);
@@ -201,7 +202,8 @@ static int check_library_search(bool lookup) {
         xpc_release(reply);
     }
     xpc_release(request);
-    puts("bundle discovery completed twice for AVKit and Foundation");
+    puts(intents ? "bundle discovery completed twice for Intents and Foundation" :
+                   "bundle discovery completed twice for AVKit and Foundation");
     if (lookup) {
         mach_port_t service = MACH_PORT_NULL;
         return service_request(false, "com.apple.avkit.SharedPreferences", 0, &service);
@@ -237,7 +239,7 @@ static int check_instance_lookup(void) {
     return 0;
 }
 
-static int check_process_service_lookup(bool bundled) {
+static int check_process_service_lookup(bool bundled, bool intents) {
     if (check_process_domain(false)) return 50;
     int (*call)(int, xpc_object_t, xpc_object_t *) = dlsym(RTLD_DEFAULT, "_xpc_domain_routine");
     xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
@@ -249,9 +251,10 @@ static int check_process_service_lookup(bool bundled) {
         xpc_release(reply);
     }
     xpc_release(request);
-    if (check_library_search(false)) return 52;
+    if (check_library_search(false, intents)) return 52;
     mach_port_t port = MACH_PORT_NULL;
-    const char *service = bundled ? "com.apple.avkit.SharedPreferences" : "dev.ipaworkbench.absent";
+    const char *service = intents ? "com.apple.intents.intents-helper" :
+        bundled ? "com.apple.avkit.SharedPreferences" : "dev.ipaworkbench.absent";
     int error = domain_request(false, service, 0, 5, getpid(), &port, NULL);
     printf("process service error=%d port=%u\n", error, port);
     if (bundled) {
@@ -265,7 +268,7 @@ static int check_process_service_lookup(bool bundled) {
     return error == ESRCH && port == MACH_PORT_NULL ? check_instance_lookup() : 56;
 }
 
-static int check_system_service(void) {
+static int check_bundle_service(const char *framework, const char *name, bool observe) {
     if (check_process_domain(false)) return 71;
     int (*call)(int, xpc_object_t, xpc_object_t *) = dlsym(RTLD_DEFAULT, "_xpc_domain_routine");
     if (!call) return 72;
@@ -273,22 +276,32 @@ static int check_system_service(void) {
     xpc_object_t paths = xpc_dictionary_create(NULL,NULL,0);
     xpc_dictionary_set_uint64(req,"type",5);
     xpc_dictionary_set_uint64(req,"handle",getpid());
-    xpc_dictionary_set_uint64(paths,"/System/Library/Frameworks/MediaAccessibility.framework/MediaAccessibility",2);
+    xpc_dictionary_set_uint64(paths,framework,2);
     xpc_dictionary_set_value(req,"paths",paths);
     xpc_release(paths);
     int error = call(800,req,&reply);
     if (reply) xpc_release(reply);
     xpc_release(req);
     if (error) return 73;
-    const char* name = "com.apple.accessibility.mediaaccessibilityd";
     mach_port_t first = MACH_PORT_NULL, again = MACH_PORT_NULL;
     if (domain_request(false,name,0,5,getpid(),&first,NULL) || !MACH_PORT_VALID(first)) return 74;
+    // Keep the client alive so the trace can distinguish service check-in
+    // from merely looking up a port launchd prepared before exec.
+    if (observe) usleep(3000000);
     if (domain_request(false,name,0,7,0,&again,NULL) || again != first) return 75;
+    mach_port_t attr = MACH_PORT_NULL;
+    if (domain_request(false,name,0x80,7,0,&attr,NULL) != ESRCH || attr) return 77;
+    if (domain_request(false,name,0x280,7,0,&attr,NULL) || attr != first) return 78;
+    mach_port_deallocate(mach_task_self(),attr);
+    mach_port_type_t type = 0;
+    if (mach_port_type(mach_task_self(),again,&type) || !(type & MACH_PORT_TYPE_SEND)) return 76;
     mach_port_deallocate(mach_task_self(),first);
     mach_port_deallocate(mach_task_self(),again);
-    puts("System XPC service: process and default domain lookups returned the same live port");
+    puts("XPC service: process and default domain lookups returned the same live port");
     return 0;
 }
+
+#include "service_connection.h"
 
 static int check_named_service_instances(bool signal_instance) {
     if (check_process_domain(false)) return 61;
@@ -317,6 +330,10 @@ static int check_named_service_instances(bool signal_instance) {
     for (unsigned i = 0; i < 3; ++i) mach_port_deallocate(mach_task_self(),ports[i]);
     if (!distinct) return 65;
     puts("two instance UUIDs returned two distinct service ports; repeated UUID reused its port");
+    const char *name="com.apple.WebKit.WebContent";
+    if (web_bootstrap(name)) return 67;
+    for (uuid[0]=1; uuid[0]<=2; ++uuid[0])
+        if (connect_instance(name,uuid)) return 68;
     if (signal_instance) {
         req=xpc_dictionary_create(NULL,NULL,0); reply=NULL;
         xpc_dictionary_set_uint64(req,"type",5);
@@ -358,13 +375,39 @@ int main(int argc, char **argv) {
             }
             if (!strcmp(argv[1], "process-domain")) return check_process_domain(false);
             if (!strcmp(argv[1], "large-process-domain")) return check_process_domain(true);
-            if (!strcmp(argv[1], "library-search")) return check_library_search(false);
-            if (!strcmp(argv[1], "library-service")) return check_library_search(true);
-            if (!strcmp(argv[1], "process-service-absent")) return check_process_service_lookup(false);
-            if (!strcmp(argv[1], "process-service-bundled")) return check_process_service_lookup(true);
+            if (!strcmp(argv[1], "library-search")) return check_library_search(false, false);
+            if (!strcmp(argv[1], "library-service")) return check_library_search(true, false);
+            if (!strcmp(argv[1], "process-service-absent")) return check_process_service_lookup(false, false);
+            if (!strcmp(argv[1], "process-service-bundled")) return check_process_service_lookup(true, false);
+            if (!strcmp(argv[1], "process-service-intents")) return check_process_service_lookup(true, true);
             if (!strcmp(argv[1], "process-service-instances")) return check_named_service_instances(false);
             if (!strcmp(argv[1], "process-service-signal")) return check_named_service_instances(true);
-            if (!strcmp(argv[1], "system-service")) return check_system_service();
+            if (!strcmp(argv[1], "manager-name")) {
+                // libxpc vproc_swap_complex, launchd 301 VPROC_GSK_MGR_NAME.
+                int (*call)(int,xpc_object_t,xpc_object_t *) = dlsym(RTLD_DEFAULT,"_xpc_domain_routine");
+                if (!call) return 77;
+                xpc_object_t req=xpc_dictionary_create(NULL,NULL,0), reply=NULL;
+                xpc_dictionary_set_uint64(req,"outgsk",6);
+                int rc=call(301,req,&reply);
+                if (reply) xpc_release(reply);
+                xpc_release(req);
+                printf("manager-name request rc=%d\n",rc);
+                return 78;
+            }
+            if (!strcmp(argv[1], "system-service")) return check_bundle_service(
+                "/System/Library/Frameworks/MediaAccessibility.framework/MediaAccessibility",
+                "com.apple.accessibility.mediaaccessibilityd",false);
+            if (!strcmp(argv[1], "system-context")) return check_bundle_service(
+                "/System/Library/PrivateFrameworks/ContextKit.framework/ContextKit",
+                "com.apple.siri.context.service",true);
+            if (!strcmp(argv[1], "system-notes")) return check_bundle_service(
+                "/System/Library/PrivateFrameworks/NotesShared.framework/NotesShared",
+                "com.apple.mobilenotes.datastore",true);
+            if (!strcmp(argv[1], "service-env")) return check_bundle_service(
+                "/System/Library/PrivateFrameworks/HealthAlgorithms.framework/HealthAlgorithms",
+                "com.apple.HealthAlgorithms.HistoricalAnalyzerService",true);
+            if (!strcmp(argv[1], "service-policy")) return check_bundle_service(
+                "/System/Library/Frameworks/Metal.framework/Metal","com.apple.MTLCompilerService",false);
             if (!strcmp(argv[1], "user-bootstrap-lookup")) {
                 int (*call)(int, xpc_object_t, xpc_object_t *) = dlsym(RTLD_DEFAULT, "_xpc_domain_routine");
                 if (!call) return 30;

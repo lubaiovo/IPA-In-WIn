@@ -10,6 +10,7 @@
 #include <mutex>
 #include <thread>
 #include "bundle.h"
+#include "host_path.h"
 #include "launchd_domain.h"
 
 #include <algorithm>
@@ -17,13 +18,25 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <unordered_set>
 
+#include "inflate.h"
 #include "miniz.h"
 
 namespace ipa {
 
 namespace {
+
+// Member `index` of the archive whose bytes are `data`, into `out`: inflated
+// here (inflate.h) and checked against its CRC, or else by miniz.
+bool extract_member(mz_zip_archive& zip, const uint8_t* data, uint64_t size, mz_uint index, uint8_t* out, uint64_t out_size) {
+    mz_zip_archive_file_stat s;
+    if (mz_zip_reader_file_stat(&zip, index, &s) && !(s.m_bit_flag & 1) && s.m_uncomp_size == out_size &&
+        unzip_member(data, size, s.m_local_header_ofs, s.m_comp_size, s.m_method, s.m_crc32, out, out_size))
+        return true;
+    return mz_zip_reader_extract_to_mem(&zip, index, out, size_t(out_size), 0);
+}
 
 #ifdef _WIN32
 struct View { // a whole file; `create` is the size of a new one
@@ -63,7 +76,7 @@ public:
         std::memset(&zip_, 0, sizeof zip_);
 #ifdef _WIN32
         // Paths are UTF-8; narrow fopen on Windows would use the ANSI code page.
-        file_ = _wfopen(std::filesystem::u8path(path).wstring().c_str(), L"rb");
+        file_ = _wfopen(host_tree_root(std::filesystem::u8path(path)).c_str(), L"rb");
 #else
         file_ = std::fopen(path.c_str(), "rb");
 #endif
@@ -106,7 +119,7 @@ public:
     // (offset, size, path length, path), then the files at 16 KiB boundaries.
     bool unpack(const std::string& archive, const std::filesystem::path& directory) {
 #ifdef _WIN32
-        const auto source = std::filesystem::u8path(archive);
+        const auto source = host_tree_root(std::filesystem::u8path(archive));
         std::error_code ec;
         const uint64_t archive_size = std::filesystem::file_size(source, ec);
         const uint64_t archive_time = ec ? 0 : uint64_t(std::filesystem::last_write_time(source, ec).time_since_epoch().count());
@@ -141,7 +154,13 @@ public:
         partial += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
         {
             View in, out;
-            if (!in.open(source, 0) || !out.open(partial, offset)) return false;
+            // A full disk fails here: leave no empty file behind. The caller
+            // then reads the archive itself (slower, same bytes).
+            if (!in.open(source, 0) || !out.open(partial, offset)) {
+                out.close();
+                std::filesystem::remove(partial, ec);
+                return false;
+            }
             std::memcpy(out.data, header.data(), header.size());
             std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.size > b.size; });
             std::atomic<size_t> next{0};
@@ -150,7 +169,7 @@ public:
                 mz_zip_archive zip{};
                 if (!mz_zip_reader_init_mem(&zip, in.data, size_t(in.size), 0)) { ok = false; return; }
                 for (size_t i; ok && (i = next.fetch_add(1)) < items.size();)
-                    if (items[i].size && !mz_zip_reader_extract_to_mem(&zip, items[i].index, out.data + items[i].offset, size_t(items[i].size), 0)) ok = false;
+                    if (items[i].size && !extract_member(zip, in.data, in.size, items[i].index, out.data + items[i].offset, items[i].size)) ok = false;
                 mz_zip_reader_end(&zip);
             };
             std::vector<std::thread> threads;
@@ -235,11 +254,57 @@ private:
     std::unordered_set<std::string> directory_names_;
 };
 
+// The optional installation table is outside the application namespace.
+// Decoding it changes only lookup keys. Open only the exact regular files
+// enumerated beneath the root, never a path derived from a decoded name.
+class NameTable {
+    std::map<std::string, std::string> aliases_;
+public:
+    explicit NameTable(const std::filesystem::path& root) {
+        const auto file = root.parent_path() / bundle_names_file;
+        const auto status = std::filesystem::symlink_status(file);
+        if (!std::filesystem::exists(status)) return;
+        if (!std::filesystem::is_regular_file(status))
+            throw std::runtime_error("invalid bundle name table type");
+        std::ifstream in(file, std::ios::binary);
+        std::string line;
+        if (!std::getline(in, line) || line != bundle_names_magic)
+            throw std::runtime_error("invalid bundle name table");
+        while (std::getline(in, line)) {
+            if (in.eof() || line.empty() || line.size()>255 || line=="." || line==".." ||
+                line.find_first_of("/\\:")!=std::string::npos ||
+                std::any_of(line.begin(),line.end(),[](unsigned char c) { return c < 32; }))
+                throw std::runtime_error("invalid bundle name component");
+            aliases_.emplace(bundle_alias_prefix + std::to_string(aliases_.size()+1), line);
+        }
+        if (in.bad() || aliases_.empty()) throw std::runtime_error("unreadable bundle name table");
+    }
+    std::string decode(const std::string& path) const {
+        std::string decoded;
+        for (size_t start=0;;) {
+            const size_t end = path.find('/', start);
+            const auto part = path.substr(start, end-start);
+            const auto it = aliases_.find(part);
+            if (it==aliases_.end() && part.starts_with(bundle_alias_prefix))
+                throw std::runtime_error("missing installed bundle name");
+            decoded += it == aliases_.end() ? part : it->second;
+            if (end==std::string::npos) break;
+            decoded += '/';
+            start = end+1;
+        }
+        return decoded;
+    }
+    bool encoded(const std::string& path) const {
+        return !aliases_.empty() && path.find(bundle_alias_prefix)!=std::string::npos;
+    }
+};
+
 class DirBundle : public Bundle {
 public:
     explicit DirBundle(std::filesystem::path root) : root_(std::move(root)) {
         const auto u8 = root_.filename().u8string();  // .string() would use the ANSI code page
         app_name.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+        const NameTable table(root_);
         // Snapshot names and sizes once per launch. Guest paths resolve through
         // this index, retaining iOS case and never escaping the bundle root.
         for (auto it = std::filesystem::recursive_directory_iterator(root_);
@@ -253,16 +318,24 @@ public:
 #endif
             const auto status = entry.symlink_status();
             const auto u8name = entry.path().lexically_relative(root_).generic_u8string();
-            std::string name(u8name.begin(), u8name.end());
-            if (std::filesystem::is_directory(status)) directories_.insert(std::move(name));
-            else if (std::filesystem::is_regular_file(status))
-                files_.emplace(std::move(name), entry.file_size());
+            std::string local(u8name.begin(), u8name.end());
+            const bool encoded = table.encoded(local);
+            auto name = encoded ? table.decode(local) : std::move(local);
+            if (std::filesystem::is_directory(status)) {
+                if (files_.contains(name) || !directories_.insert(std::move(name)).second)
+                    throw std::runtime_error("ambiguous installed directory name");
+            }
+            else if (std::filesystem::is_regular_file(status)) {
+                if (encoded) local_names_.emplace(name,std::move(local));
+                if (directories_.contains(name) || !files_.emplace(std::move(name), entry.file_size()).second)
+                    throw std::runtime_error("ambiguous installed file name");
+            }
         }
     }
     std::optional<std::vector<uint8_t>> read(const std::string& path) override {
         const auto count = size(path);
         if (!count || *count > SIZE_MAX) return {};
-        std::ifstream in(root_ / std::filesystem::u8path(path), std::ios::binary);
+        std::ifstream in(host_file(path), std::ios::binary);
         if (!in) return {};
         std::vector<uint8_t> bytes(static_cast<size_t>(*count));
         if (!bytes.empty() && !in.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) return {};
@@ -275,7 +348,7 @@ public:
         auto found = views_.find(path);
         if (found == views_.end()) {
             auto mapping = std::make_unique<View>();
-            if (!mapping->open(root_ / std::filesystem::u8path(path), 0)) return {};
+            if (!mapping->open(host_file(path), 0)) return {};
             found = views_.emplace(path, std::move(mapping)).first;
         }
         return std::span<const uint8_t>(found->second->data, size_t(found->second->size));
@@ -299,6 +372,11 @@ public:
 
 private:
     std::filesystem::path root_;
+    std::map<std::string,std::string> local_names_;
+    std::filesystem::path host_file(const std::string& path) const {
+        const auto it = local_names_.find(path);
+        return root_ / std::filesystem::u8path(it==local_names_.end() ? path : it->second).make_preferred();
+    }
     std::map<std::string, uint64_t> files_;
     std::unordered_set<std::string> directories_;
 #ifdef _WIN32
@@ -321,7 +399,12 @@ std::string xml_unescape(std::string s) {
     return s;
 }
 
-void parse_xml_plist(const std::string& x, std::map<std::string, std::string>& out, PlistStringArrays* arrays) {
+bool read_plist_array(std::span<const std::string_view> keys, std::string_view key) {
+    return keys.empty() || std::find(keys.begin(),keys.end(),key)!=keys.end();
+}
+
+void parse_xml_plist(const std::string& x, std::map<std::string, std::string>& out, PlistStringArrays* arrays,
+                     std::span<const std::string_view> array_keys) {
     // Only top-level <key>K</key><string>V</string> pairs are needed here.
     size_t p = 0;
     int depth = 0;
@@ -333,14 +416,17 @@ void parse_xml_plist(const std::string& x, std::map<std::string, std::string>& o
             if (ke == std::string::npos) break;
             const std::string key = xml_unescape(x.substr(p + 5, ke - p - 5));
             size_t v = x.find('<', ke + 6);
-            if (arrays && v != x.npos && x.compare(v, 7, "<array>") == 0) {
+            if (arrays && v != x.npos && x.compare(v, 7, "<array>") == 0 && read_plist_array(array_keys,key)) {
                 std::vector<std::string> values;
                 auto at = x.find_first_not_of(" \t\r\n", v + 7);
-                while (at != x.npos && x.compare(at, 8, "<string>") == 0) {
-                    auto end = x.find("</string>", at + 8);
+                while (at != x.npos) { // of strings, or of numbers as in UIDeviceFamily
+                    const bool number = x.compare(at, 9, "<integer>") == 0;
+                    if (!number && x.compare(at, 8, "<string>") != 0) break;
+                    const size_t tag = number ? 9 : 8;
+                    auto end = x.find(number ? "</integer>" : "</string>", at + tag);
                     if (end == x.npos) break;
-                    values.push_back(xml_unescape(x.substr(at + 8, end - at - 8)));
-                    at = x.find_first_not_of(" \t\r\n", end + 9);
+                    values.push_back(xml_unescape(x.substr(at + tag, end - at - tag)));
+                    at = x.find_first_not_of(" \t\r\n", end + tag + 1);
                 }
                 if (at != x.npos && x.compare(at, 8, "</array>") == 0) (*arrays)[key] = std::move(values);
             }
@@ -400,10 +486,10 @@ struct BPlist {
         const unsigned stride = type == 6 ? 2 : type == 0xa ? ref_size : type == 0xd ? 2 * ref_size : 1;
         return count <= (offset_table - start) / stride;
     }
-    std::optional<std::string> string(uint64_t ref) const {
+    std::optional<std::string> string(uint64_t ref, uint64_t max_units = UINT64_MAX) const {
         uint8_t t;
         uint64_t s, n;
-        if (!header(obj_offset(ref), t, s, n)) return std::nullopt;
+        if (!header(obj_offset(ref), t, s, n) || n > max_units) return std::nullopt;
         if (t == 0x5) return std::string(reinterpret_cast<const char*>(d.data() + s), n);
         if (t == 0x6) {  // UTF-16BE -> UTF-8
             std::string out;
@@ -447,7 +533,8 @@ struct BPlist {
     }
 };
 
-void parse_binary_plist(const std::vector<uint8_t>& d, std::map<std::string, std::string>& out, PlistStringArrays* arrays) {
+void parse_binary_plist(const std::vector<uint8_t>& d, std::map<std::string, std::string>& out, PlistStringArrays* arrays,
+                        std::span<const std::string_view> array_keys) {
     BPlist b{d};
     const auto top = b.root();
     if (!top) return;
@@ -460,13 +547,18 @@ void parse_binary_plist(const std::vector<uint8_t>& d, std::map<std::string, std
         auto k = b.string(kref);
         auto v = b.string(vref);
         if (k && v) out[*k] = *v;
-        if (arrays && k && !v) {
+        if (arrays && k && !v && read_plist_array(array_keys,*k)) {
             uint8_t kind;
             uint64_t start, count;
             if (!b.header(b.obj_offset(vref), kind, start, count) || kind != 0xa) continue;
             std::vector<std::string> values;
             for (uint64_t j = 0; j < count; ++j) {
-                auto item = b.string(b.be(start + j * b.ref_size, b.ref_size));
+                const auto ref = b.be(start + j * b.ref_size, b.ref_size);
+                auto item = b.string(ref);
+                uint8_t number;
+                uint64_t digits, size;
+                if (!item && b.header(b.obj_offset(ref), number, digits, size) && number == 1 && size <= 3 && b.offset_table - digits >= 1u << size)
+                    item = std::to_string(int64_t(b.be(digits, 1u << size)));
                 if (!item) break;
                 values.push_back(std::move(*item));
             }
@@ -506,6 +598,45 @@ std::optional<LaunchdLibraryTree> read_launchd_library_tree(std::span<const uint
             service.system = *service_type == "System";
             service.supported = *service_type == "Application" || service.system;
             if (!b.dictionary(*xpc, [&](const std::string& key, uint64_t ref) {
+                if (key == "EnvironmentVariables") {
+                    // SystemLibraryTreeState, 21D61 launchd.plist. Preserve
+                    // an explicitly empty dictionary as well as empty values.
+                    // Only string pairs representable in execve's envp can
+                    // be passed through. Never launch a partial definition.
+                    std::map<std::string, std::string> variables;
+                    const bool valid = b.dictionary(ref, [&](const std::string& name, uint64_t value) {
+                        auto text = b.string(value);
+                        return !name.empty() && name.find('=') == std::string::npos &&
+                            name.find('\0') == std::string::npos && text && text->find('\0') == std::string::npos &&
+                            variables.emplace(name, std::move(*text)).second;
+                    });
+                    if (!valid || service.environment) service.supported = false;
+                    else service.environment = std::move(variables);
+                    return true;
+                }
+                if (key == "_AdditionalProperties") {
+                    // 21D61 launchd 0x100007160..717c retains this dictionary
+                    // at job+0x280, exported at 0x100022234..22248. An
+                    // Application service with both flags explicitly false
+                    // gets no RunningBoard management or reporting. Require
+                    // the exact shape: never ignore another policy or key.
+                    bool running_board = false, managed = false, reported = false;
+                    const bool valid = b.dictionary(ref, [&](const std::string& group, uint64_t table) {
+                        if (group != "RunningBoard" || running_board) return false;
+                        running_board = true;
+                        return b.dictionary(table, [&](const std::string& field, uint64_t flag) {
+                            const auto at = b.obj_offset(flag);
+                            if (at >= b.offset_table || b.d[at] != 8) return false;
+                            if (field == "Managed" && !managed) return managed = true;
+                            if (field == "Reported" && !reported) return reported = true;
+                            return false;
+                        });
+                    });
+                    if (service.system || service.unmanaged_unreported || !valid || !running_board ||
+                        !managed || !reported) service.supported = false;
+                    else service.unmanaged_unreported = true;
+                    return true;
+                }
                 if (service.system && key == "_RoleAccount") {
                     auto role = b.string(ref);
                     if (!role || role->empty()) {
@@ -522,7 +653,8 @@ std::optional<LaunchdLibraryTree> read_launchd_library_tree(std::span<const uint
                     if (!text) return false;
                     // libxpc chooses the run loop from the returned dictionary.
                     // The child here is an ordinary application task.
-                    if (key == "_ProcessType" && *text != "App") service.supported = false;
+                    // Adaptive is about scheduling alone, as for a daemon (launchd_domain.cpp).
+                    if (key == "_ProcessType" && *text != "App" && *text != "Adaptive") service.supported = false;
                     return service.configuration.emplace(key,std::move(*text)).second;
                 }
                 if (key == "_HighBitsASLR" || key == "_MultipleInstances") {
@@ -547,10 +679,10 @@ std::optional<LaunchdLibraryTree> read_launchd_library_tree(std::span<const uint
 }
 
 std::unique_ptr<Bundle> Bundle::open(const std::string& path, std::string& error, const std::filesystem::path& cache) {
-    std::filesystem::path p = std::filesystem::u8path(path);
+    std::filesystem::path p = host_tree_root(std::filesystem::u8path(path));
     try {
         if (std::filesystem::is_directory(p)) return std::make_unique<DirBundle>(p);
-    } catch (const std::filesystem::filesystem_error& e) {
+    } catch (const std::runtime_error& e) {
         error = e.what();
         return nullptr;
     }
@@ -560,12 +692,38 @@ std::unique_ptr<Bundle> Bundle::open(const std::string& path, std::string& error
     return z;
 }
 
-std::map<std::string, std::string> read_info_plist(const std::vector<uint8_t>& data, PlistStringArrays* arrays) {
+InfoIconNames read_binary_info_icon_names(std::span<const uint8_t> plist) {
+    InfoIconNames names;
+    BPlist binary{plist};
+    const auto top = binary.root();
+    if (!top) return names;
+    constexpr uint64_t max_name_units = 255, max_names = 128;
+    const auto array = [&](std::optional<uint64_t> field, std::vector<std::string>& output) {
+        uint8_t kind;
+        uint64_t start, count;
+        if (!field || !binary.header(binary.obj_offset(*field), kind, start, count) || kind != 0xa)
+            return;
+        for (uint64_t i = 0; i < std::min(count, max_names); ++i)
+            if (auto name = binary.string(binary.be(start + i * binary.ref_size, binary.ref_size), max_name_units))
+                output.push_back(std::move(*name));
+    };
+    if (const auto icons = binary.member(*top, "CFBundleIcons"))
+        if (const auto primary = binary.member(*icons, "CFBundlePrimaryIcon"))
+            array(binary.member(*primary, "CFBundleIconFiles"), names.primary);
+    array(binary.member(*top, "CFBundleIconFiles"), names.legacy);
+    if (const auto file = binary.member(*top, "CFBundleIconFile"))
+        if (auto name = binary.string(*file, max_name_units))
+            names.legacy_file = std::move(*name);
+    return names;
+}
+
+std::map<std::string, std::string> read_info_plist(const std::vector<uint8_t>& data, PlistStringArrays* arrays,
+                                                std::span<const std::string_view> array_keys) {
     std::map<std::string, std::string> out;
     if (data.size() >= 8 && std::memcmp(data.data(), "bplist00", 8) == 0)
-        parse_binary_plist(data, out, arrays);
+        parse_binary_plist(data, out, arrays, array_keys);
     else
-        parse_xml_plist(std::string(data.begin(), data.end()), out, arrays);
+        parse_xml_plist(std::string(data.begin(), data.end()), out, arrays, array_keys);
     return out;
 }
 

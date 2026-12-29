@@ -48,6 +48,25 @@ IR::U32 IPAHalfComparisonOperand(TranslatorVisitor& v, Vec reg) {
     return ir.And(encoded, nonzero_mask);
 }
 
+// Mixed-sign dot products from FEAT_I8MM. The indexed group can be in
+// the high D even when only two sums are written.
+bool TranslatorVisitor::USDOT_vec(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+    V(Q ? 128 : 64, Vd, ir.IpaDotProduct(ir.GetQ(Vd), ir.GetQ(Vn), ir.GetQ(Vm), false, true));
+    return true;
+}
+
+bool TranslatorVisitor::USDOT_element(bool Q, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    const auto m = ir.VectorBroadcastElement(32, ir.GetQ(concatenate(M, Vmlo).ZeroExtend<Vec>()), concatenate(H, L).ZeroExtend());
+    V(Q ? 128 : 64, Vd, ir.IpaDotProduct(ir.GetQ(Vd), ir.GetQ(Vn), m, false, true));
+    return true;
+}
+
+bool TranslatorVisitor::SUDOT_element(bool Q, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    const auto m = ir.VectorBroadcastElement(32, ir.GetQ(concatenate(M, Vmlo).ZeroExtend<Vec>()), concatenate(H, L).ZeroExtend());
+    V(Q ? 128 : 64, Vd, ir.IpaDotProduct(ir.GetQ(Vd), ir.GetQ(Vn), m, true, false));
+    return true;
+}
+
 // --- FEAT_FP16 data processing (ARMv8.2) ------------------------------------
 // Every operation runs on the host (IpaFPHalf / IpaFPVectorHalf in
 // emit_x64_floating_point.cpp); the numbering below is the host's.
@@ -193,6 +212,42 @@ bool IPAFixedToHalf(TranslatorVisitor& v, size_t intsize, bool is_unsigned, size
                          : is_unsigned ? v.ir.ZeroExtendWordToLong(IR::U32{intval})
                                        : v.ir.SignExtendWordToLong(IR::U32{intval});
     v.V_scalar(16, Vd, v.ir.IpaFPFixedToHalf(wide, static_cast<u8>(fbits), is_unsigned));
+    return true;
+}
+
+// SCVTF, UCVTF, FCVTZS and FCVTZU (fixed-point) on half elements: the scalar
+// Hd, Hn, #fbits and the vector 4H/8H forms of the shift by immediate group
+// (immh = 001x, fbits = 32 - immh:immb, 1 to 16), which dynarmic leaves
+// reserved. To fixed-point truncates (FPToFixed with FPRounding_ZERO); from
+// fixed-point is FixedToFP with the FPCR rounding, one element at a time.
+bool IPAHalfFixedScalar(TranslatorVisitor& v, size_t fbits, bool is_unsigned, bool to_fixed, Vec Vn, Vec Vd) {
+    const IR::U16 operand = HalfScalar(v, Vn);
+    if (to_fixed) {
+        v.V_scalar(16, Vd, is_unsigned ? v.ir.FPToFixedU16(operand, fbits, FP::RoundingMode::TowardsZero)
+                                       : v.ir.FPToFixedS16(operand, fbits, FP::RoundingMode::TowardsZero));
+        return true;
+    }
+    const IR::U64 wide = is_unsigned ? v.ir.ZeroExtendToLong(operand) : v.ir.SignExtendToLong(operand);
+    v.V_scalar(16, Vd, v.ir.IpaFPFixedToHalf(wide, static_cast<u8>(fbits), is_unsigned));
+    return true;
+}
+
+bool IPAHalfFixedVector(TranslatorVisitor& v, bool Q, size_t fbits, bool is_unsigned, bool to_fixed, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    const IR::U128 operand = v.V(datasize, Vn);
+    if (to_fixed) {
+        // The upper lanes of a 4H operand are zero, which converts to zero without an exception.
+        v.V(datasize, Vd, is_unsigned ? v.ir.FPVectorToUnsignedFixed(16, operand, fbits, FP::RoundingMode::TowardsZero)
+                                      : v.ir.FPVectorToSignedFixed(16, operand, fbits, FP::RoundingMode::TowardsZero));
+        return true;
+    }
+    IR::U128 result = v.ir.ZeroVector();
+    for (size_t i = 0; i < datasize / 16; ++i) {
+        const IR::U16 element{v.ir.VectorGetElement(16, operand, i)};
+        const IR::U64 wide = is_unsigned ? v.ir.ZeroExtendToLong(element) : v.ir.SignExtendToLong(element);
+        result = v.ir.VectorSetElement(16, result, i, v.ir.IpaFPFixedToHalf(wide, static_cast<u8>(fbits), is_unsigned));
+    }
+    v.V(datasize, Vd, result);
     return true;
 }
 

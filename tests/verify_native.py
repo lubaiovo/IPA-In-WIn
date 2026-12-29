@@ -64,7 +64,10 @@ def runner(app: Path, *args: str, timeout: float = 120) -> dict:
                               timeout=timeout, encoding="utf-8", errors="replace")
         elapsed = time.perf_counter() - started
         data = json.loads(report.read_text(encoding="utf-8"))
-        report.replace(REPORTS / "native-last-run.json")
+        # A plain copy: a file moved out of the temporary directory keeps that
+        # directory's access list, and a run as administrator then locks out
+        # every later one.
+        (REPORTS / f"native-last-run-{RUNNER.stem}.json").write_bytes(report.read_bytes())
     data["_exit"] = proc.returncode
     data["_stdout"] = proc.stdout
     data["_stderr"] = proc.stderr
@@ -118,27 +121,40 @@ def verify_variant(variant: str, results: list) -> None:
 
 
 def main() -> int:
-    global RUNNER
+    global RUNNER, REPORTS
     parser = argparse.ArgumentParser()
     parser.add_argument("--runner", type=Path, default=RUNNER)
+    parser.add_argument("--surface-probe", type=Path, help="use a separately staged D3D12 probe")
+    parser.add_argument("--reports", type=Path, default=REPORTS)
     parser.add_argument("--game", type=Path, help="real IPA to load with --load-only")
     args = parser.parse_args()
     RUNNER = args.runner.resolve()
     if not RUNNER.exists():
         print(f"missing {RUNNER}; run scripts/build_native.ps1", file=sys.stderr)
         return 2
+    REPORTS = args.reports.resolve()
     REPORTS.mkdir(parents=True, exist_ok=True)
     results: list = []
     for variant in ("legacy", "chained"):
         verify_variant(variant, results)
     if sys.platform == "win32":
-        probe = subprocess.run([str(RUNNER.with_name("d3d12-surface-probe.exe"))], capture_output=True,
+        surface_probe = args.surface_probe or RUNNER.with_name("d3d12-surface-probe.exe")
+        probe = subprocess.run([str(surface_probe.resolve())], capture_output=True,
                                text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
         check(results, "d3d12-offscreen-clear-present-and-rgba-upload", probe.returncode == 0 and
               "clear RGBA 255 0 255 255, upload 91/91 pixels, 2 DXGI presents" in probe.stdout,
               {"stdout": probe.stdout, "stderr": probe.stderr, "exit": probe.returncode})
         check(results, "d3d12-pvrtc-eight-formats-decoded-pixels", probe.returncode == 0 and
               "1024 GPU texels verified" in probe.stdout,
+              {"stdout": probe.stdout, "stderr": probe.stderr, "exit": probe.returncode})
+        check(results, "d3d12-scaled-base-paused-and-live-one-pixel-overlay", probe.returncode == 0 and
+              "four formats, 36 presents, alpha and one-pixel overlay verified" in probe.stdout,
+              {"stdout": probe.stdout, "stderr": probe.stderr, "exit": probe.returncode})
+        check(results, "d3d12-sparse-overlay-and-independent-drawable", probe.returncode == 0 and
+              "9 frames, 294912 pixels, mask and drawable verified" in probe.stdout,
+              {"stdout": probe.stdout, "stderr": probe.stderr, "exit": probe.returncode})
+        check(results, "d3d12-overlay-edges-crop-and-scale", probe.returncode == 0 and
+              "16 frames, 524288 pixels, crop and scale verified" in probe.stdout,
               {"stdout": probe.stdout, "stderr": probe.stderr, "exit": probe.returncode})
         sys.path.insert(0, str(ROOT / "scripts"))
         from compile_native_msl import find_dxc, has_dxil
@@ -179,7 +195,7 @@ def main() -> int:
     report = {"passed": passed, "runner": str(RUNNER), "checks": results, "performance": perf, "game": game,
               "note": "Micro-benchmarks of the JIT core; not a game frame rate."}
     (REPORTS / "native.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"{sum(i['passed'] for i in results)}/{len(results)} checks passed -> .build/reports/native.json")
+    print(f"{sum(i['passed'] for i in results)}/{len(results)} checks passed -> {REPORTS / 'native.json'}")
     return 0 if passed else 1
 
 

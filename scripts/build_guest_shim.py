@@ -38,7 +38,8 @@ def build() -> Path:
                   "-install_name", "/usr/lib/ipaworkbench/IPAShim.dylib", "-framework", "Foundation",
                   "-framework", "CoreFoundation", "-framework", "CoreGraphics",
                   "-framework", "QuartzCore", "-framework", "Metal", "-framework", "IOSurface", "-framework", "AudioToolbox",
-                  "-framework", "AVFAudio", "-framework", "Security", "-lobjc", "-lMobileGestalt",
+                  "-framework", "AVFAudio", "-weak_framework", "OpenAL", "-framework", "Security", "-lobjc", "-lMobileGestalt",
+                  "-F/System/Library/PrivateFrameworks", "-framework", "MobileKeyBag",
                   *sources, "-o", str(out)))
         slices.append(str(out))
     run([str(BIN / "lipo.exe"), "-create", *slices, "-output", str(OUT)])
@@ -48,4 +49,10 @@ def build() -> Path:
 
 
 if __name__ == "__main__":
+    # Run alone, it writes only where it is told: the default output is the
+    # formal shim, which only an explicit --formal may replace. Candidates
+    # are built with scripts/dev/shim_staged.py.
+    if sys.argv[1:] != ["--formal"]:
+        sys.exit("usage: build_guest_shim.py --formal  (replaces the formal IPAShim.dylib; "
+                 "candidates: scripts/dev/shim_staged.py)")
     print(build())

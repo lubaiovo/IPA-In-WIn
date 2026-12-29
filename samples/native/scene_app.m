@@ -5,6 +5,7 @@
 #import <UIKit/UIKit.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "display_pixel.h"
 
 @interface SceneAppDelegate : UIResponder <UIApplicationDelegate>
 @property(nonatomic, strong) UIWindow* window;
@@ -54,10 +55,29 @@ static void report_window(UIWindow* window) {
     fflush(stdout);
     return YES;
 }
+- (void)waitForColor:(int)color {
+    // Let the run loop commit the window and the display finish presenting
+    // it. renderInContext: above only painted our private bitmap.
+    if (display_pixel(0, 0) != color) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self waitForColor:color];
+        });
+        return;
+    }
+    printf("displayed %06x\n", color);
+    fflush(stdout);
+    if (color == 0x00ff00) exit(0);
+    self.window.rootViewController.view.backgroundColor = UIColor.greenColor;
+    [self waitForColor:0x00ff00];
+}
 - (void)applicationDidBecomeActive:(UIApplication*)application {
     printf("didBecomeActive state=%ld\n", (long)application.applicationState);
     report_window(self.window);
     fflush(stdout);
+    if (getenv("SCENE_WAIT_FOR_DISPLAY")) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self waitForColor:0xff0000]; });
+        return;
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         self.window.rootViewController.view.backgroundColor = UIColor.greenColor;
     });

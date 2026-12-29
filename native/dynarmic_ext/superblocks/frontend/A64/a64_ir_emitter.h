@@ -86,6 +86,7 @@ public:
     IR::U64 IpaFPDoubleToJSInt32(const IR::U64& value);  // ipa-runner patch: FJCVTZS
     // ipa-runner patch: FEAT_FP16 arithmetic (emit_x64_floating_point.cpp IpaHalf*).
     IR::U16 IpaFPHalf(const IR::U16& a, const IR::U16& b, u8 op);
+    IR::U128 IpaDotProduct(const IR::U128& sum, const IR::U128& n, const IR::U128& m, bool sign_n, bool sign_m);
     IR::U128 IpaFPVectorHalf(const IR::U128& a, const IR::U128& b, u8 op);
     IR::U16 IpaFPFixedToHalf(const IR::U64& value, u8 fbits, bool is_unsigned);
 

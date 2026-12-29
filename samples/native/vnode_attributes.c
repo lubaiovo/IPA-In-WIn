@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -140,6 +141,35 @@ static int space_and_access(void) {
     if (getattrlist("/private/var/mobile", &query, &volume, sizeof volume, 0) || volume.length != sizeof volume ||
         volume.actual.volattr != (query.volattr & ~ATTR_VOL_INFO) || volume.size <= 0 || volume.free <= 0 ||
         volume.available > volume.free || volume.free > volume.size || volume.used != volume.size - volume.free) return 0;
+    // MobileGestalt adds up ATTR_VOL_SPACEUSED of every mount for DiskUsage, the read-only system volume too.
+    const char *mounts[] = {"/", "/private/var"};
+    for (int i = 0; i < 2; ++i) {
+        struct attrlist space = {.bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_SPACEUSED};
+        struct __attribute__((packed, aligned(4))) { uint32_t length; int64_t used; } used = {0};
+        struct statfs mount;
+        if (statfs(mounts[i], &mount) || getattrlist(mounts[i], &space, &used, sizeof used, 0) || used.length != sizeof used) return 0;
+        const int64_t expected = (int64_t)(mount.f_blocks - mount.f_bfree) * mount.f_bsize, off = used.used - expected;
+        if (used.used <= 0 || (i ? off > 1 << 30 || off < -(1 << 30) : off)) return 0; // other programs use the host's disk
+    }
+    // The rest: what the mounts do not have is refused, or left out when the caller asks what was returned.
+    struct attrlist rest = {.bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_SIGNATURE |
+        ATTR_VOL_MINALLOCATION | ATTR_VOL_ALLOCATIONCLUMP | ATTR_VOL_FSTYPENAME | ATTR_VOL_FSSUBTYPE};
+    struct __attribute__((packed, aligned(4))) {
+        uint32_t length, signature;
+        int64_t minimum, clump;
+        attrreference_t type;
+        uint32_t subtype;
+        char name[12];
+    } kinds = {0};
+    struct statfs root;
+    if (statfs("/", &root) || getattrlist("/", &rest, &kinds, sizeof kinds, 0) || kinds.length != sizeof kinds ||
+        kinds.signature != 0x4244 || kinds.minimum != root.f_bsize || kinds.clump != root.f_bsize || kinds.subtype != root.f_fssubtype ||
+        strcmp((char *)&kinds.type + kinds.type.attr_dataoffset, root.f_fstypename)) return 0;
+    rest.volattr = ATTR_VOL_INFO | ATTR_VOL_OBJCOUNT;
+    if (getattrlist("/", &rest, &kinds, sizeof kinds, 0) != -1 || errno != EINVAL) return 0;
+    struct { uint32_t length; attribute_set_t actual; uint32_t unused; } counted;
+    rest.commonattr = ATTR_CMN_RETURNED_ATTRS;
+    if (getattrlist("/", &rest, &counted, sizeof counted, 0) || counted.length != sizeof counted || counted.actual.volattr) return 0;
     query.volattr = 0;
     query.commonattr |= ATTR_CMN_ACCESSMASK | ATTR_CMN_USERACCESS;
     struct { uint32_t length; attribute_set_t actual; uint32_t mode, access; } out;

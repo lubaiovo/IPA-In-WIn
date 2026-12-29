@@ -2,6 +2,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <avrt.h>
+#include "host_schedule.h"
 #endif
 
 namespace ipa {
@@ -26,11 +27,16 @@ int GuestThread::set_time_constraint(GuestThread& caller, std::optional<TimeCons
 #ifdef _WIN32
     if (policy && !multimedia.handle) {
         DWORD task_index = 0;
+        host_schedule->multimedia(true);
         multimedia.handle = AvSetMmThreadCharacteristicsW(multimedia_task, &task_index);
-        if (!multimedia.handle) return 5; // KERN_FAILURE
+        if (!multimedia.handle) {
+            host_schedule->multimedia(false);
+            return 5; // KERN_FAILURE
+        }
     } else if (!policy && multimedia.handle) {
         if (!AvRevertMmThreadCharacteristics(multimedia.handle)) return 5;
         multimedia.handle = nullptr;
+        host_schedule->multimedia(false);
     }
     time_constraint = policy;
     return 0;
@@ -62,8 +68,7 @@ bool Kernel::scheduler_yield(Cpu& c, bool depress) {
     // no runnable competitor -> FALSE. After a yield, swtch_pri_continue
     // undepresses, then both continuations test scheduler eligibility again.
     // SwitchToThread reports exactly that: whether another thread was ready
-    // for this processor and ran. Guest threads all have the same host
-    // priority, so a depression would not change the scheduler's choice.
+    // for this processor and ran. This is a yield hint only.
     (void)depress;
     c.set_x(0, SwitchToThread() ? 1 : 0);
 #else
@@ -88,7 +93,9 @@ bool Kernel::thread_switch(Cpu& c) {
         std::unique_lock lock(mutex_);
         auto duration = option == 2 ? std::chrono::milliseconds(milliseconds)
                                     : std::chrono::microseconds(milliseconds);
-        cv_.wait_for(lock, duration, [&] { return c.proc.exiting.load(); });
+        // xnu-10002.81.5 syscall_subr.c: both waits are THREAD_ABORTSAFE.
+        // thread_switch_continue returns KERN_SUCCESS even after an abort.
+        cv_.wait_for(lock, duration, [&] { return c.proc.exiting || c.thread.safe_abort_pending(); });
         c.set_x(0, 0);
         return true;
     }
@@ -109,6 +116,7 @@ bool Kernel::thread_switch(Cpu& c) {
     // SetThreadPriority cannot restore. thread_depress_abstime lowers a
     // realtime thread too: leave MMCSS for the depression, rejoin after it.
     const bool mmcss = multimedia.handle != nullptr;
+    c.thread.host_schedule->pause(true);
     const char* step = nullptr;
     if (mmcss) {
         if (AvRevertMmThreadCharacteristics(multimedia.handle)) multimedia.handle = nullptr;
@@ -145,6 +153,7 @@ bool Kernel::thread_switch(Cpu& c) {
         multimedia.handle = AvSetMmThreadCharacteristicsW(multimedia_task, &task_index);
         if (!multimedia.handle) { ok = false; step = "AvSetMmThreadCharacteristics"; error = GetLastError(); }
     }
+    c.thread.host_schedule->pause(false);
     if (ok) c.set_x(0, 0);
     else c.fault(std::string("thread_switch could not set or restore host scheduling priority: ") + step +
                  " failed, previous " + std::to_string(state.previous) + ", error " + std::to_string(error) +

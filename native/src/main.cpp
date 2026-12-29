@@ -9,6 +9,9 @@
 //                       instead of main (repeat with --repeat K, timed)
 //     --repeat K        repetitions for --call (default 1)
 //     --trace-hle       log every host function call to stderr
+//     --microphone      the paired App may ask its user for the microphone of the PC
+//     --camera          allow the foreground App to ask for the PC camera
+//     --camera-pattern  use only generated frames, even in combination with --camera
 //     --fast-faults     do not halt exactly at faulting loads/stores
 //     --host-cache DIR  keep translated guest code and unpacked archives between launches
 //     --profile FILE    sample guest threads (scripts/profile_report.py)
@@ -18,6 +21,7 @@
 //     --insert-dylib PATH  insert a bundle-relative dylib into the application (client when paired)
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <charconv>
@@ -28,20 +32,37 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "layout.h"
+#include "host_path.h"
+#include "startup_file.h"
 #include "shared_cache.h"
 #include "display_settings.h"
 #include "device_identity.h"
 #include "device_tree.h"
+#include "sysctl_oids.h"
 #include "guest_process.h"
+#include "alert.h"
+#include "microphone.h"
+#include "camera.h"
+#include "camera_mf.h"
+#include "photo_library.h"
+#include "service_history.h"
 #include "bridge.h"
+#include "graphics_cache.h"
 #include "exec.h"
+#include "install_entitlements.h"
+#include "macho.h"
+#include "precompile_app.h"
 #include "profiler.h"
 
 #ifdef _WIN32
@@ -51,6 +72,8 @@
 #include <timeapi.h>
 #include <dbghelp.h>
 #include "render_window.h"
+#include "key_map.h"
+#include "media_decoder.h"
 #include "ulock_trace.h"
 #endif
 
@@ -99,17 +122,23 @@ struct Args {
     std::vector<std::string> cache_init;    // images whose initializers run first
     std::string shim;                       // host path of IPAShim.dylib (DYLD_INSERT_LIBRARIES)
     std::string display_settings;
+    std::filesystem::path graphics_stop;
     uint32_t exec_timeout_ms = 0;
     int repeat = 1;
     bool load_only = false, no_init = false;
-    bool dyld_start = false;
+    bool microphone = false, microphone_tone = false;
+    bool camera = false, camera_pattern = false;
+    bool dyld_start = false, precompile_app = false, check_install = false;
     bool renew_device_udid = false;
     bool dyld_entry_only = false;
     std::string dyld_bootstrap;
     std::string client_app; // launch alongside this job in its bootstrap domain
     std::string device_tree; // the decompressed 21D61 D84AP device tree (device_tree.h)
+    bool build_launch_services = false; // run the scene host beside the shipped lsd and keep the database it builds
+    std::string launch_services;        // where that database is; beside the shared cache when not said
     ExecInput exec_input;
     Options opts;
+    DeviceSettings device_settings;
 };
 
 bool parse_args(const std::vector<std::string>& a, Args& out) {
@@ -130,12 +159,24 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
             out.opts.trace_kernel = true;
         } else if (s == "--network") {
             out.opts.network = true;
+        } else if (s == "--local-network") {
+            out.opts.local_network = true;
+        } else if (s == "--no-gamepad") {
+            out.opts.gamepads = false;
         } else if (s == "--mute-audio") {
             out.opts.mute_audio = true;
+        } else if (s == "--camera" || s == "--camera-pattern") {
+            out.camera = true;
+            if (s == "--camera-pattern") out.camera_pattern = true;
+        } else if (s == "--microphone" || s == "--microphone-tone") { // tests: a tone in place of the one of the PC
+            out.microphone = true;
+            if (s == "--microphone-tone") out.microphone_tone = true; // also when a launcher appends --microphone
         } else if (s == "--trace-network") {
             out.opts.trace_network = true;
         } else if (s == "--frame-changes") {
             out.opts.frame_changes = true;
+        } else if (s == "--frame-hashes") {
+            out.opts.frame_hashes = true;
         } else if (s == "--host-cache" && i + 1 < a.size()) {
             out.opts.host_cache = std::filesystem::u8path(a[++i]);
         } else if (s == "--profile" && i + 1 < a.size()) {
@@ -144,8 +185,22 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
             out.opts.signature_policy = SignaturePolicy::Strict;
         } else if (s == "--no-user-session") {
             out.opts.user_session = false;
+        } else if (s == "--precompile-app") {
+            out.precompile_app = out.dyld_start = true;
+        } else if (s == "--check") {
+            out.check_install = true;
         } else if (s == "--dyld-start") {
             out.dyld_start = true;
+        } else if (s == "--build-launch-services") {
+            out.build_launch_services = true;
+        } else if (s == "--launch-services" && i + 1 < a.size()) {
+            out.launch_services = a[++i];
+        } else if (s == "--prepare-graphics") {
+            graphics_cache::preparing = true;
+        } else if (s == "--graphics-stop" && i + 1 < a.size()) {
+            out.graphics_stop = std::filesystem::u8path(a[++i]);
+        } else if (s == "--graphics-cache" && i + 1 < a.size()) {
+            graphics_cache::root = std::filesystem::u8path(a[++i]);
         } else if (s == "--client-app" && i + 1 < a.size() && out.client_app.empty()) {
             out.client_app = a[++i];
         } else if (s == "--exec-path" && i + 1 < a.size()) {
@@ -173,6 +228,25 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
         } else if (s == "--window" || s == "--hidden-window") {
             out.opts.show_window = true;
             out.opts.hide_window = s == "--hidden-window";
+        } else if (s == "--picker-files" && i + 1 < a.size()) {
+            out.opts.picker_files.push_back(a[++i]);
+        } else if (s == "--photos" && i + 1 < a.size()) {
+            out.opts.photo_folder = std::filesystem::u8path(a[++i]);
+        } else if (s == "--photo-access" && i + 1 < a.size()) {
+            const auto& access = a[++i];
+            if (access != "ask" && access != "allow" && access != "deny") return false;
+            out.opts.photo_access = access == "ask" ? PhotoAccess::Ask : access == "allow" ? PhotoAccess::Allow : PhotoAccess::Deny;
+        } else if (s == "--alert-answers" && i + 1 < a.size()) {
+            for (const char c : a[++i]) { // "01": a button for each alert
+                if (c < '0' || c > '2') return false;
+                out.opts.alert_answers.push_back(c - '0');
+            }
+#ifdef _WIN32
+        } else if (s == "--key-map" && i + 1 < a.size() && !out.opts.key_map) {
+            out.opts.key_map = KeyMap::load(std::filesystem::u8path(a[++i]));
+        } else if (s == "--drag-drop") {
+            out.opts.drag_drop = true;
+#endif
         } else if (s == "--window-icon" && i + 1 < a.size()) {
             out.opts.window_icon = std::filesystem::u8path(a[++i]);
         } else if (s == "--window-color" && i + 1 < a.size()) {
@@ -193,7 +267,8 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
             out.opts.frame_timings = std::filesystem::u8path(a[++i]);
             if (out.opts.frame_timings.empty()) return false;
         } else if ((s == "--capture-frame-count" || s == "--capture-frame-start" || s == "--capture-frame-step" ||
-                    s == "--capture-frame-interval-ms" || s == "--exec-timeout-ms") && i + 1 < a.size()) {
+                    s == "--capture-frame-interval-ms" || s == "--capture-after-press" ||
+                    s == "--exec-timeout-ms") && i + 1 < a.size()) {
             const auto& n = a[++i];
             if (n.empty() || n.find_first_not_of("0123456789") != n.npos || n.size() > 9) return false;
             auto value = uint32_t(std::stoul(n));
@@ -202,6 +277,10 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
             else if (s == "--capture-frame-count") out.opts.capture_frame_count = value;
             else if (s == "--capture-frame-step") out.opts.capture_frame_step = value;
             else if (s == "--capture-frame-interval-ms") out.opts.capture_frame_interval_ms = value;
+            else if (s == "--capture-after-press") {
+                if (value > 120) return false;
+                out.opts.capture_after_press = value;
+            }
             else out.opts.capture_frame_start = value;
         } else if (s == "--shim" && i + 1 < a.size()) {
             out.shim = a[++i];
@@ -262,7 +341,221 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
         }
     }
     if (out.exec_timeout_ms && !out.dyld_start) return false;
+    if (out.opts.frame_hashes && out.opts.frame_timings.empty()) return false;
     return !out.path.empty() || ((!out.cache_call.empty() || !out.cache_init.empty()) && !out.dyld_cache.empty());
+}
+
+// Where a firmware's LaunchServices database is kept: made on this computer from the system in the same folder.
+bool valid_cache_name(const std::string& name) {
+    return !name.empty() && name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_") == name.npos;
+}
+
+std::filesystem::path launch_services_directory(const Args& args) {
+    if (!args.launch_services.empty()) return std::filesystem::u8path(args.launch_services);
+    if (args.dyld_cache.empty()) return {};
+    return std::filesystem::u8path(args.dyld_cache).parent_path() / "launch-services";
+}
+
+#ifdef _WIN32
+// Work beside or before an App. One that was itself started at the lowest priority stays there.
+DWORD background_priority() {
+    return GetPriorityClass(GetCurrentProcess()) == IDLE_PRIORITY_CLASS ? IDLE_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS;
+}
+#endif
+
+// The class-1 container path, Info.plist and the signed executable
+// determine the installed client's record. Reject a stale per-App store
+// before launching any guest threads (including the LS reader).
+static std::string installed_store_key(const Bundle& bundle, const VerifiedCode& code,
+                                       const std::vector<uint8_t>& info) {
+    const auto hash = sha256(info);
+    std::string key = bundle.app_name;
+    key.append(reinterpret_cast<const char*>(hash.data()), hash.size());
+    key.append(reinterpret_cast<const char*>(code.cdhash.data()), code.cdhash.size());
+    return key;
+}
+
+bool launch_services_complete(const std::filesystem::path& directory) {
+    std::error_code ec;
+    for (const char* name : kLaunchServicesFiles) if (!std::filesystem::exists(directory / name, ec)) return false;
+    return std::filesystem::exists(directory / feature_flags_file(), ec);
+}
+
+#ifdef _WIN32
+// Starts --build-launch-services with its output in `log`; with a client, for that App's own database. The process
+// ends with `job` if given. Null if it did not start.
+HANDLE start_launch_services_build(const Args& args, const std::string& scene_host, const std::string& client,
+                                   const std::filesystem::path& directory, HANDLE log, HANDLE job = nullptr) {
+    wchar_t runner[32768];
+    if (!GetModuleFileNameW(nullptr, runner, DWORD(std::size(runner)))) return nullptr;
+    std::wstring command;
+    const auto add = [&](const std::filesystem::path& argument) { command += L'"' + argument.wstring() + L"\" "; };
+    add(runner);
+    add(std::filesystem::u8path(scene_host));
+    command += L"--build-launch-services --dyld-cache ";
+    add(std::filesystem::u8path(args.dyld_cache));
+    command += L"--launch-services ";
+    add(directory);
+    command += L"--shim ";
+    add(std::filesystem::u8path(args.shim));
+    if (!client.empty()) {
+        command += L"--client-app ";
+        add(std::filesystem::u8path(client));
+        command += L"--mute-audio --fast-faults --host-cache ";
+        add(args.opts.host_cache);
+        if (args.opts.signature_policy == SignaturePolicy::Strict) command += L"--strict-signatures ";
+    }
+    for (const auto& [option, file] : {std::pair{L"--static-trust-cache ", &args.exec_input.static_trust_cache},
+                                       {L"--cryptex-trust-cache ", &args.exec_input.cryptex_trust_cache}})
+        if (!file->empty()) { command += option; add(std::filesystem::u8path(*file)); }
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof startup;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdOutput = startup.StartupInfo.hStdError = log;
+    // Only the log is inherited, not what else this process was given.
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+    std::vector<uint8_t> attributes(size);
+    startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+    PROCESS_INFORMATION process{};
+    if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 2, 0, &size)) return nullptr;
+    if (UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &log, sizeof log, nullptr, nullptr) &&
+        (!job || UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, nullptr, nullptr)) &&
+        CreateProcessW(runner, command.data(), nullptr, nullptr, TRUE,
+                       CREATE_NO_WINDOW | background_priority() | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                       &startup.StartupInfo, &process))
+        CloseHandle(process.hThread);
+    DeleteProcThreadAttributeList(startup.lpAttributeList);
+    return process.hProcess;
+}
+
+HANDLE create_build_log(const std::filesystem::path& file) {
+    SECURITY_ATTRIBUTES inherited{sizeof inherited, nullptr, TRUE};
+    return CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherited, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+#endif
+
+// The firmware is there but its database is not: it was prepared by an earlier version, or lsd did not finish then. This
+// starts --build-launch-services beside an App's launch, which goes on without it. What the build prints is kept, and
+// held open while it runs, so that it runs once at a time and is tried again only by a newer runner or a day later.
+void build_launch_services_beside(const Args& args, const std::filesystem::path& directory) {
+#ifdef _WIN32
+    std::error_code ec;
+    wchar_t runner[32768];
+    if (launch_services_complete(directory) || !GetModuleFileNameW(nullptr, runner, DWORD(std::size(runner)))) return;
+    std::filesystem::create_directories(directory, ec);
+    const auto log = directory / "build.log";
+    if (const auto tried = std::filesystem::last_write_time(log, ec); !ec && tried >= std::filesystem::last_write_time(runner, ec) &&
+        std::filesystem::file_time_type::clock::now() - tried < std::chrono::hours(24)) return;
+    const HANDLE output = create_build_log(log);
+    if (output == INVALID_HANDLE_VALUE) return; // another launch is at it, or the folder cannot be written
+    if (const HANDLE process = start_launch_services_build(args, args.path, {}, directory, output)) CloseHandle(process);
+    CloseHandle(output);
+#endif
+}
+
+// The database one App was installed into: what BackgroundTasks and iCloud's key-value store look the App up in.
+// --precompile-app builds it in the host cache. An App without it runs with the firmware's, as before.
+struct InstalledStore {
+    std::filesystem::path base; // DIR/installed/BUNDLE-ID, without the suffix
+    std::string stamp;          // the App's folder name, Info.plist and main executable
+    std::filesystem::path with(const char* suffix) const { auto path = base; path += suffix; return path; }
+    std::filesystem::path directory() const { return with(".store"); }
+    static std::string content(const std::filesystem::path& file) {
+        std::ifstream in(file, std::ios::binary);
+        return {std::istreambuf_iterator<char>(in), {}};
+    }
+    bool ready() const { return launch_services_complete(directory()) && content(directory() / "Client.stamp") == stamp; }
+    // The same build of the App and of the runner does not get a second try.
+    std::string attempt() const {
+        std::error_code ec;
+        wchar_t runner[32768];
+        if (!GetModuleFileNameW(nullptr, runner, DWORD(std::size(runner)))) return stamp;
+        return stamp + std::to_string(std::filesystem::last_write_time(runner, ec).time_since_epoch().count());
+    }
+    bool failed() const { return content(with(".failed")) == attempt(); }
+};
+
+std::optional<InstalledStore> installed_store(const Args& args, const std::string& app) {
+    namespace fs = std::filesystem;
+    if (app.empty() || args.opts.host_cache.empty() || args.shim.empty()) return {};
+    std::error_code ec;
+    const auto root = fs::u8path(app);
+    const auto plist = InstalledStore::content(root / "Info.plist");
+    auto info = read_info_plist({plist.begin(), plist.end()});
+    const auto &name = info["CFBundleIdentifier"], &main = info["CFBundleExecutable"];
+    if (!valid_cache_name(name) || main.empty() || main == "." || main == ".." || main.find_first_of("/\\:") != main.npos ||
+        main.find('\0') != main.npos) return {};
+    const auto executable = root / fs::u8path(main);
+    const auto size = fs::file_size(executable, ec);
+    if (ec) return {};
+    const auto written = fs::last_write_time(executable, ec).time_since_epoch().count();
+    if (ec) return {};
+    const auto folder = root.filename().u8string();
+    std::string identity(folder.begin(), folder.end());
+    identity += '\0' + plist + '\0' + std::to_string(size) + ' ' + std::to_string(written);
+    std::string stamp;
+    for (const uint8_t byte : sha256({reinterpret_cast<const uint8_t*>(identity.data()), identity.size()}))
+        for (const int half : {byte >> 4, byte & 15}) stamp += "0123456789abcdef"[half];
+    return InstalledStore{args.opts.host_cache / "installed" / name, std::move(stamp)};
+}
+
+// Runs the build and waits for it. The build ends with this process, and what it had is not used: the finished
+// folder appears under its own name.
+bool build_installed_store(const Args& args, const std::string& scene_host, const std::string& app, const InstalledStore& store) {
+#ifdef _WIN32
+    std::error_code ec;
+    std::filesystem::create_directories(store.base.parent_path(), ec);
+    const auto fresh = store.with(".new");
+    std::filesystem::remove_all(fresh, ec);
+    const HANDLE output = create_build_log(store.with(".log"));
+    if (output == INVALID_HANDLE_VALUE) return false;
+    const HANDLE job = CreateJobObjectW(nullptr, nullptr); // closed only by the end of this process
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    DWORD code = 1;
+    if (job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits))
+        if (const HANDLE process = start_launch_services_build(args, scene_host, app, fresh, output, job)) {
+            WaitForSingleObject(process, INFINITE); // it has a time limit of its own
+            GetExitCodeProcess(process, &code);
+            CloseHandle(process);
+        }
+    CloseHandle(output);
+    if (!code) {
+        std::ofstream(fresh / "Client.stamp", std::ios::binary) << store.stamp;
+        std::filesystem::remove_all(store.directory(), ec);
+        std::filesystem::rename(fresh, store.directory(), ec);
+        if (!ec && store.ready()) {
+            std::filesystem::remove(store.with(".failed"), ec);
+            return true;
+        }
+    }
+    std::filesystem::remove_all(fresh, ec);
+    std::ofstream(store.with(".failed"), std::ios::binary) << store.attempt();
+#endif
+    return false;
+}
+
+// Takes the database the scene host left on the device (LaunchServices.m). Each file appears complete, the one that
+// a launch needs last.
+bool keep_launch_services(Process& scene_host, const std::filesystem::path& directory) {
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    for (const char* name : kLaunchServicesFiles) {
+        const auto bytes = scene_host.files.read_device_file(std::string("/private/var/tmp/") + name);
+        if (!bytes || bytes->empty()) { std::fprintf(stderr, "no %s on the device\n", name); return false; }
+        auto part = directory / name;
+        part += ".part" + std::to_string(GetCurrentProcessId());
+        {
+            std::ofstream out(part, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes->data()), std::streamsize(bytes->size()));
+            out.close();
+            if (!out) { std::fprintf(stderr, "cannot write %s\n", part.string().c_str()); std::filesystem::remove(part, ec); return false; }
+        }
+        std::filesystem::rename(part, directory / name, ec);
+        if (ec) { std::fprintf(stderr, "cannot keep %s: %s\n", name, ec.message().c_str()); std::filesystem::remove(part, ec); return false; }
+    }
+    return true;
 }
 
 // Builds argv/envp/apple in guest memory. Returns {argc, argv, envp, apple}.
@@ -503,18 +796,25 @@ static RootResult open_root_volume(const std::string& cache) {
     return result;
 }
 
-static bool map_system(Process& proc, const std::string& cache, std::string& error, std::shared_future<RootResult> volume) {
-    proc.cache = std::make_unique<DyldCache>();
+static bool map_system(Process& proc, const std::string& cache, std::string& error, std::shared_future<RootResult> volume,
+                       std::shared_ptr<const DyldCache> files = {}) {
+    // Jobs remain in the shutdown report after releasing their VM. Share only
+    // the immutable input files. Each task still verifies and maps its own VM.
+    if (!files) {
+        auto opened = std::make_shared<DyldCache>();
+        if (!opened->open(std::filesystem::u8path(cache), error)) return false;
+        files = std::move(opened);
+    }
+    proc.cache = std::move(files);
     SharedCacheStats cs;
-    if (!proc.cache->open(std::filesystem::u8path(cache), error) ||
-        !map_shared_cache(proc.mem, *proc.cache, cs, error, proc.opts.signature_policy) || !map_commpage(proc.mem, error)) return false;
+    if (!map_shared_cache(proc.mem, *proc.cache, cs, error, proc.opts.signature_policy) || !proc.kernel.map_commpage(error)) return false;
     if (const auto& opened = volume.get(); !opened.error.empty()) { error = opened.error; return false; }
     else proc.rootfs = opened.volume;
     // Supplemental on-disk system files from this device/build. dyld still
     // opens them through the read-only vnode layer and performs its own dlopen.
     // A task that shares another's file system finds them there already.
     const bool installed = proc.files.install_system_files([&] {
-    const auto root = std::filesystem::u8path(cache).parent_path() / "root";
+    const auto root = host_tree_root(std::filesystem::u8path(cache).parent_path() / "root");
     std::error_code ec;
     if (std::filesystem::exists(root, ec)) {
         std::filesystem::recursive_directory_iterator it(root, ec), end;
@@ -527,7 +827,7 @@ static bool map_system(Process& proc, const std::string& cache, std::string& err
                 const std::string guest = "/" + std::string(rel.begin(), rel.end());
                 std::ifstream in(it->path(), std::ios::binary);
                 if (!in) { error = "cannot open system vnode " + guest; return false; }
-                std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
+                auto bytes = read_startup_file(in);
                 if (in.bad()) { error = "cannot read system vnode " + guest; return false; }
                 proc.files.add_file(guest, std::move(bytes));
             }
@@ -582,6 +882,8 @@ static bool map_system(Process& proc, const std::string& cache, std::string& err
         if (error.empty()) error = "the system files of the shared file system are unavailable";
         return false;
     }
+    if (cs.cow_bytes)
+        std::fprintf(stderr, "[cache-cow] %.2f MiB, reused %.2f MiB\n", cs.cow_bytes / 1048576.0, cs.reused / 1048576.0);
     std::fprintf(stderr, "[cache] %s, %zu images, %llu mappings, %.0f MiB, slide info v%u: %llu plain + %llu auth pointers, %.0f ms\n",
                  proc.cache->magic.c_str(), proc.cache->images().size(), (unsigned long long)cs.mappings,
                  double(cs.bytes) / 1048576.0, cs.slide_info_version, (unsigned long long)cs.plain_pointers,
@@ -595,18 +897,61 @@ struct ExecResult {
     std::string main_backtrace;
 };
 
+// Read only the installed directory's plist. Bundle::open also enumerates
+// resources, which would make checking every App at Studio startup costly.
+static bool install_receipt(const Args& args, const Process* writer = nullptr) {
+    namespace fs = std::filesystem;
+    const auto root = fs::u8path(args.client_app.empty() ? args.path : args.client_app);
+    const auto plist = root / "Info.plist";
+    std::ifstream in(plist, std::ios::binary | std::ios::ate);
+    if (!in || in.tellg() <= 0 || in.tellg() > (16 << 20)) return false;
+    std::vector<uint8_t> data(static_cast<size_t>(in.tellg()));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(data.data()), data.size())) return false;
+    auto info = read_info_plist(data);
+    const auto& name = info["CFBundleIdentifier"];
+    const auto& main = info["CFBundleExecutable"];
+    if (!valid_cache_name(name) || (writer && name != writer->bundle_identifier) ||
+        main.empty() || main == "." || main == ".." || main.find_first_of("/\\:") != main.npos ||
+        main.find('\0') != main.npos) return false;
+    const auto cache = fs::u8path(args.dyld_cache);
+    std::vector<fs::path> inputs{root, plist, root / fs::u8path(main), cache,
+        args.dyld_bootstrap.empty() ? cache.parent_path() / "dyld" : fs::u8path(args.dyld_bootstrap)};
+    if (!args.shim.empty()) inputs.push_back(fs::u8path(args.shim));
+    for (const auto& lib : args.exec_input.insert_libraries) {
+        const auto path = fs::u8path(lib);
+        if (path.empty() || path.has_root_path() || lib.find_first_of(":\\") != lib.npos ||
+            std::find(path.begin(), path.end(), L"..") != path.end()) return false;
+        inputs.push_back(root / path);
+    }
+    return Translations::install_receipt(args.opts.host_cache / "translations" / (name + ".bin"),
+                                         inputs, args.opts.signature_policy == SignaturePolicy::Strict,
+                                         !args.shim.empty(), writer != nullptr);
+}
+
+static void configure_translations(Process& proc) {
+    // One file per task, named after its bundle.
+    if (!proc.opts.host_cache.empty()) {
+        const auto& name = proc.bundle_identifier;
+        if (valid_cache_name(name))
+            proc.translations.keep_in(proc.opts.host_cache / "translations" / (name + ".bin"), GuestMemory::kCacheBase, GuestMemory::kCacheEnd,
+                                      [&proc](uint64_t address, uint32_t* words, size_t count) {
+                return proc.mem.fetch_instructions(address, words, count);
+            });
+        if (proc.foreground_application)
+            proc.translations.recompile_on_upgrade([&proc](uint64_t address, uint32_t* words, size_t count) {
+                return proc.mem.fetch_image_instructions(address, words, count);
+            });
+    }
+}
+
 static ExecResult start_exec(Process& proc, GuestThread& thread, const ExecImage& image, uint32_t timeout_ms = 0) {
     GuestThread::current = &thread;
     std::fprintf(stderr, "[exec] %s mh=%s dyld=%s entry=%s sp=%s pid=%u\n", image.executable.c_str(),
                  hexs(image.header).c_str(), hexs(image.dyld_header).c_str(), hexs(image.entry).c_str(),
                  hexs(image.stack).c_str(), proc.pid);
     thread.exec_main_thread = true;
-    // One file per task, named after its bundle.
-    if (!proc.opts.host_cache.empty()) {
-        const auto& name = proc.bundle_identifier;
-        if (!name.empty() && name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_") == name.npos)
-            proc.translations.keep_in(proc.opts.host_cache / "translations" / (name + ".bin"));
-    }
+    configure_translations(proc);
     bool timed_out = false;
     std::jthread watchdog;
     if (timeout_ms) {
@@ -622,8 +967,32 @@ static ExecResult start_exec(Process& proc, GuestThread& thread, const ExecImage
             timed_out = proc.request_exit(124);
         });
     }
+    // Diagnostics only: IPA_STACKS_MS=250:TEXT prints, every 250 ms, the guest
+    // stack of each blocked thread with TEXT (an image name) in it.
+    std::jthread stacks;
+    if (const char* spec = std::getenv("IPA_STACKS_MS")) {
+        const char* text = std::strchr(spec, ':');
+        stacks = std::jthread([&proc, every = std::max(20, std::atoi(spec)), wanted = std::string(text ? text + 1 : "")](std::stop_token stop) {
+            std::mutex mutex;
+            std::condition_variable_any changed;
+            for (std::unique_lock lock(mutex); !changed.wait_for(lock, stop, std::chrono::milliseconds(every), [] { return false; }) && !stop.stop_requested();) {
+                std::string out;
+                for (const auto& peer : proc.threads()) {
+                    const auto state = peer->stop_snapshot();
+                    if (state.backtrace.find(wanted) == std::string::npos) continue;
+                    out += "[stack] thread " + hexs(peer->pthread_self()) + " " + state.trap + "\n" + state.backtrace;
+                }
+                const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                std::fprintf(stderr, "[stacks] pid=%u at %lld ms\n%s[stacks] end\n", proc.pid, (long long)now, out.c_str());
+            }
+        });
+    }
     auto result = thread.start(image.entry, image.stack);
     if (result.stop == Stop::ThreadExit) proc.wait_after_main_thread_exit(thread);
+    if (stacks.joinable()) {
+        stacks.request_stop();
+        stacks.join();
+    }
     if (watchdog.joinable()) {
         watchdog.request_stop();
         watchdog.join();
@@ -632,24 +1001,51 @@ static ExecResult start_exec(Process& proc, GuestThread& thread, const ExecImage
     auto fault = thread.fault ? thread.fault : proc.first_fault();
     if (fault) std::fprintf(stderr, "[exec] stopped: %s\n  pc=%s\n  lr=%s\nbacktrace:\n%s", fault->what.c_str(),
                             proc.describe(fault->pc).c_str(), proc.describe(fault->lr).c_str(), fault->backtrace.c_str());
-    if (fault) print_memory(proc);
+    if (fault) {
+        if (const auto said = proc.crash_messages(); !said.empty()) std::fprintf(stderr, "[exec] the system libraries said:\n%s", said.c_str());
+        print_memory(proc);
+    }
+    // Diagnostics only: IPA_FAULT_DUMP=ADDR:BYTES lists the nonzero 8-byte
+    // words of a guest range when the process stops with a fault.
+    if (const char* spec = std::getenv("IPA_FAULT_DUMP"); fault && spec) {
+        uint64_t at = std::strtoull(spec, nullptr, 0), bytes = 0;
+        if (const char* colon = std::strchr(spec, ':')) bytes = std::strtoull(colon + 1, nullptr, 0);
+        at &= ~uint64_t(7);
+        std::fprintf(stderr, "[exec] fault dump %#llx +%#llx:\n", (unsigned long long)at, (unsigned long long)bytes);
+        for (uint64_t a = at; a < at + bytes; a += 8) {
+            const auto word = proc.mem.permits(a, 8, kProtRead) ? proc.mem.load<uint64_t>(a) : std::nullopt;
+            if (!word) { std::fprintf(stderr, "  %#llx unreadable\n", (unsigned long long)a); a = (a | 0x3fff); a -= 7; continue; }
+            if (*word) std::fprintf(stderr, "  %#llx %#llx\n", (unsigned long long)a, (unsigned long long)*word);
+        }
+    }
     print_syscalls(proc);
     const bool exited = result.stop == Stop::Exit || result.stop == Stop::ThreadExit;
     std::string main_backtrace;
     if (timed_out || (fault && !thread.fault && result.stop != Stop::ThreadExit)) {
-        main_backtrace = thread.stopped_backtrace();
+        auto snapshot = thread.stop_snapshot();
+        main_backtrace = std::move(snapshot.backtrace);
         if (timed_out) std::fprintf(stderr, "[exec] host time limit %u ms reached\n", timeout_ms);
         std::fprintf(stderr, "[exec] main thread at process stop:\n%s", main_backtrace.c_str());
         // A thread blocked in a trap: its arguments identify what it waits for.
         if (proc.opts.trace_kernel || proc.opts.dump_threads) {
-            std::fprintf(stderr, "[exec] main thread trap %s\n", thread.stopped_trap_arguments().c_str());
+            std::fprintf(stderr, "[exec] main thread trap %s\n", snapshot.trap.c_str());
             std::fprintf(stderr, "[exec] workqueue %s\n", proc.kernel.workqueue_summary().c_str());
             // Diagnostics only: other threads are read as the stop finds them.
             for (const auto& other : proc.threads()) {
                 if (other.get() == &thread) continue;
+                const auto peer = other->stop_snapshot();
                 std::fprintf(stderr, "[exec] thread %llx trap %s\n%s", (unsigned long long)other->pthread_self(),
-                             other->stopped_trap_arguments().c_str(), other->stopped_backtrace().c_str());
+                             peer.trap.c_str(), peer.backtrace.c_str());
             }
+        }
+    } else if (fault && proc.opts.dump_threads) {
+        // The main thread faulted itself: what the others were doing at that
+        // moment (diagnostics only, read as the stop finds them).
+        for (const auto& other : proc.threads()) {
+            if (other.get() == &thread) continue;
+            const auto peer = other->stop_snapshot();
+            std::fprintf(stderr, "[exec] thread %llx trap %s\n%s", (unsigned long long)other->pthread_self(),
+                         peer.trap.c_str(), peer.backtrace.c_str());
         }
     }
     return {fault ? 134 : exited ? proc.exit_code.load() : 5, std::move(fault), std::move(main_backtrace)};
@@ -703,6 +1099,17 @@ public:
     // task runs; the process outlives this object.
     void set_device_files(Process& process) { device_files_ = &process; }
 
+    // launchd.plist(5) EnvironmentVariables, applied after the role
+    // account. Only the guest exec environment changes, never the host.
+    static void apply_environment(ExecInput& input, const auto& variables) {
+        for (const auto& [variable, value] : variables) {
+            std::erase_if(input.environment, [&](const std::string& entry) {
+                return entry.size() > variable.size() && entry.starts_with(variable) && entry[variable.size()] == '=';
+            });
+            input.environment.push_back(variable + "=" + value);
+        }
+    }
+
     std::string launch(Process& owner, const LaunchdServiceBundle& definition, const std::shared_ptr<Port>& listener) {
         auto options = owner.opts;
         options.persist_data_volume = false;
@@ -713,41 +1120,106 @@ public:
         // after its identifier (start_exec), like an app's.
         ExecInput input;
         if (definition.system || !definition.role_account.empty()) {
-            if (definition.role_account.empty()) return "System XPC service without an explicit role account";
-            if (auto failure = configure_role(owner, definition.role_account, input, options); !failure.empty()) return failure;
+            // 21D61 launchd 0x1000070f0: _RoleAccount "root" only sets job
+            // flag 0x80000 ("it has a roleaccount set", 0x1000059f0); any
+            // other name is the job's user (+0x308, UserName's field). A
+            // System service without one keeps the system domain's
+            // credentials, launchd's own, as a LaunchDaemon without UserName
+            // does: root.
+            const auto& account = definition.role_account.empty() ? std::string("root") : definition.role_account;
+            if (auto failure = configure_role(owner, account, input, options); !failure.empty()) return failure;
         }
         auto service = std::make_unique<Process>(options,domain_,&owner);
         std::promise<RootResult> root;
         root.set_value({owner.rootfs, {}});
         std::string error;
-        if (!map_system(*service,cache_,error,root.get_future().share())) return error;
+        if (!map_system(*service,cache_,error,root.get_future().share(),owner.cache)) return error;
         service->bundle_identifier = definition.identifier;
         if (!shim_.empty()) install_shim(*service, shim_);
+        if (!shim_.empty() && render_slot_client(definition.identifier)) {
+            service->shim_inserted = 2;
+            input.environment.push_back(std::string("DYLD_INSERT_LIBRARIES=") + kShimGuestPath);
+        }
         input.guest_path = definition.executable;
+        if (definition.environment) apply_environment(input, *definition.environment);
+        // 21D61 launchd 0x100007450: a service that runs UIApplicationMain has the process type App, or the one it names.
+        const auto says = [&](const char* key, std::string_view value) {
+            const auto it = definition.configuration.find(key);
+            const auto* text = it == definition.configuration.end() ? nullptr : std::get_if<std::string>(&it->second);
+            return text && *text == value;
+        };
+        input.nano_allocator = says("_ProcessType", "App") ||
+                               (!definition.configuration.contains("_ProcessType") && says("RunLoopType", "_UIApplicationMain"));
+        if (const auto nano = service_nano_zone(owner, definition.identifier))
+            input.environment.push_back(*nano ? "MallocNanoZone=1" : "MallocNanoZone=0");
         input.static_trust_cache = trust_;
         input.cryptex_trust_cache = cryptex_trust_;
         input.environment.insert(input.environment.end(), options.diagnostic_environment.begin(), options.diagnostic_environment.end());
         auto thread = service->create_thread(options.main_stack,error);
         ExecImage image;
         if (!thread || !prepare_exec(*service,*thread,{},bootstrap_,input,{},image,error)) return error;
-        service->kernel.attach_service(definition,listener,owner.audit_token);
+        service->kernel.attach_service(definition,listener,owner.audit_token,owner.unique_id);
         std::lock_guard lock(mutex_);
-        if (stopping_ || owner.exiting) return "requester is exiting";
+        const auto client = [this, &owner, system = definition.system](bool demand = true) -> Process* {
+            if (!system) return owner.exiting ? nullptr : &owner;
+            if (auto* original = remaining_requester(&owner)) return original;
+            // A system listener is owned by the device (Kernel::terminate_space).
+            // Keep it for the next sender, but do not redirect a runner fault.
+            return demand ? live_device_client() : nullptr;
+        };
+        if (stopping_ || !client()) return "requester is exiting";
         auto& job = jobs_.emplace_back();
         job.task = std::move(service);
-        job.worker = std::thread([this, task=job.task.get(), thread, image=std::move(image), &owner, done=&job.done] {
+        job.owner = &owner;
+        job.kind = "xpc";
+        job.worker = std::thread([this, task=job.task.get(), thread, image=std::move(image), client, listener, multiple=definition.multiple_instances, job=&job] {
             auto result = start_exec(*task,*thread,image);
             task->request_exit(result.code);
-            task->kernel.terminate_space();
-            if (result.fault && !owner.exiting) {
+            // xnu-10002.81.5 bsd/sys/wait.h WTERMSIG: exit(137) is not SIGKILL.
+            const int signal = task->wait_status.load() & 0177;
+            bool stays = !multiple && (!result.fault || result.fault->guest_trap);
+            if (stays && (result.fault || (signal && signal != 9 && signal != 15)) && ++listener->service_crashes > 1) stays = false;
+            if (stays) {
+                std::lock_guard lock(mutex_);
+                stays = !stopping_ && client();
+            }
+            task->kernel.terminate_space(stays);
+            if (const auto demand = stays ? task->kernel.take_service_demand() : nullptr) {
+                Process* asking = nullptr;
+                {
+                    std::lock_guard lock(mutex_);
+                    if (!stopping_) asking = client();
+                }
+                const std::string failure = asking ? launch(*asking, demand->definition, listener) : "its requester has ended";
+                if (!failure.empty()) {
+                    std::fprintf(stderr, "[launchd] XPC service %s not started again: %s\n", task->bundle_identifier.c_str(), failure.c_str());
+                    task->kernel.discard_service_listener();
+                }
+            }
+            Process* stopped = nullptr;
+            if (result.fault && result.fault->guest_trap) {
+                // Its own crash: an assertion (brk) or a bad address without a handler is a
+                // signal for this process alone (ux_exception.c). Its requester learns of it from
+                // the ports that die: WebKit reloads the page or tells the App.
+                std::fprintf(stderr, "[launchd] XPC service %s (pid %u) crashed: %s\n  pc=%s\n  lr=%s\nbacktrace:\n%s",
+                             task->bundle_identifier.c_str(), task->pid, result.fault->what.c_str(), task->describe(result.fault->pc).c_str(),
+                             task->describe(result.fault->lr).c_str(), result.fault->backtrace.c_str());
+                if (const auto said = task->crash_messages(); !said.empty())
+                    std::fprintf(stderr, "[launchd] the system libraries said:\n%s", said.c_str());
+            } else if (result.fault) {
+                std::lock_guard lock(mutex_);
+                stopped = client(false);
+            }
+            if (stopped) {
                 auto fault = *result.fault;
                 fault.what = "XPC service " + task->bundle_identifier + ": " + fault.what;
-                owner.record_fault(fault);
-                owner.request_exit(134);
-            } else if (result.fault) {
+                stopped->record_fault(fault);
+                stopped->request_exit(134);
+            } else if (result.fault && !result.fault->guest_trap) {
                 std::fprintf(stderr, "[launchd] XPC service %s stopped after its requester: %s\n", task->bundle_identifier.c_str(), result.fault->what.c_str());
             }
-            job_finished(*done);
+            job_finished(*job, std::move(result));
+            release_memory(*job, *thread);
         });
         return {};
     }
@@ -760,12 +1232,100 @@ public:
     // There is no render server here (backboardd is not started), so the
     // shim gives this daemon the same local context an app gets and shares
     // the slots' queues with the app's compositor (guest slot_bridge.h).
-    static bool render_slot_client(std::string_view label) { return label == "com.apple.mediaplaybackd"; }
+    // SecureControlService draws the paste buttons that an app puts among its
+    // own views (UIPasteControl) and shows each of them in a slot as well.
+    static bool render_slot_client(std::string_view label) {
+        return label == "com.apple.mediaplaybackd" || label == "com.apple.UIKit.SecureControlService";
+    }
+
+    // launchd runs its boot tasks (read_launchd_boot_task) before it loads
+    // any LaunchDaemon. Here a boot task runs once, before the first job that
+    // reads what it leaves on the data volume.
+    //   usermanagerd ("usermanagerd --init"): the daemon aborts with "Daemon
+    //   failed to load persona manifest." (21D61 usermanagerd 0x10001936c ->
+    //   0x100019718 -> 0x1000a9cc0) when /private/var/keybags/persona.kb is
+    //   missing; no other program of the build refers to that file. --init is
+    //   dispatched at 0x1000511d4 to 0x10005152c, then exits 0.
+    static std::vector<const char*> boot_tasks_before(std::string_view label) {
+        if (label == "com.apple.mobile.usermanagerd") return {"usermanagerd"};
+        return {};
+    }
+
+    // Runs one boot task as root on the device's data volume and waits for it
+    // to exit. A named stop inside it stops the job that needed it. A nonzero
+    // status or a crash is reported; it stops the job only for RequireSuccess
+    // (launchd fails the boot) or a crash without AllowCrash.
+    std::string run_boot_task(Process& owner, const std::string& name) {
+        {
+            std::lock_guard lock(mutex_);
+            if (booted_.contains(name)) return {};
+        }
+        LaunchdBootTask boot;
+        if (auto failure = read_launchd_boot_task(owner, name, boot); !failure.empty()) return failure;
+        auto options = owner.opts;
+        options.persist_data_volume = false;
+        options.show_window = options.hide_window = options.frame_summary = false;
+        options.frame_timings.clear();
+        options.capture_frame.clear();
+        ExecInput input;
+        // launchd is root and spawns boot tasks without changing IDs.
+        if (auto failure = configure_role(owner, "root", input, options); !failure.empty()) return failure;
+        auto task = std::make_unique<Process>(options, domain_, device_files_ ? device_files_ : &owner);
+        std::promise<RootResult> root;
+        root.set_value({owner.rootfs, {}});
+        std::string error;
+        if (!map_system(*task, cache_, error, root.get_future().share(), owner.cache)) return error;
+        task->bundle_identifier = "com.apple.xpc.launchd.boot." + name;
+        if (!shim_.empty()) install_shim(*task, shim_);
+        input.guest_path = boot.program;
+        input.static_trust_cache = trust_;
+        input.cryptex_trust_cache = cryptex_trust_;
+        input.environment.insert(input.environment.end(), options.diagnostic_environment.begin(), options.diagnostic_environment.end());
+        auto thread = task->create_thread(options.main_stack, error);
+        ExecImage image;
+        if (!thread || !prepare_exec(*task, *thread, {}, bootstrap_, input, boot.arguments, image, error)) return error;
+        std::unique_lock lock(mutex_);
+        if (stopping_ || !remaining_requester(&owner)) return "requester is exiting";
+        auto& job = jobs_.emplace_back();
+        job.task = std::move(task);
+        job.kind = "boot";
+        job.worker = std::thread([this, task = job.task.get(), thread, image = std::move(image), job = &job] {
+            auto result = start_exec(*task, *thread, image);
+            task->request_exit(result.code);
+            task->kernel.terminate_space();
+            job_finished(*job, std::move(result));
+            release_memory(*job, *thread);
+        });
+        exited_.wait(lock, [&] { return job.done.load() || stopping_ || !remaining_requester(&owner); });
+        if (!job.done) return "requester is exiting";
+        const bool trace = owner.opts.trace_kernel;
+        if (job.fault) return "boot task " + name + ": " + job.fault->what;
+        if (trace) std::fprintf(stderr, "[launchd] boot task %s (%s) exited %d\n", name.c_str(), boot.program.c_str(), job.code);
+        // A signal shows as 128 + its number (start_exec).
+        if (job.code > 128 && !boot.allow_crash) return "boot task " + name + " crashed with status " + std::to_string(job.code);
+        if (job.code && boot.require_success) return "boot task " + name + " failed with status " + std::to_string(job.code);
+        booted_.insert(name);
+        return {};
+    }
+
+    // 21D61 launchd 0x1000301cc (called at 0x1000254f0): a job starts in the first persona whose type is 6 and whose uid
+    // is that of its domain's session, -1 for LimitLoadToSessionType System, otherwise 501; without a match in none. The
+    // jobs of com.apple.xpc.launchd.personas.plist (SystemPersonaServices: cloudd, accountsd, managedconfiguration.mdmd,
+    // backupd) take type 4 and are not started here. usermanagerd makes the personas while the device boots.
+    uint32_t launch_persona(const LaunchdDaemon& daemon) const {
+        const uint32_t uid = daemon.system_session ? UINT32_MAX : 501;
+        std::lock_guard lock(domain_->mutex);
+        for (const auto& persona : domain_->personas)
+            if (persona.type == 6 && persona.uid == uid) return persona.id;
+        return UINT32_MAX;
+    }
 
     // A LaunchDaemons job (kernel.cpp startable_daemon): the program with its
     // arguments under its UserName, its MachServices declared in the system
     // domain for check-in before its first instruction runs.
     std::string launch_daemon(Process& owner, const LaunchdDaemon& daemon) {
+        for (const char* name : boot_tasks_before(daemon.label))
+            if (auto failure = run_boot_task(owner, name); !failure.empty()) return failure;
         auto options = owner.opts;
         options.persist_data_volume = false;
         options.show_window = options.hide_window = options.frame_summary = false;
@@ -784,79 +1344,294 @@ public:
             if (auto failure = group_id(owner, daemon.group, gid); !failure.empty()) return failure;
             if (gid != options.gid) return "unsupported guest group " + daemon.group + " for " + daemon.user;
         }
-        auto task = std::make_unique<Process>(options, domain_, device_files_ ? device_files_ : &owner);
+        auto task = std::make_unique<Process>(options, domain_, device_files_ ? device_files_ : &owner,
+                                              daemon.memory_limits);
         std::promise<RootResult> root;
         root.set_value({owner.rootfs, {}});
         std::string error;
-        if (!map_system(*task, cache_, error, root.get_future().share())) return error;
+        if (!map_system(*task, cache_, error, root.get_future().share(), owner.cache)) return error;
         task->bundle_identifier = daemon.label;
+        task->audio_hal = daemon.label == "com.apple.audiomxd" && daemon.host_program.empty();
+        task->camera_hal = daemon.host_program.empty() && daemon.label == "com.apple.mediaserverd" &&
+                           daemon.program == "/usr/sbin/mediaserverd" && domain_->capture_driver;
+        task->host_program = !daemon.host_program.empty();
+        task->persona_id = launch_persona(daemon);
+        task->system_session = daemon.system_session;
+        if (daemon.memory_limits && owner.opts.trace_kernel) {
+            const auto& limits = *daemon.memory_limits;
+            std::fprintf(stderr, "[launchd] %s priority=%d active=%d/%s inactive=%d/%s\n",
+                         daemon.label.c_str(), limits.priority, limits.active.mb,
+                         limits.active.fatal ? "hard" : "soft", limits.inactive.mb,
+                         limits.inactive.fatal ? "hard" : "soft");
+        }
         if (daemon.umask) task->files.set_creation_mask(*daemon.umask);
+        if (!daemon.working_directory.empty()) {
+            if (int e = task->files.set_launch_directory(*task, daemon.working_directory))
+                return "launchd job " + daemon.label + " WorkingDirectory errno " + std::to_string(e);
+            if (owner.opts.trace_kernel)
+                std::fprintf(stderr, "[launchd] %s cwd=%s\n", daemon.label.c_str(), task->files.working_directory().c_str());
+        }
         if ((daemon.soft_nofile || daemon.hard_nofile) &&
             !task->files.set_launch_nofile_limits(daemon.soft_nofile, daemon.hard_nofile))
             return "launchd job " + daemon.label + " RLIMIT_NOFILE soft limit above hard limit";
         if (!shim_.empty()) install_shim(*task, shim_);
-        if (!shim_.empty() && render_slot_client(daemon.label)) {
-            task->shim_inserted = 2;
+        // pasted knows its clients by lsd, which is not started either: PasteClient.m.
+        // AVFCapture 21D61 0x1a4584600 consumes a CASlotProxy. Its
+        // CAImageQueue lives in the capture service, like playback video.
+        const bool slots = render_slot_client(daemon.label) || task->camera_hal;
+        if (const uint8_t role = shim_.empty() ? 0 : slots ? 2 : daemon.label == "com.apple.pasteboard.pasted" ? 3 : 0) {
+            task->shim_inserted = role;
             input.environment.push_back(std::string("DYLD_INSERT_LIBRARIES=") + kShimGuestPath);
         }
         input.guest_path = daemon.program;
         input.static_trust_cache = trust_;
         input.cryptex_trust_cache = cryptex_trust_;
         input.system_services = daemon.mach_services;
-        for (const auto& [variable, value] : daemon.environment) {
-            std::erase_if(input.environment, [&](const std::string& entry) {
-                return entry.size() > variable.size() && entry.starts_with(variable) && entry[variable.size()] == '=';
-            });
-            input.environment.push_back(variable + "=" + value);
-        }
+        input.nano_allocator = daemon.nano_allocator;
+        apply_environment(input, daemon.environment);
         input.environment.insert(input.environment.end(), options.diagnostic_environment.begin(), options.diagnostic_environment.end());
         auto thread = task->create_thread(options.main_stack, error);
         ExecImage image;
-        if (!thread || !prepare_exec(*task, *thread, {}, bootstrap_, input, daemon.arguments, image, error)) return error;
+        const auto program = daemon.host_program.u8string();
+        if (!thread || !prepare_exec(*task, *thread, {reinterpret_cast<const char*>(program.data()), program.size()}, bootstrap_, input,
+                                     daemon.arguments, image, error)) return error;
+        // Its endpoints are declared for this process (prepare_exec); from
+        // here a request on them waits for it rather than relaunching it.
+        owner.kernel.daemon_running(daemon.label);
         std::lock_guard lock(mutex_);
-        if (stopping_ || owner.exiting) return "requester is exiting";
+        if (stopping_ || (!remaining_requester(&owner) && !live_device_client(daemon))) return "requester is exiting";
+        // A relaunch is made for the App that started the chain of
+        // requests: a daemon that asked for this one may be gone by then.
+        Process* requester = first_requester(&owner);
+        const auto [start, first] = daemon_starts_.try_emplace(daemon.label);
+        start->second.requester = requester;
+        start->second.time = Clock::now();
+        start->second.at_boot = first;
         auto& job = jobs_.emplace_back();
         job.task = std::move(task);
-        job.worker = std::thread([this, task = job.task.get(), thread, image = std::move(image), &owner, label = daemon.label, done = &job.done] {
+        job.owner = &owner;
+        job.kind = "daemon";
+        job.exit_timeout = std::chrono::seconds(daemon.exit_timeout);
+        job.worker = std::thread([this, task = job.task.get(), thread, image = std::move(image), &owner, spec = &daemon, job = &job] {
             auto result = start_exec(*task, *thread, image);
             task->request_exit(result.code);
             task->kernel.terminate_space();
-            if (result.fault && !owner.exiting) {
-                auto fault = *result.fault;
-                fault.what = "LaunchDaemon " + label + ": " + fault.what;
-                owner.record_fault(fault);
-                owner.request_exit(134);
-            } else if (result.fault) {
-                std::fprintf(stderr, "[launchd] LaunchDaemon %s stopped after its requester: %s\n", label.c_str(), result.fault->what.c_str());
-            }
-            job_finished(*done);
+            daemon_finished(owner, *task, *spec, result);
+            job_finished(*job, std::move(result));
+            release_memory(*job, *thread);
         });
         return {};
     }
 
+    // The App, or the scene host, at the start of a chain of requests; under mutex_.
+    Process* first_requester(Process* task) {
+        for (auto found = jobs_.begin(); found != jobs_.end();) {
+            if (found->task.get() != task || !found->owner) { ++found; continue; }
+            task = found->owner;
+            found = jobs_.begin();
+        }
+        return task;
+    }
+
+    // launchd starts a job, and keeps it, whoever asked for it. The one that is told when it cannot be is the one that asked
+    // or, when that has ended meanwhile, the one at the start of the chain; null when that has ended too. Under mutex_.
+    Process* remaining_requester(Process* task) {
+        if (task->exiting) task = first_requester(task);
+        return task->exiting ? nullptr : task;
+    }
+
+    // The scene host may leave before the foreground task. A system
+    // job's endpoints still belong to their shared domain. Under mutex_.
+    Process* live_device_client() {
+        return device_files_ && device_files_->foreground_application && !device_files_->exiting ? device_files_ : nullptr;
+    }
+    Process* live_device_client(const LaunchdDaemon& daemon) {
+        return daemon.host_program.empty() ? live_device_client() : nullptr;
+    }
+
+    // A LaunchDaemon's process ended. Outside shutdown, launchd keeps the job
+    // and starts it again on demand (Kernel::daemon_exited). A crash of its
+    // own is a brk (EXC_BREAKPOINT, SIGTRAP on a device) or a signal it
+    // raised; a named stop of this runtime still stops the requester.
+    void daemon_finished(Process& requester, Process& task, const LaunchdDaemon& daemon, const ExecResult& result) {
+        const auto& label = daemon.label;
+        // Count signals from the BSD wait status, not a high exit code
+        // (xnu-10002.81.5 bsd/sys/wait.h WTERMSIG).
+        const int signal = task.wait_status.load() & 0177;
+        const bool crashed = result.fault || (signal && signal != 9 && signal != 15);
+        Process* remaining = nullptr;
+        {
+            std::lock_guard lock(mutex_);
+            if (!stopping_) {
+                remaining = remaining_requester(&requester);
+                // A signal or guest trap still ends the device's job after
+                // the first client leaves. Without daemon_exited its ports
+                // would queue requests forever (Kernel::demand_job).
+                // Keep runner faults attributed to the original requester.
+                if (!remaining && (!result.fault || result.fault->guest_trap))
+                    remaining = live_device_client(daemon);
+            }
+        }
+        if (!remaining) {
+            if (result.fault)
+                std::fprintf(stderr, "[launchd] LaunchDaemon %s stopped after its requester: %s\n", label.c_str(), result.fault->what.c_str());
+            return;
+        }
+        if (!daemon.host_program.empty()) {
+            std::fprintf(stderr, "[launchd] %s ended with status %d%s%s\n", label.c_str(), result.code, result.fault ? ": " : "",
+                         result.fault ? (result.fault->what + "\n  pc=" + task.describe(result.fault->pc) + "\nbacktrace:\n" + result.fault->backtrace).c_str() : "");
+            domain_->photos->folder_ended(result.code != 0);
+            return;
+        }
+        Process& owner = *remaining;
+        const auto stop_requester = [&](const std::string& why) {
+            auto fault = result.fault.value_or(Fault{});
+            fault.what = "LaunchDaemon " + label + ": " + why;
+            owner.record_fault(fault);
+            owner.request_exit(134);
+        };
+        // A picture of the user that assetsd cannot take does not stop the App: the job that brought it tries again, and
+        // leaves the picture out in the end (PhotoFolder.m).
+        const bool carried = domain_->photos && domain_->photos->carrying() &&
+            (label == "com.apple.assetsd" || label == "com.apple.mediaserverd" || label == "com.apple.mediaplaybackd" ||
+             label == "com.apple.mediaparserd" || label == "com.apple.videocodecd");
+        if (result.fault && !result.fault->guest_trap && !owner.host_program && !carried) return stop_requester(result.fault->what);
+        const std::string what = result.fault ? result.fault->what : "signal " + std::to_string(signal);
+        if (crashed)
+            std::fprintf(stderr, "[launchd] LaunchDaemon %s (pid %u) crashed: %s\n%s", label.c_str(), task.pid, what.c_str(),
+                         result.fault ? ("  pc=" + task.describe(result.fault->pc) + "\n  lr=" + task.describe(result.fault->lr) +
+                                         "\nbacktrace:\n" + result.fault->backtrace).c_str() : "");
+        else if (owner.opts.trace_kernel)
+            std::fprintf(stderr, "[launchd] LaunchDaemon %s (pid %u) exited with status %d\n", label.c_str(), task.pid, result.code);
+        // 21D61 launchd 0x100025588..5b8 counts crashes, not starts.
+        // Record these separately from the runtime's repeated-crash stop:
+        // e.g. the photo importer can retry without stopping its requester.
+        if (crashed && daemon.exponential_throttling) {
+            std::lock_guard lock(mutex_);
+            auto& crashes = daemon_starts_.at(label).crashes;
+            // The last 15 suffice even if older timestamps expire (3 + 12).
+            if (crashes.size() == 15) crashes.pop_front();
+            crashes.push_back(Clock::now());
+        }
+        // xnu-10002.81.5 kern_exit.c proc_exit invalidates the file
+        // table before the exit is reported. A pending request can start
+        // the next instance as soon as daemon_exited publishes the exit.
+        // Wait for the old threads and network worker outside both locks.
+        if (!task.release_files()) return stop_requester("could not close descriptors before relaunch");
+        if (!owner.kernel.daemon_exited(daemon, task.pid, crashed && !carried, signal || result.fault))
+            stop_requester("crashed again after a relaunch: " + what);
+    }
+
+    // Kernel::demand_job and daemon_exited, under the Mach lock: queue the
+    // start for the relaunch thread, which waits out ThrottleInterval.
+    void request_relaunch(std::shared_ptr<const LaunchdDaemon> daemon) {
+        std::lock_guard lock(mutex_);
+        if (stopping_ || !daemon) return;
+        relaunches_.push_back(std::move(daemon));
+        if (!relauncher_.joinable()) relauncher_ = std::thread([this] { relaunch_jobs(); });
+        relaunch_cv_.notify_all();
+    }
+
+    // A job of this project: it starts once, after `delay`.
+    void request_start(std::shared_ptr<const LaunchdDaemon> daemon, std::chrono::milliseconds delay) {
+        {
+            std::lock_guard lock(mutex_);
+            if (!device_files_) return;
+            daemon_starts_[daemon->label] = {device_files_, Clock::now() + delay, false, {}};
+        }
+        request_relaunch(std::move(daemon));
+    }
+
+    void relaunch_jobs() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            relaunch_cv_.wait(lock, [&] { return stopping_ || !relaunches_.empty(); });
+            if (stopping_) return;
+            const auto now = Clock::now();
+            const auto due = [&](const auto& daemon) {
+                const auto start = daemon_starts_.find(daemon->label);
+                if (start == daemon_starts_.end() || start->second.at_boot) return Clock::time_point{};
+                uint64_t interval = daemon->throttle_interval;
+                if (daemon->exponential_throttling) {
+                    // 0x1000098c0, 0x10001ec90..ed88: double for each
+                    // crash past three in the last day, capped at 20 min.
+                    const auto& crashes = start->second.crashes;
+                    const auto count = std::count_if(crashes.begin(), crashes.end(), [&](auto at) {
+                        return now - at < std::chrono::hours(24);
+                    });
+                    if (count > 3) interval = count > 14 ? 1200 : std::min<uint64_t>(1200, interval << (count - 3));
+                }
+                return Clock::time_point(start->second.time + std::chrono::seconds(interval));
+            };
+            const auto next = std::min_element(relaunches_.begin(), relaunches_.end(), [&](const auto& a, const auto& b) { return due(a) < due(b); });
+            if (const auto when = due(*next); when > Clock::now()) {
+                relaunch_cv_.wait_until(lock, when); // or another one is due before it
+                continue;
+            }
+            auto daemon = std::move(*next);
+            relaunches_.erase(next);
+            const auto start = daemon_starts_.find(daemon->label);
+            if (start == daemon_starts_.end()) continue;
+            // The original client can also leave during the throttle wait.
+            Process* requester = start->second.requester;
+            if (requester->exiting) {
+                requester = live_device_client(*daemon);
+                if (!requester) continue;
+            }
+            Process& owner = *requester;
+            const auto ran = Clock::now() - start->second.time;
+            lock.unlock();
+            std::string failure;
+            if (daemon->host_program.empty())
+                std::fprintf(stderr, "[launchd] starting LaunchDaemon %s again (%lld s after its previous start)\n",
+                             daemon->label.c_str(), (long long)std::chrono::duration_cast<std::chrono::seconds>(ran).count());
+            try {
+                failure = launch_daemon(owner, *daemon);
+            } catch (const std::exception& e) { failure = e.what(); }
+            if (!failure.empty() && !daemon->host_program.empty()) {
+                std::fprintf(stderr, "[launchd] %s did not start: %s\n", daemon->label.c_str(), failure.c_str());
+                domain_->photos->folder_ended(false);
+            } else if (!failure.empty() && failure != "requester is exiting" && !owner.exiting) {
+                owner.record_fault(Fault{"LaunchDaemon " + daemon->label + " relaunch: " + failure});
+                owner.request_exit(134);
+            }
+            lock.lock();
+        }
+    }
+
     void stop() {
+        const auto began = Clock::now();
         {
             std::lock_guard lock(mutex_);
             stopping_ = true;
+        }
+        relaunch_cv_.notify_all();
+        if (domain_->photos) domain_->photos->stop();
+        if (relauncher_.joinable()) relauncher_.join();
+        const char* trace = std::getenv("IPA_TRACE_SERVICE_STOP");
+        const bool trace_stop = trace && std::strcmp(trace, "1") == 0;
+        if (trace_stop) {
+            trace_stopping_jobs("before");
+            Kernel::trace_senders(*domain_);
         }
         // Diagnostics only: where each service thread waits when its requester
         // stops, read before the threads unwind (as the stop finds them).
         for (auto& job : jobs_) {
             auto& task = *job.task;
             if (!task.opts.trace_kernel || task.exiting) continue;
-            for (const auto& thread : task.threads())
+            for (const auto& thread : task.threads()) {
+                const auto snapshot = thread->stop_snapshot();
                 std::fprintf(stderr, "[service %s] thread %llx trap %s\n%s", task.bundle_identifier.c_str(),
-                             (unsigned long long)thread->pthread_self(), thread->stopped_trap_arguments().c_str(),
-                             thread->stopped_backtrace().c_str());
+                             (unsigned long long)thread->pthread_self(), snapshot.trap.c_str(),
+                             snapshot.backtrace.c_str());
+            }
         }
         // 21D61 /sbin/launchd's embedded config (0x10006c5bf) sets
         // SIGTERMTimeout=3 seconds, not the older OSS launchd default.
         // 0x10004972c reads it into 0x100079880; 0x100006500 copies it to
         // job+0x328. 0x100021cec/0x100021bdc arm the job's timer in seconds.
-        // Explicit ExitTimeOut overrides remain unsupported by the plist
-        // parser. Give libxpc time to finish outstanding work (in particular
+        // Give libxpc time to finish outstanding work (in particular
         // pending preferences), even when SIGTERM is handled by a signal source.
-        constexpr auto kJobExitTimeout = std::chrono::seconds(3);
         const auto signalled = Clock::now();
         for (auto& job : jobs_) {
             auto& task = *job.task;
@@ -864,30 +1639,27 @@ public:
             // 21D61 launchd 0x100021c50..ca4: for an exec'd job, use the
             // actual signal returned by proc_terminate. We don't spawn a
             // trampoline; Mach service check-in is not the NOTE_EXEC test.
+            job.signalled_at = Clock::now();
             const auto [signal, disposition] = task.kernel.terminate_job();
             job.signal = signal;
-            if (task.opts.trace_kernel)
+            if (task.opts.trace_kernel || trace_stop)
                 std::fprintf(stderr, "[launchd] %s %s pid=%u disposition=%d\n", job.signal_name(), task.bundle_identifier.c_str(),
                              task.pid, int(disposition));
             switch (disposition) {
             case Kernel::HostSignal::ignored: break;
-            case Kernel::HostSignal::terminates: task.request_exit(128 + int(signal)); break;
-            case Kernel::HostSignal::handler:
-                std::fprintf(stderr, "[launchd] %s: SIGTERM to a signal handler from outside the task is not implemented; killed\n",
-                             task.bundle_identifier.c_str());
-                task.request_exit(128 + 9);
-                break;
+            case Kernel::HostSignal::terminates: task.request_signal_exit(signal); break;
+            case Kernel::HostSignal::queued: break; // caught, sigwait, or held pending
             case Kernel::HostSignal::unscheduled:
+                job.unscheduled = true;
                 std::fprintf(stderr, "[launchd] %s: %s event could not be scheduled; killed\n",
                              task.bundle_identifier.c_str(), job.signal_name());
-                task.request_exit(128 + 9);
+                task.request_signal_exit(9);
                 break;
             }
         }
         // As each job exits, launchd removes it and destroys its service ports,
         // so other jobs still sending to it (often from their own exit
         // handlers) get their requests back instead of waiting for a relaunch.
-        const auto deadline = signalled + kJobExitTimeout;
         // The requesters (the scene host and its App) have exited already;
         // their services go the same way.
         size_t finished = 0;
@@ -898,34 +1670,194 @@ public:
             if (!jobs_.empty()) jobs_.front().task->kernel.remove_job_services(0);
             std::unique_lock lock(mutex_);
             if (finished == jobs_.size()) break;
-            if (!exited_.wait_until(lock, deadline, [&] { return completed_ != finished; })) break;
+            // Keep removing orphaned ports even when only SIGKILLs are
+            // outstanding. A longer grace period belongs to that job alone.
+            auto deadline = Clock::time_point::max();
+            for (auto& job : jobs_) {
+                if (job.done || job.signal != 15 || job.deadline_kill) continue;
+                deadline = std::min(deadline, signalled + job.exit_timeout);
+            }
+            if (deadline == Clock::time_point::max()) {
+                deadline = signalled + std::chrono::seconds(3);
+                if (Clock::now() >= deadline && completed_ == finished) break;
+            }
+            if (!exited_.wait_until(lock, deadline, [&] { return completed_ != finished; })) {
+                lock.unlock();
+                if (trace_stop) trace_stopping_jobs("deadline");
+                kill_expired(signalled);
+                continue;
+            }
             finished = completed_;
             for (auto& job : jobs_) {
-                if (!job.done || !job.signal || job.reported || !job.task->opts.trace_kernel) continue;
+                if (!job.done || !job.signal || job.reported || !(job.task->opts.trace_kernel || trace_stop)) continue;
                 job.reported = true;
                 std::fprintf(stderr, "[launchd] %s exited %lld ms after %s\n", job.task->bundle_identifier.c_str(),
                              (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - signalled).count(),
                              job.signal_name());
             }
         }
+        for (auto& job : jobs_) if (job.worker.joinable()) job.worker.join();
+        if (last_released_.joinable()) last_released_.join();
+#ifdef _WIN32
+        // A job can finish on its main thread with a submitting worker
+        // still unwinding. Don't leave that worker in the driver at _Exit.
+        for (auto& job : jobs_) finish_metal(*job.task);
+#endif
+        shutdown_us_ = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began).count();
+    }
+
+    void kill_expired(Clock::time_point start) {
         for (auto& job : jobs_) {
-            if (!job.done && job.signal == 15) {
+            if (!job.done && job.signal == 15 && !job.deadline_kill && Clock::now() >= start + job.exit_timeout) {
+                job.deadline_kill = true;
                 // 21D61 launchd 0x100028bf0..0x100028c24. We model the
                 // forced exit, not the optional CrashReporter submission.
                 std::fprintf(stderr, "[launchd] %s did not exit within %lld s after SIGTERM; SIGKILL\n",
-                             job.task->bundle_identifier.c_str(), (long long)kJobExitTimeout.count());
+                             job.task->bundle_identifier.c_str(), (long long)job.exit_timeout.count());
                 if (job.task->opts.trace_kernel)
-                    for (const auto& thread : job.task->threads())
+                    for (const auto& thread : job.task->threads()) {
+                        const auto snapshot = thread->stop_snapshot();
                         std::fprintf(stderr, "[launchd] %s thread %llx trap %s\n%s", job.task->bundle_identifier.c_str(),
-                                     (unsigned long long)thread->pthread_self(), thread->stopped_trap_arguments().c_str(),
-                                     thread->stopped_backtrace().c_str());
-                job.task->request_exit(128 + 9);
+                                     (unsigned long long)thread->pthread_self(), snapshot.trap.c_str(),
+                                     snapshot.backtrace.c_str());
+                    }
+                job.task->request_signal_exit(9);
             }
         }
-        for (auto& job : jobs_) if (job.worker.joinable()) job.worker.join();
+    }
+
+    // Read only after stop() has joined every worker. A successful client
+    // exit doesn't imply its services finished without errors. Report the
+    // two outcomes separately, including jobs that ran before shutdown.
+    std::string shutdown_report() const {
+        std::ostringstream out;
+        out << "{\"elapsed_us\":" << shutdown_us_ << ",\"jobs\":[";
+        bool first = true;
+        for (const auto& job : jobs_) {
+            if (!first) out << ",";
+            first = false;
+            out << "{\"pid\":" << job.task->pid << ",\"kind\":" << q(job.kind)
+                << ",\"label\":" << q(job.task->bundle_identifier)
+                << ",\"exit_code\":" << job.code << ",\"fault\":" << (job.fault ? q(job.fault->what) : "null")
+                << ",\"shutdown_signal\":" << job.signal
+                << ",\"deadline_kill\":" << (job.deadline_kill ? "true" : "false")
+                << ",\"unscheduled\":" << (job.unscheduled ? "true" : "false")
+                << ",\"signal_to_finish_us\":";
+            if (job.signal && job.finished_at >= job.signalled_at)
+                out << std::chrono::duration_cast<std::chrono::microseconds>(job.finished_at - job.signalled_at).count();
+            else out << "null";
+            out << "}";
+        }
+        return out.str() + "]}";
     }
 
 private:
+    // Optional 21D61 libxpc diagnostics. The caller supplies the unslid
+    // globals pointer slot from xpc_transaction_exit_clean (0x1f1f4a7d4).
+    // Only sample, never modify or wait for the guest's lock. Its list may
+    // change mid-read, so validate each pointer and bound the traversal.
+    static void trace_transactions(const char* phase, Process& task) {
+        const char* spec = std::getenv("IPA_TRACE_XPC_GLOBALS");
+        if (!spec || !*spec) return;
+        char* end = nullptr;
+        const auto slot = std::strtoull(spec, &end, 16);
+        if (*end || slot < GuestMemory::kCacheBase || slot >= GuestMemory::kCacheEnd || (slot & 7)) return;
+        auto ptr = [&](uint64_t at) { return task.mem.read_atomic(at, 8).value_or(0); };
+        auto valid = [](uint64_t at) { return at >= 0x4000 && at < GuestMemory::kAddressLimit - 512 && !(at & 7); };
+        const auto once = ptr(slot);
+        if (!valid(once)) return;
+        // libsystem_platform 0x1f1e38e34..e6c: low bits 01 hold an
+        // initialized entry still waiting for a quiescent counter change.
+        const auto state = ptr(once + 0x10);
+        if (state != UINT64_MAX && (state & 3) != 1) return;
+        const auto globals = ptr(once + 0x18);
+        if (!valid(globals)) return;
+        // libxpc 0x1f1f49fb0, 0x1f1f4a16c and 0x1f1f4a800.
+        const auto meta = task.mem.read_atomic(globals + 0xb8, 8);
+        if (!meta) return;
+        std::ostringstream row;
+        row << "[xpc-stop] " << phase << " pid=" << task.pid << " tracked=" << (*meta & 255)
+            << " clean=" << ((*meta >> 16) & 255) << " count=" << (*meta >> 32);
+        // os_transaction_create 0x1f1f4a104 and
+        // os_transaction_get_description 0x1f1f49ecc.
+        std::set<uint64_t> seen;
+        for (auto item = ptr(globals + 0xc8); valid(item) && seen.size() < 24 && seen.insert(item).second;
+             item = ptr(item + 0x10)) {
+            auto flags = task.mem.read_atomic(item + 0x28, 4);
+            if (!flags || !(*flags & 1)) break;
+            auto name = (*flags & 2) ? ptr(item + 0x30) : item + 0x30;
+            if (name < 0x4000 || name >= GuestMemory::kAddressLimit - 128) break;
+            row << " [";
+            uint64_t word = 0;
+            for (unsigned n = 0; n < 96; ++n, ++name) {
+                if (!n || !(name & 7)) word = ptr(name & ~uint64_t(7));
+                const auto ch = uint8_t(word >> (8 * (name & 7)));
+                if (!ch) break;
+                row << char(ch >= 32 && ch < 127 ? ch : '?');
+            }
+            row << "]";
+        }
+        if (task.mem.read_atomic(globals + 0xb8, 8) != meta) row << " changed";
+        std::fprintf(stderr, "%s\n", row.str().c_str());
+    }
+
+    // Opt-in shutdown diagnostics only. Use the saved kernel entry state,
+    // never a running JIT's registers. Snapshot IPC metadata separately
+    // from thread/VM locks and formatting. A stack may change after the
+    // snapshot, so restrict reads to aligned slots in this thread's stack.
+    void trace_stopping_jobs(const char* phase) {
+        for (const auto& job : jobs_) {
+            if (job.done) continue;
+            auto& task = *job.task;
+            auto threads = task.threads();
+            std::vector<uint32_t> waits(threads.size());
+            unsigned control;
+            bool dirty;
+            size_t ports = 0, checked = 0, queued = 0;
+            {
+                std::lock_guard lock(domain_->mutex);
+                control = task.kernel.activity_control;
+                dirty = task.kernel.activity_dirty;
+                for (size_t i = 0; i < waits.size(); ++i) waits[i] = threads[i]->receive_wait_name;
+                for (const auto& [name, port] : domain_->services) {
+                    if (!port || port->service_job_pid != task.pid) continue;
+                    ++ports;
+                    if (!port->service_checkin.expired()) ++checked;
+                    queued += port->queue.size();
+                }
+            }
+            std::fprintf(stderr, "[service-stop] %s %s pid=%u exiting=%d control=%x dirty=%d ports=%zu checked=%zu queued=%zu threads=%zu\n",
+                         phase, task.bundle_identifier.c_str(), task.pid, int(task.exiting.load()), control, int(dirty),
+                         ports, checked, queued, threads.size());
+            trace_transactions(phase, task);
+            for (size_t i = 0; i < threads.size(); ++i) {
+                auto& thread = *threads[i];
+                std::ostringstream line;
+                line << "[service-stop] pid=" << task.pid << " thread=" << std::hex << thread.pthread_self()
+                     << " receive=" << waits[i];
+                if (const auto state = thread.stopped_state()) {
+                    line << " svc=" << std::dec << arm64_svc_number(state->x[16]) << " pc/lr=" << std::hex
+                         << state->pc << " " << state->x[30];
+                    // attach_pthread does not own the guest allocation:
+                    // use the readable mapping containing the saved SP.
+                    const auto stack = task.mem.region_at(state->sp);
+                    uint64_t fp = state->x[29];
+                    for (unsigned n = 0; n < 20 && stack && (stack->prot & kProtRead) &&
+                         !(fp & 7) && fp >= state->sp && stack->size >= 16 &&
+                         fp - stack->start <= stack->size - 16; ++n) {
+                        auto next = task.mem.read_atomic(fp, 8);
+                        auto ret = task.mem.read_atomic(fp + 8, 8);
+                        if (!next || !ret || !*ret) break;
+                        line << " " << (*ret & 0x7fffffffffull);
+                        if (*next <= fp) break;
+                        fp = *next;
+                    }
+                } else line << " running";
+                std::fprintf(stderr, "%s\n", line.str().c_str());
+            }
+        }
+    }
+
     static std::string configure_role(const Process& task, const std::string& role_account, ExecInput& input,
                                       Options& options) {
         // 21D61 launchd 0x1000070f0 parses _RoleAccount (a LaunchDaemon's
@@ -1018,23 +1950,60 @@ private:
         return "guest group not found: " + group;
     }
     struct Job {
+        std::chrono::seconds exit_timeout{3};
         std::unique_ptr<Process> task;
+        Process* owner = nullptr; // who asked for it, when that is a guest process
         std::thread worker;
         std::atomic<bool> done{false};
         unsigned signal = 0;
         bool reported = false;
+        const char* kind = "";
+        Clock::time_point signalled_at{}, finished_at{};
+        bool deadline_kill = false, unscheduled = false;
+        int code = 0;
+        std::optional<Fault> fault;
         const char* signal_name() const { return signal == 9 ? "SIGKILL" : "SIGTERM"; }
     };
-    void job_finished(std::atomic<bool>& done) {
+    // A page that is closed ends its web process: an App that opens one after another would keep the memory of them all.
+    void release_memory(Job& job, GuestThread& main_thread) {
         {
             std::lock_guard lock(mutex_);
-            done = true;
+            if (stopping_) return; // all of it goes at once
+        }
+        auto& task = *job.task;
+        main_thread.release_cpus();
+        if (!task.release_resources())
+            std::fprintf(stderr, "[launchd] %s (pid %u) keeps its memory: outstanding host or GPU work\n",
+                         task.bundle_identifier.c_str(), task.pid);
+        // A joinable thread retains its Windows handle even after exit.
+        // Join the preceding finisher outside the lock, after all task work.
+        // stop() freezes these moves under the same lock, then joins the
+        // remaining workers and the head of this chain. Never detach one.
+        std::thread previous;
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_) return;
+            previous = std::move(last_released_);
+            last_released_ = std::move(job.worker);
+        }
+        if (previous.joinable()) previous.join();
+    }
+    std::thread last_released_;
+    void job_finished(Job& job, ExecResult result) {
+        job.finished_at = Clock::now();
+        job.code = result.code;
+        job.fault = std::move(result.fault);
+        {
+            std::lock_guard lock(mutex_);
+            job.done = true;
             ++completed_;
         }
-        exited_.notify_one();
+        exited_.notify_all(); // stop() and a launch waiting for its boot task
     }
+    std::set<std::string> booted_; // boot tasks that have run (under mutex_)
     std::condition_variable exited_;
     size_t completed_ = 0;
+    int64_t shutdown_us_ = 0;
     std::shared_ptr<IpcDomain> domain_;
     Process* device_files_ = nullptr; // see set_device_files
     std::string cache_, bootstrap_, trust_, cryptex_trust_;
@@ -1042,6 +2011,22 @@ private:
     std::mutex mutex_;
     std::list<Job> jobs_;
     bool stopping_ = false;
+    // LaunchDaemons to start again (request_relaunch), each job's requester
+    // and the time of its latest start (under mutex_).
+    std::deque<std::shared_ptr<const LaunchdDaemon>> relaunches_;
+    struct DaemonStart {
+        Process* requester;
+        Clock::time_point time;
+        // The first start in this run stands for the one a phone made when it
+        // booted, long before the App was opened: its ThrottleInterval is over.
+        // (audiomxd, 5 s: a WebKit GPU process that waited for it to come back
+        // was killed after 3 s, and the page then never drew.)
+        bool at_boot;
+        std::deque<Clock::time_point> crashes;
+    };
+    std::map<std::string, DaemonStart> daemon_starts_;
+    std::condition_variable relaunch_cv_;
+    std::thread relauncher_;
 };
 
 static std::string dyld_bundle_images(Process& proc) {
@@ -1090,7 +2075,9 @@ static std::string exec_result(Process& proc, const ExecResult& result) {
              (fault ? q(fault->backtrace) : "null") + ", \"main_backtrace\": " +
              (result.main_backtrace.empty() ? "null" : q(result.main_backtrace)) +
              ", \"presented_frames\": " + std::to_string(proc.presented_frames.load()) +
+             ", \"software_duplicates\": " + std::to_string(proc.software_duplicates.load()) +
              ", \"first_present_us\": " + (proc.presented_frames ? std::to_string(proc.first_present_us.load()) : "null") +
+             ", \"first_present_after_start_us\": " + (proc.first_present_after_start_us.load() >= 0 ? std::to_string(proc.first_present_after_start_us.load()) : "null") +
              ", \"captured_frame_times\": " + samples +
 #if defined(_WIN32)
              ", \"audio_submitted_frames\": " + std::to_string(proc.audio.submitted_frames.load()) +
@@ -1112,10 +2099,126 @@ static int run(const std::vector<std::string>& argv) {
 #endif
     if (!parse_args(argv, args)) {
         std::fprintf(stderr, "usage: ipa-runner <app.ipa|App.app> [--report FILE] [--load-only] [--no-init] "
-                             "[--call SYMBOL [args...]] [--repeat K] [--trace-hle] [--fast-faults] [--network] [--trace-network] [--mute-audio] [--renew-device-udid] [-- guest args]\n"
+                             "[--call SYMBOL [args...]] [--repeat K] [--trace-hle] [--fast-faults] [--network [--local-network]] [--trace-network] [--mute-audio] [--microphone] [--camera | --camera-pattern] [--no-gamepad] [--renew-device-udid] [-- guest args]\n"
+                             "       ipa-runner App.app --precompile-app [--check] --dyld-cache CACHE --fast-faults --host-cache DIR [--shim FILE]\n"
                              "       ipa-runner <Mach-O> --exec-path /guest/path --dyld-cache CACHE --dyld-start "
-                             "[--strict-signatures] [--exec-timeout-ms N] [--exec-env NAME=VALUE] [--launchd-service NAME] [--static-trust-cache IMG4] [--cryptex-trust-cache IM4P] [--device-tree FILE] [--client-app APP] [--window | --hidden-window] [--window-icon FILE.ico] [--window-color RRGGBB] [--fast-faults] [--host-cache DIR] [--profile FILE] [--device-state DIR] [--capture-frame FILE.bmp] [--capture-frame-count N] [--capture-frame-start N] [--capture-frame-step N] [--capture-frame-interval-ms N] [--frame-summary] [--frame-timings FILE.csv] [--frame-changes] [-- guest args]\n");
+                             "[--strict-signatures] [--exec-timeout-ms N] [--exec-env NAME=VALUE] [--launchd-service NAME] [--static-trust-cache IMG4] [--cryptex-trust-cache IM4P] [--device-tree FILE] [--client-app APP] [--graphics-cache DIR] [--prepare-graphics [--graphics-stop FILE]] [--photos DIR --photo-access ask|allow|deny] [--window | --hidden-window] [--key-map FILE.json] [--drag-drop] [--window-icon FILE.ico] [--window-color RRGGBB] [--fast-faults] [--host-cache DIR] [--profile FILE] [--device-state DIR] [--capture-frame FILE.bmp] [--capture-frame-count N] [--capture-frame-start N] [--capture-frame-step N] [--capture-frame-interval-ms N] [--capture-after-press N] [--frame-summary] [--frame-timings FILE.csv [--frame-hashes]] [--frame-changes] [-- guest args]\n");
         return 2;
+    }
+
+    // Use the client's normal exec inputs, but never start a service,
+    // open a data volume, create a window or enter guest code.
+    if (args.check_install && !args.precompile_app) return 2;
+    std::string seed;
+    std::string scene_host;
+    std::optional<InstalledStore> store;
+    if (args.precompile_app) {
+        if (args.opts.host_cache.empty() || args.opts.precise_faults || args.build_launch_services ||
+            args.dyld_entry_only || !args.exec_input.guest_path.empty() || args.renew_device_udid ||
+            args.dyld_cache.empty() || std::getenv("IPA_PROBE")) {
+            std::fprintf(stderr, "--precompile-app requires --fast-faults --host-cache DIR and a normal bundle exec\n");
+            return 2;
+        }
+        if (args.check_install) {
+            const auto store = installed_store(args, args.client_app);
+            const bool ready = install_receipt(args) && (!store || store->ready() || store->failed());
+            std::fprintf(stderr, "[install] %s\n", ready ? "ready" : "needed");
+            return ready ? 0 : 1;
+        }
+        if (!args.client_app.empty()) {
+            // An App translated by an earlier version may lack only its database.
+            scene_host = args.path;
+            store = installed_store(args, args.client_app);
+            if (store && !store->ready() && !store->failed() && install_receipt(args)) {
+                const bool built = build_installed_store(args, scene_host, args.client_app, *store);
+                std::fprintf(stderr, "[install] App database %s\n", built ? "built" : "not built");
+                return 0;
+            }
+            std::string error;
+            if (auto scene = Bundle::open(args.path, error))
+                if (auto info = scene->read("Info.plist")) seed = read_info_plist(*info)["CFBundleIdentifier"];
+            args.path = std::exchange(args.client_app, std::string{});
+            args.exec_input.mach_services.clear();
+        }
+        args.opts.show_window = args.opts.hide_window = args.opts.persist_data_volume = false;
+        args.opts.device_state.clear();
+    }
+
+    if (!args.graphics_stop.empty() && !graphics_cache::preparing) return 2;
+    if (graphics_cache::preparing) {
+        if (!args.dyld_start || args.client_app.empty() || args.shim.empty() || args.opts.device_state.empty() ||
+            args.precompile_app || args.build_launch_services || args.dyld_entry_only || args.load_only) return 2;
+        if (!args.graphics_stop.empty() && std::filesystem::exists(args.graphics_stop)) return 5;
+        args.opts.mute_audio = args.opts.show_window = args.opts.hide_window = true;
+        if (!args.exec_timeout_ms) args.exec_timeout_ms = 180000;
+        SetPriorityClass(GetCurrentProcess(), background_priority());
+        // The handle is process-owned, including on _Exit and forced cancellation.
+        std::error_code ec;
+        const auto dir = graphics_cache::common();
+        std::filesystem::create_directories(dir, ec);
+        if (ec) return 4;
+        if (CreateFileW((dir / L"writer.lock").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, nullptr) == INVALID_HANDLE_VALUE)
+            return GetLastError() == ERROR_SHARING_VIOLATION ? 6 : 4;
+    }
+
+    // Standalone instruction samples need no system files. A cache boot,
+    // including the LaunchServices builder, must have the matching catalogue.
+    const auto sysctls = std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path() / "sysctl-21D61.tsv";
+    if (sysctl_catalogue(sysctls).oids.empty() && !args.dyld_cache.empty()) {
+        std::fprintf(stderr, "missing or invalid sysctl-21D61.tsv beside ipa-runner.\n"
+                             "内核查询表缺失或损坏。请打开 IPA Studio 的“环境检查”，按页面提示点“补齐查询表”或“补回来”。已有的系统文件不用重新下载完整固件。\n"
+                             "Open IPA Studio > Environment Check to repair the table, or run python scripts/setup_ios.py --repair-catalogue.\n");
+        return 3;
+    }
+
+    // --build-launch-services: the scene host runs alone, without a window or a saved device, on the boot that may
+    // start lsd (ipa_build_launch_services in LaunchServices.m). The files it leaves go beside the shared cache.
+    bool own_store = false; // found, not given
+    if (args.launch_services.empty() && !args.build_launch_services && !args.precompile_app)
+        if (const auto found = installed_store(args, args.client_app); found && found->ready()) {
+            const auto directory = found->directory().u8string();
+            args.launch_services.assign(directory.begin(), directory.end());
+            own_store = true;
+        }
+    const auto launch_services = launch_services_directory(args);
+    std::string installed_app, store_key;
+    if (args.build_launch_services) {
+        // A store containing an installed App must never replace the one
+        // shared by all clients of this firmware.
+        if (!args.client_app.empty()) {
+            std::error_code ec;
+            const auto firmware = std::filesystem::u8path(args.dyld_cache).parent_path() / "launch-services";
+            const auto shared = std::filesystem::weakly_canonical(firmware, ec);
+            if (args.launch_services.empty() || ec || std::filesystem::weakly_canonical(launch_services, ec) == shared || ec ||
+                !std::filesystem::create_directories(launch_services, ec)) {
+                std::fprintf(stderr, "a per-App build requires a new, separate --launch-services directory\n");
+                return 2;
+            }
+            installed_app = std::exchange(args.client_app, std::string{});
+        }
+        if (args.dyld_cache.empty() || args.shim.empty()) {
+            std::fprintf(stderr, "--build-launch-services requires the scene host, --dyld-cache and --shim\n");
+            return 2;
+        }
+        args.dyld_start = true;
+        args.opts.show_window = args.opts.hide_window = false;
+        const std::string temporary = "ipa-launch-services-";
+        std::error_code ec;
+        // What a build that was ended from outside, such as with the computer, has left there.
+        for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::temp_directory_path(), ec)) {
+            const auto name = entry.path().filename().wstring();
+            if (!name.starts_with(std::wstring(temporary.begin(), temporary.end()))) continue;
+            const HANDLE owner = OpenProcess(SYNCHRONIZE, FALSE, DWORD(std::wcstoul(name.c_str() + temporary.size(), nullptr, 10)));
+            const bool running = owner ? WaitForSingleObject(owner, 0) == WAIT_TIMEOUT : GetLastError() == ERROR_ACCESS_DENIED;
+            if (owner) CloseHandle(owner);
+            if (!running) std::filesystem::remove_all(entry.path(), ec);
+        }
+        args.opts.device_state = std::filesystem::temp_directory_path() / (temporary + std::to_string(GetCurrentProcessId()));
+        args.exec_input.environment.push_back("IPA_BUILD_LAUNCH_SERVICES=1");
+        if (!args.exec_timeout_ms) args.exec_timeout_ms = 10 * 60 * 1000;
+    } else {
+        args.exec_input.launch_services = launch_services;
     }
 
     // The host installation can carry its verified system trust input beside
@@ -1163,6 +2266,8 @@ static int run(const std::vector<std::string>& argv) {
 
     const auto t_load = Clock::now();
     auto domain = std::make_shared<IpcDomain>();
+    if (args.dyld_start && !args.build_launch_services && !launch_services.empty()) provide_feature_flags(*domain, launch_services);
+    domain->builds_launch_services = args.build_launch_services;
     // The device tree iBoot hands the kernel: given, or DeviceTree.d84ap
     // beside the runner (the decompressed payload of 21D61's
     // usr/standalone/firmware/devicetree.img4). Without it the IODeviceTree
@@ -1190,18 +2295,45 @@ static int run(const std::vector<std::string>& argv) {
     }
     if (args.dyld_start || !args.shim.empty()) {
         PlistStringArrays arrays;
+        bool has_microphone_purpose = false, has_camera_purpose = false;
         if (args.dyld_start && (!args.client_app.empty() || args.exec_input.guest_path.empty())) {
             std::string bundle_error;
             auto app = Bundle::open(args.client_app.empty() ? args.path : args.client_app, bundle_error);
             if (app) {
-                if (auto info = app->read("Info.plist")) read_info_plist(*info, &arrays);
+                if (auto info = app->read("Info.plist")) {
+                    auto plist = read_info_plist(*info, &arrays);
+                    if (!args.client_app.empty()) graphics_cache::bundle = plist["CFBundleIdentifier"];
+                    const auto camera = plist.find("NSCameraUsageDescription");
+                    has_camera_purpose = camera != plist.end() && camera->second.find_first_not_of(" \t\r\n") != std::string::npos;
+                    // AVAudioSession.h: an App without NSMicrophoneUsageDescription may not even ask.
+                    const auto purpose = plist.find("NSMicrophoneUsageDescription");
+                    has_microphone_purpose = purpose != plist.end() && purpose->second.find_first_not_of(" \t\r\n") != std::string::npos;
+                }
             }
         }
+        args.camera = args.camera && !args.client_app.empty() && has_camera_purpose;
+#ifdef _WIN32
+        // The pattern never enumerates hardware. The physical camera needs
+        // a visible window for interactive consent and the recording indicator.
+        if (args.camera && !args.camera_pattern)
+            args.camera = args.opts.show_window && !args.opts.hide_window && CameraReader::present(args.opts.host_cache);
+#endif
+        args.microphone = args.microphone && !args.client_app.empty() && has_microphone_purpose;
+        AudioOutput::test_clock = args.microphone_tone && args.opts.mute_audio; // also for an App without a purpose
         int orientation;
         args.opts.display = load_display_settings(std::filesystem::u8path(argv[0]), std::filesystem::u8path(args.display_settings),
                                                   arrays, orientation, args.opts.window_scale);
-        if (!args.client_app.empty())
+        if (!args.client_app.empty()) {
             args.exec_input.environment.push_back("IPA_SCENE_INTERFACE_ORIENTATION=" + std::to_string(orientation));
+            args.exec_input.environment.push_back("IPA_SCENE_EDGES=" + scene_edges(args.opts.display));
+        }
+        args.device_settings = load_device_settings(std::filesystem::u8path(argv[0]), std::filesystem::u8path(args.display_settings));
+        args.opts.languages = apple_languages(args.device_settings);
+        if (!args.client_app.empty() && args.device_settings.dark)
+            args.exec_input.environment.push_back("IPA_SCENE_INTERFACE_STYLE=2"); // UIUserInterfaceStyleDark
+        if (const auto& at = args.device_settings.location; at && !args.client_app.empty()) // Location.m
+            args.exec_input.environment.push_back("IPA_LOCATION=" + std::to_string(at->latitude) + "," + std::to_string(at->longitude));
+        if (!args.client_app.empty() && args.microphone) args.exec_input.environment.push_back("IPA_MICROPHONE=1"); // Privacy.m
         args.opts.oriented_scene = !args.client_app.empty() && std::find(args.exec_input.mach_services.begin(),
             args.exec_input.mach_services.end(), "com.apple.frontboard.systemappservices") != args.exec_input.mach_services.end();
     }
@@ -1250,20 +2382,36 @@ static int run(const std::vector<std::string>& argv) {
                 std::fprintf(stderr, "%s: the device tree %s\n", args.device_tree.c_str(), mismatch.c_str());
                 return 3;
             }
-            std::fprintf(stderr, "[device-tree] %s beside the runner %s: not loaded\n", args.device_tree.c_str(), mismatch.c_str());
+            // The sound goes to the PC's output with every panel, so the verified
+            // tree beside the runner still describes the speaker, also for the iPad
+            // profile: its own tree is not at hand, and without a device the system's
+            // player ends an MP3 at once and plays the rest without a sound.
+            // Explicit trees still require an exact match above.
+            if (native_height && native_scale) domain->audio_tree = domain->device_tree;
+            std::fprintf(stderr, "[device-tree] %s beside the runner %s: %s\n", args.device_tree.c_str(), mismatch.c_str(),
+                         domain->audio_tree ? "audio only" : "not loaded");
             domain->device_tree.reset();
         }
     }
-    if (args.dyld_start && args.opts.device_state.empty())
+    if (args.dyld_start && !args.precompile_app && args.opts.device_state.empty())
         args.opts.device_state = library_directory(std::filesystem::u8path(argv[0])) / "device-state";
 #ifdef _WIN32
-    if (args.dyld_start) args.opts.device_udid = device_udid(args.opts.device_state, args.renew_device_udid);
+    if (args.dyld_start && !args.precompile_app) {
+        // Payloads below volumes/<digest>/files have longer paths than the
+        // database. Extend the entire root, including migrations and cleanup.
+        args.opts.device_state = host_tree_root(args.opts.device_state);
+        args.opts.device_udid = device_udid(args.opts.device_state, args.renew_device_udid);
+    }
     else if (args.renew_device_udid) { std::fprintf(stderr, "--renew-device-udid requires --dyld-start\n"); return 2; }
 #endif
     auto server_opts = args.opts;
+    // The scene host keeps nothing: it stands in for SpringBoard, which is not an application with a data container.
+    // A volume of its own would be the same one for every application, and the first of them would keep it locked.
+    if (!args.client_app.empty()) server_opts.persist_data_volume = false;
     if (!args.client_app.empty()) server_opts.frame_summary = false;
     if (!args.client_app.empty()) server_opts.frame_timings.clear();
     Process proc(server_opts, domain);
+    proc.capture_stdout = !args.report.empty();
     std::string error;
     if (!args.client_app.empty() && (!args.dyld_start || args.dyld_entry_only)) {
         std::fprintf(stderr, "--client-app requires a full --dyld-start launch\n");
@@ -1273,6 +2421,10 @@ static int run(const std::vector<std::string>& argv) {
          !args.exec_input.static_trust_cache.empty() || !args.exec_input.cryptex_trust_cache.empty() ||
          !args.exec_input.mach_services.empty()) && !args.dyld_start) {
         std::fprintf(stderr, "exec path, environment, launchd services and static trust cache require a dyld exec launch\n");
+        return 2;
+    }
+    if (args.opts.photo_access != PhotoAccess::Deny && (args.opts.photo_folder.empty() || args.client_app.empty())) {
+        std::fprintf(stderr, "--photo-access requires --photos and --client-app\n");
         return 2;
     }
     if (!args.opts.user_session && !args.dyld_start) {
@@ -1290,8 +2442,8 @@ static int run(const std::vector<std::string>& argv) {
     }
     std::vector<uint8_t> shim_bytes;
     std::unique_ptr<Process> client_task;
-    std::future<bool> client_mapped;
     std::string client_error;
+    std::future<bool> client_mapped; // Join before destroying the task or its error string on early return.
     // Without a SceneHost client the launched App itself is the foreground application.
     proc.foreground_application = args.client_app.empty() && args.dyld_start;
     if (!args.dyld_cache.empty()) {
@@ -1300,7 +2452,10 @@ static int run(const std::vector<std::string>& argv) {
             auto client_options = args.opts;
             client_options.persist_data_volume = true;
             client_task = std::make_unique<Process>(client_options, domain);
+            client_task->capture_stdout = !args.report.empty();
             client_task->foreground_application = true;
+            client_task->mem.trace_writers();
+            proc.device = client_task.get();
             client_mapped = std::async(std::launch::async, [&, root] { return map_system(*client_task, args.dyld_cache, client_error, root); });
         }
         if (!map_system(proc, args.dyld_cache, error, root)) {
@@ -1310,7 +2465,7 @@ static int run(const std::vector<std::string>& argv) {
         if (!args.shim.empty()) {
             // The real dyld inserts IPAShim; it is also the Metal driver.
             std::ifstream in(std::filesystem::u8path(args.shim), std::ios::binary);
-            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
+            auto bytes = read_startup_file(in);
             if (!in.good() && !in.eof() || bytes.empty()) {
                 std::fprintf(stderr, "cannot read shim %s\n", args.shim.c_str());
                 return 3;
@@ -1325,10 +2480,11 @@ static int run(const std::vector<std::string>& argv) {
         }
         if (!args.cache_call.empty() || !args.cache_init.empty()) {
             const int rc = run_cache_call(proc, args);
+            proc.files.stop_dns();
             if (proc.frame_summary) proc.frame_summary->finish(stderr);
             std::fflush(stdout);
             std::fflush(stderr);
-            std::_Exit(rc);
+            KernelFiles::report_lock_statistics(), std::_Exit(rc);
         }
     }
     if (args.dyld_start) {
@@ -1338,6 +2494,22 @@ static int run(const std::vector<std::string>& argv) {
         const auto default_bootstrap = (std::filesystem::u8path(args.dyld_cache).parent_path() / "dyld").u8string();
         const std::string bootstrap = args.dyld_entry_only ? std::string() : !args.dyld_bootstrap.empty()
             ? args.dyld_bootstrap : std::string(reinterpret_cast<const char*>(default_bootstrap.data()), default_bootstrap.size());
+        if (args.precompile_app) {
+            auto thread = proc.create_thread(args.opts.main_stack, error);
+            ExecImage image;
+            if (!thread || !prepare_exec(proc, *thread, args.path, bootstrap, args.exec_input, {}, image, error)) {
+                std::fprintf(stderr, "install exec: %s\n", error.c_str());
+                return 3;
+            }
+            configure_translations(proc);
+            if (valid_cache_name(seed) && seed != proc.bundle_identifier)
+                proc.translations.seed_from(proc.opts.host_cache / "translations" / (seed + ".bin"));
+            if (!precompile_app(proc, *thread, image, args.exec_input.insert_libraries, shim_bytes)) return 4;
+            if (!install_receipt(args, &proc)) std::fprintf(stderr, "[install] no completion receipt\n");
+            if (store && !store->ready() && !store->failed())
+                std::fprintf(stderr, "[install] App database %s\n", build_installed_store(args, scene_host, args.path, *store) ? "built" : "not built");
+            return 0;
+        }
         ApplicationServices services(domain,args.dyld_cache,bootstrap,args.exec_input.static_trust_cache,
                                      args.exec_input.cryptex_trust_cache,shim_bytes);
         if (!args.dyld_entry_only) {
@@ -1345,7 +2517,12 @@ static int run(const std::vector<std::string>& argv) {
                 return services.launch(owner,service,port);
             };
             domain->start_daemon = [&](Process& owner, const LaunchdDaemon& daemon) {
-                return services.launch_daemon(owner, daemon);
+                auto failure = services.launch_daemon(owner, daemon);
+                if (failure.empty() && daemon.label == "com.apple.assetsd" && domain->photos) domain->photos->library_started();
+                return failure;
+            };
+            domain->relaunch_daemon = [&](std::shared_ptr<const LaunchdDaemon> daemon) {
+                services.request_relaunch(std::move(daemon));
             };
         }
         auto thread = proc.create_thread(args.opts.main_stack, error);
@@ -1355,8 +2532,99 @@ static int run(const std::vector<std::string>& argv) {
             write_report("  \"mode\": \"dyld-start\",\n  \"result\": {\"status\": \"exec_failed\", \"error\": " + q(error) + "}\n");
             return 3;
         }
+        if (!apply_device_settings(proc.files, proc.rootfs.get(), args.device_settings, error)) {
+            std::fprintf(stderr, "device settings: %s\n", error.c_str());
+            return 3;
+        }
+        if (args.build_launch_services) {
+            if (installed_app.empty()) {
+                services.set_device_files(proc);
+            } else {
+                // Give installd and lsd the same namespace as on a client
+                // boot, including the class-1 container (exec.cpp). No
+                // client thread runs. Keep this mount out of live_tasks.
+                client_task = std::make_unique<Process>(args.opts, std::make_shared<IpcDomain>());
+                auto& app = *client_task;
+                app.bundle = Bundle::open(installed_app, error);
+                if (!app.bundle) { std::fprintf(stderr, "%s\n", error.c_str()); return 3; }
+                const auto info = app.bundle->read("Info.plist");
+                if (!info) return 3;
+                auto plist = read_info_plist(*info);
+                app.bundle_identifier = plist["CFBundleIdentifier"];
+                if (app.bundle_identifier.empty()) return 3;
+                app.files.bundle_root = proc.files.bundle_root.substr(0, proc.files.bundle_root.rfind('/') + 1)
+                                      + app.bundle->app_name;
+                app.files.mount_bundle(app.bundle);
+                std::string version, home;
+                for (const char* key : {"CFBundleVersion", "CFBundleShortVersionString"})
+                    if (const auto it = plist.find(key); it != plist.end()) version += it->second + "\n";
+                app.files.add_bundle_container_metadata(app.bundle_identifier, version);
+                if (!app.files.open_data_volume(app, args.opts.device_state / "volumes", home, error)) {
+                    std::fprintf(stderr, "installed App: %s\n", error.c_str());
+                    return 3;
+                }
+                // 21D61 MICodeSigningInfo (InstalledContentLibrary
+                // 0x1baaf3054..35b8) reads the verified installation record.
+                const auto exe = plist["CFBundleExecutable"];
+                if (exe.empty() || exe == "." || exe == ".." || exe.find_first_of("/\\:") != exe.npos ||
+                    exe.find('\0') != exe.npos) return 3;
+                auto view = app.bundle->view(exe);
+                std::optional<std::vector<uint8_t>> bytes;
+                if (!view) {
+                    bytes = app.bundle->read(exe);
+                    if (!bytes) return 3;
+                    view = std::span<const uint8_t>(*bytes);
+                }
+                const auto image = macho::parse(*view, true);
+                if (!image.image) return 3;
+                const auto code = verify_image_signature(*image.image, error, app.opts.signature_policy);
+                if (!code || !code->mismatches.empty()) {
+                    std::fprintf(stderr, "installed App signature: %s\n", error.c_str());
+                    return 3;
+                }
+                store_key = installed_store_key(*app.bundle, *code, *info);
+                if (!code->der_entitlements.empty()) {
+                    CfValue entitlements;
+                    if (!install_entitlements(*code, entitlements)) return 3;
+                    CfValue signing = CfValue::dictionary();
+                    signing.set("com.apple.MobileContainerManager.Entitlements", std::move(entitlements));
+                    signing.set("CodeInfoIdentifier", CfValue::text(code->identifier));
+                    if (!code->team.empty()) signing.set("TeamIdentifier", CfValue::text(code->team));
+                    signing.set("AdHocSigned", CfValue::flag((code->flags & 2) != 0));
+                    // ContainerManagerCommon 0x1d24c2548..259c reads the
+                    // installation mapping, 0x1d24be714..7b4 / 0x1d251dbc0
+                    // deserialize each entry. Let containermanagerd import
+                    // the mapping into its own database on this first boot.
+                    auto entry = CfValue::dictionary();
+                    entry.set("CodeSigningInfo", std::move(signing));
+                    entry.set("DataContainerClass", CfValue::number(2)); // application data
+                    auto mapping = CfValue::dictionary();
+                    mapping.set(app.bundle_identifier, std::move(entry));
+                    const std::string library = "/private/var/root/Library/MobileContainerManager";
+                    if (app.files.make_device_directory(app, library, 0700, 0) ||
+                        !app.files.set_device_file(library + "/mcm_code_signing_info.plist",
+                                                   encode_bplist(mapping), 0600, 0)) return 3;
+                }
+                services.set_device_files(app);
+            }
+            // launchd runs its boot tasks before any job: this one makes the personas its jobs start in.
+            if (error = services.run_boot_task(proc, "usermanagerd"); !error.empty()) {
+                std::fprintf(stderr, "%s\n", error.c_str());
+                return 3;
+            }
+            // And this one the table of the features that are on, which is kept with the database.
+            if (error = services.run_boot_task(proc, "init_featureflags"); !error.empty()) {
+                std::fprintf(stderr, "%s\n", error.c_str());
+                return 3;
+            }
+        }
         if (!args.client_app.empty()) {
             Process& client = *client_task;
+#ifdef _WIN32
+            // Probe outside the kernel domain lock, alongside client setup.
+            // The future joins on early exits too, before driver teardown.
+            auto video_probe = std::async(std::launch::async, [] { HostVideoDecoder::available_codecs(); });
+#endif
             ExecInput client_input;
             client_input.insert_libraries = std::move(client_libraries);
             client_input.static_trust_cache = args.exec_input.static_trust_cache;
@@ -1368,8 +2636,15 @@ static int run(const std::vector<std::string>& argv) {
             if (mapped && !shim_bytes.empty()) {
                 install_shim(client, shim_bytes);
                 client.shim_inserted = 1;
+#ifdef _WIN32
+                prepare_metal(client);
+#endif
                 client_input.environment.push_back(std::string("DYLD_INSERT_LIBRARIES=") + kShimGuestPath);
             }
+#ifdef _WIN32
+            client_input.environment.push_back("IPA_AUDIO_INPUT=1"); // AudioSession.m
+            if (args.microphone) client_input.environment.push_back("IPA_MICROPHONE=1"); // the same for an older shim
+#endif
             client_input.environment.insert(client_input.environment.end(), args.opts.diagnostic_environment.begin(),
                                             args.opts.diagnostic_environment.end());
             if (!mapped ||
@@ -1378,8 +2653,75 @@ static int run(const std::vector<std::string>& argv) {
                 write_report("  \"mode\": \"dyld-pair\",\n  \"result\": {\"status\": \"client_exec_failed\", \"error\": " + q(error) + "}\n");
                 return 3;
             }
+            if (!args.launch_services.empty()) {
+                std::ifstream receipt(launch_services / "Client.id", std::ios::binary);
+                if (receipt) {
+                    const auto info = client.bundle->read("Info.plist");
+                    if (!client.executable_signature || client.invalid_code_pages || !info) return 3;
+                    const auto key = installed_store_key(*client.bundle, *client.executable_signature, *info);
+                    std::string actual(key.size(), '\0');
+                    if (!receipt.read(actual.data(), actual.size()) || key != actual || receipt.peek() != EOF) {
+                        std::fprintf(stderr, "the LaunchServices store is for another client or build\n");
+                        if (!own_store) return 3;
+                    } else domain->installed_app_store = true;
+                }
+            }
+            if (!apply_device_settings(client.files, client.rootfs.get(), args.device_settings, error)) {
+                std::fprintf(stderr, "device settings: %s\n", error.c_str());
+                return 3;
+            }
+            if (!provide_keyboard_layouts(client.files, client.rootfs.get(), client.opts.display, error)) {
+                std::fprintf(stderr, "keyboard layouts: %s\n", error.c_str());
+                return 3;
+            }
 
+            bool camera_present = false;
+            domain->alerts = std::make_shared<SystemAlerts>(client);
+            client.photos_guarded = true;
+#ifdef _WIN32
+            if (args.camera) {
+                // FigCaptureGetCaptureDeviceCreateFunction (21D61 table at
+                // 0x1e03f66c8). H13 is absent from both the D84 cache and
+                // the system volume. Leave the system's H16 image alone.
+                constexpr auto path = "/System/Library/MediaCapture/H13ISP.mediacapture";
+                std::ifstream input(std::filesystem::u8path(args.path) / "IPACaptureV1.mediacapture", std::ios::binary);
+                if (input && !client.files.has_file(path) && !proc.files.has_file(path)) {
+                    auto plugin = read_startup_file(input);
+                    if (!input.bad() && !plugin.empty() &&
+                        provide_camera_model(client.files, proc.files, client.rootfs.get(), client.opts.display,
+                                             args.camera_pattern || CameraReader::advertises_hd())) {
+                        client.files.add_file(path, plugin);
+                        proc.files.add_file(path, std::move(plugin));
+                        domain->camera = std::make_shared<Camera>(client, *domain->alerts, args.camera_pattern);
+                        domain->capture_driver = std::make_shared<Port>();
+                        domain->capture_driver->kind = PortKind::CaptureDriver;
+                        camera_present = true;
+                    }
+                }
+            }
+            domain->microphone = std::make_shared<Microphone>(client, *domain->alerts, args.microphone_tone, args.microphone);
+#endif
+            // The daemons of the App share these files. Not for proc: containermanagerd, which runs only while the
+            // LaunchServices database is built, deletes containers that have no metadata.
+            if (!provide_screen_answers(client.files, client.rootfs.get(), client.opts.display, camera_present, error)) {
+                std::fprintf(stderr, "screen answers: %s\n", error.c_str());
+                return 3;
+            }
             if (client.opts.persist_data_volume) services.set_device_files(client);
+            if (args.opts.photo_access != PhotoAccess::Deny) {
+                auto job = std::make_shared<LaunchdDaemon>();
+                job->label = PhotoLibrary::kFolderJob;
+                job->program = "/usr/libexec/photofolder";
+                job->user = "mobile";
+                job->throttle_interval = 0;
+                job->host_program = std::filesystem::u8path(args.path) / "PhotoFolder";
+                std::error_code ec;
+                if (std::filesystem::exists(job->host_program, ec))
+                    domain->photos = std::make_shared<PhotoLibrary>(client, *domain->alerts, [&services, job](std::chrono::milliseconds delay) {
+                        services.request_start(job, delay);
+                    });
+                else std::fprintf(stderr, "[photos] this scene host has no PhotoFolder: the App gets no photo library\n");
+            }
             // Installed Apps live on the shared container volume, where
             // runningboardd reads an App's Info.plist to identify its process.
             // The scene host serves com.apple.runningboard, so it sees the
@@ -1389,25 +2731,173 @@ static int run(const std::vector<std::string>& argv) {
                     proc.files.add_file(client.files.bundle_root + "/Info.plist", std::move(*info));
             }
 
+            // The scene host's translations cover much of the system code an
+            // App runs first (UIKit, Foundation, dyld): an App's first launch
+            // starts from them (translations.h seed_from).
+            if (!client.opts.host_cache.empty() && valid_cache_name(proc.bundle_identifier))
+            {
+                client.translations.seed_from(client.opts.host_cache / "translations" / (proc.bundle_identifier + ".bin"));
+                // The system code each App runs is recorded, and the scene host
+                // compiles it ahead: a later App's first launch starts from it.
+                const auto recorded = client.opts.host_cache / "translations" / "system-code";
+                client.translations.record_used(recorded, GuestMemory::kCacheBase, GuestMemory::kCacheEnd);
+                proc.translations.precompile(recorded);
+            }
+
+            if (!shim_bytes.empty() && !domain->installed_app_store) build_launch_services_beside(args, launch_services);
+            struct {
+                std::mutex mutex;
+                std::condition_variable_any changed;
+                std::atomic<bool> asked{false};
+            } closing; // the window; see below
             ExecResult server_result{};
             std::thread server([&] {
                 server_result = start_exec(proc, *thread, image);
                 proc.request_exit(server_result.code);
+                proc.files.stop_dns();
                 if (!proc.kernel.terminate_space()) {
                     server_result = {134, Fault{"port-destroyed notification could not schedule receiver during task exit"}};
                 }
-                if (server_result.code) client.request_exit(server_result.code);
+                if (server_result.code || closing.asked) client.request_exit(server_result.code);
+                // The server can exit first. Its Process stays for reporting,
+                // but its descriptors must stop holding the device's ports.
+                if (!client.exiting && !proc.release_files())
+                    std::fprintf(stderr, "[exec] server keeps its files: one of its threads has not ended\n");
             });
+            // Closing the window. SpringBoard has an App save and leave: its scene goes to the background, then
+            // UIKit ends the App (SceneHost.m close_app). Whatever does not finish in time is stopped, as there; a
+            // device gives it 60 s (21D61 FrontBoard 0x1a84e8e94), but here someone waits for the window to be gone.
+            client.window_closed = [&closing] {
+                AudioOutput::silenced = true;
+                { std::lock_guard lock(closing.mutex); closing.asked = true; }
+                closing.changed.notify_all();
+            };
+            std::jthread closer([&](std::stop_token stop) {
+                std::unique_lock lock(closing.mutex);
+                if (!closing.changed.wait(lock, stop, [&] { return closing.asked.load(); })) return;
+                lock.unlock();
+                capture_last_frame(client);
+                if (stop.stop_requested()) return;
+                const auto disposition = proc.kernel.terminate_job().second;
+                const bool told = disposition == Kernel::HostSignal::ignored || disposition == Kernel::HostSignal::queued;
+                if (told) {
+                    lock.lock();
+                    closing.changed.wait_for(lock, stop, std::chrono::seconds(9), [] { return false; });
+                    lock.unlock();
+                }
+                if (stop.stop_requested()) return;
+                if (told) std::fprintf(stderr, "[exec] the App did not leave within 9 s of closing its window; stopped\n");
+                client.request_exit(0);
+            });
+            std::jthread settled([&](std::stop_token stop) { capture_settled_frames(client, stop); });
+            // The system's daemons that this App asked for in its last launches start with it (service_history.h).
+            std::optional<ServiceHistory> history;
+            std::jthread ahead;
+            const char* const no_history = std::getenv("IPA_SERVICES_AHEAD");
+            if (!client.opts.host_cache.empty() && valid_cache_name(client.bundle_identifier) && !graphics_cache::preparing &&
+                !(no_history && *no_history == '0')) {
+                history.emplace(client.opts.host_cache / "services" / (client.bundle_identifier + ".txt"));
+                {
+                    std::lock_guard lock(domain->mutex); // the scene host is running
+                    domain->daemon_used = [&history](const std::string& label) { history->used(label); };
+                }
+                ahead = std::jthread([&client, wanted = history->wanted()](std::stop_token stop) {
+                    const auto began = Clock::now();
+                    std::mutex mutex;
+                    std::condition_variable_any due;
+                    std::string started;
+                    // A daemon that starts slows the App's own launch until it has taken its endpoints, also on a
+                    // host with many processors (the locks of the kernel, the other half of a core): ten at once
+                    // that the App then did not ask for delayed its first frame by 0.22 s of 1.8, one after the
+                    // other by 0.09 s. So one at a time, two where one that is slow need not hold up the next.
+                    DWORD_PTR mine = 0, all = 0;
+                    const size_t processors = GetProcessAffinityMask(GetCurrentProcess(), &mine, &all) ? std::popcount(uint64_t(mine))
+                                                                                                      : std::thread::hardware_concurrency();
+                    // IPA_SERVICES_AT_ONCE=N (diagnostics): that many instead, and every step is told.
+                    const char* const asked = std::getenv("IPA_SERVICES_AT_ONCE");
+                    const bool told = asked && *asked;
+                    const size_t at_once = std::max<size_t>(1, told ? size_t(std::atoi(asked)) : processors >= 8 ? 2 : 1);
+                    const auto ms = [](Clock::duration d) { return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(d).count(); };
+                    constexpr auto patience = std::chrono::seconds(1);
+                    std::vector<std::pair<std::string, Clock::time_point>> starting; // and when to stop waiting for it
+                    for (const auto& job : wanted) {
+                        std::unique_lock lock(mutex);
+                        due.wait_until(lock, stop, began + job.at, [] { return false; });
+                        for (;;) {
+                            std::erase_if(starting, [&](const auto& one) {
+                                const bool up = client.kernel.daemon_checked_in(one.first);
+                                if (!up && Clock::now() < one.second) return false;
+                                if (told) std::fprintf(stderr, "[services] %s: %s after %lld ms\n", up ? "up" : "not waited for",
+                                                       one.first.c_str(), ms(Clock::now() - (one.second - patience)));
+                                return true;
+                            });
+                            if (starting.size() < at_once || stop.stop_requested() || client.exiting) break;
+                            due.wait_for(lock, stop, std::chrono::milliseconds(10), [] { return false; });
+                        }
+                        if (stop.stop_requested() || client.exiting) break;
+                        lock.unlock();
+                        if (told) std::fprintf(stderr, "[services] ahead: %s at %lld ms\n", job.label.c_str(), ms(Clock::now() - began));
+                        if (client.kernel.start_daemon_ahead(job.label)) {
+                            started += " " + job.label;
+                            starting.emplace_back(job.label, Clock::now() + patience);
+                        }
+                    }
+                    if (!started.empty()) std::fprintf(stderr, "[services] started with the App:%s\n", started.c_str());
+                });
+            }
+            std::atomic<bool> cancelled{};
+            std::jthread cancel;
+            if (!args.graphics_stop.empty()) {
+                cancel = std::jthread([&](std::stop_token stop) {
+                    while (!stop.stop_requested()) {
+                        std::error_code ec;
+                        if (std::filesystem::exists(args.graphics_stop, ec)) {
+                            cancelled = true;
+                            client.request_exit(5);
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
+                });
+            }
             auto client_result = start_exec(client, *client_thread, client_image, args.exec_timeout_ms);
+            if (cancel.joinable()) {
+                cancel.request_stop();
+                cancel.join();
+            }
             client.request_exit(client_result.code);
+            settled.request_stop();
+            settled.join();
+            if (ahead.joinable()) {
+                ahead.request_stop();
+                ahead.join();
+            }
+            if (history) {
+                { std::lock_guard lock(domain->mutex); domain->daemon_used = nullptr; }
+                history->save();
+            }
+            closer.request_stop();
+            closer.join();
+            // An App that fails while it leaves has left: nobody is told on a device either. The log and the report keep it.
+            if (closing.asked) client_result.code = 0;
+            domain->alerts->dismiss();
+            capture_last_frame(client);
+#ifdef _WIN32
+            finish_metal(client); // never leave inside the graphics driver
+            video_probe.wait();
+#endif
+            client.files.stop_dns();
             if (!client.kernel.terminate_space())
                 client_result = {134, Fault{"port-destroyed notification could not schedule receiver during task exit"}};
             const bool stopped_server = proc.request_exit(0);
             server.join();
+#ifdef _WIN32
+            finish_metal(proc);
+#endif
             services.stop();
+            domain->mutex.dump();
             dump_ulock_trace();
             if (client.frame_summary) client.frame_summary->finish(stderr);
-            capture_last_frame(client);
 #ifdef _WIN32
             if (client.render_window) client.render_window->dump_pointer_trace();
             if (proc.render_window) proc.render_window->dump_pointer_trace();
@@ -1418,30 +2908,58 @@ static int run(const std::vector<std::string>& argv) {
                 client_result = {134, Fault{"failed to commit client application data"}};
             if (!proc.files.save_data_volume())
                 server_result = {134, Fault{"failed to commit scene host data"}};
+            if (graphics_cache::preparing) {
+                if (cancelled || closing.asked) client_result.code = 5;
+                else if (!client_result.code && (!graphics_cache::pipelines_ok || !graphics_cache::air_ok))
+                    client_result.code = 4;
+            }
             write_report("  \"mode\": \"dyld-pair\",\n  \"server_stopped_by_host\": " +
-                         std::string(stopped_server ? "true" : "false") + ",\n  \"server\": " + exec_result(proc, server_result) +
+                         std::string(stopped_server ? "true" : "false") +
+                         ",\n  \"service_shutdown\": " + services.shutdown_report() +
+                         ",\n  \"audio_devices\": " + audio_devices_report(*domain) +
+                         ",\n  \"server\": " + exec_result(proc, server_result) +
                          ",\n  \"client\": " + exec_result(client, client_result) + "\n");
             std::fflush(stdout); std::fflush(stderr);
-            std::_Exit(server_result.code ? server_result.code : client_result.code);
+            KernelFiles::report_lock_statistics(), std::_Exit(server_result.code ? server_result.code : client_result.code);
         }
         auto result = start_exec(proc, *thread, image, args.exec_timeout_ms);
         proc.request_exit(result.code);
+        proc.files.stop_dns();
+        // Just like a client in dyld-pair, drop this task's IPC rights and
+        // subscriptions before stopping services with outstanding transactions.
+        if (!proc.kernel.terminate_space())
+            result = {134, Fault{"port-destroyed notification could not schedule receiver during task exit"}};
         services.stop();
+        domain->mutex.dump();
         dump_ulock_trace();
-        if (proc.frame_summary) proc.frame_summary->finish(stderr);
         capture_last_frame(proc);
 #ifdef _WIN32
+        finish_metal(proc);
         if (proc.render_window) proc.render_window->dump_pointer_trace();
         dump_pointer_stage_trace();
 #endif
+        if (proc.frame_summary) proc.frame_summary->finish(stderr);
         profiler::finish();
+        if (args.build_launch_services) {
+            if (!result.code) result.code = keep_launch_services(proc, launch_services) && keep_feature_flags(*domain, launch_services) ? 0 : 3;
+            std::error_code ec;
+            if (!result.code && !installed_app.empty()) {
+                std::ofstream receipt(launch_services / "Client.id", std::ios::binary);
+                receipt.write(store_key.data(), store_key.size());
+                receipt.close();
+                if (!receipt) result.code = 3;
+            }
+            std::filesystem::remove_all(args.opts.device_state, ec);
+            std::fprintf(stderr, result.code ? "LaunchServices database not built (exit %d)\n" : "LaunchServices database built\n", result.code);
+        }
         if (!proc.files.save_data_volume()) result = {134, Fault{"failed to commit application data"}};
         write_report("  \"mode\": " + q(args.dyld_entry_only ? "dyld-entry-only" : "dyld-start") +
+                     ",\n  \"service_shutdown\": " + services.shutdown_report() +
                      ",\n  \"dyld_entry\": " + q(hexs(image.entry)) +
                      ",\n  \"cache_dyld_entry\": " + q(hexs(proc.cache->dyld_entry)) +
                      ",\n  \"audio_devices\": " + audio_devices_report(*domain) +
                      ",\n  \"result\": " + exec_result(proc, result) + "\n");
-        std::fflush(stdout); std::fflush(stderr); std::_Exit(result.code);
+        std::fflush(stdout); std::fflush(stderr); KernelFiles::report_lock_statistics(), std::_Exit(result.code);
     }
     bool loaded = proc.open(args.path, error);
     // --preload: bundle-relative images loaded like dlopen() right after the
@@ -1618,13 +3136,14 @@ static int run(const std::vector<std::string>& argv) {
     for (size_t i = 0; i < counts.size() && i < 64; ++i) tail << (i ? ", " : "") << q(counts[i].name) << ": " << counts[i].calls;
     tail << "},\n  \"guest_stdout\": " << q(proc.captured_stdout) << ",\n  \"result\": {\n" << extra.str()
          << "    \"status\": " << q(status) << ", \"exit_code\": " << exit_code << "}\n";
+    proc.files.stop_dns();
     write_report(tail.str());
     if (proc.frame_summary) proc.frame_summary->finish(stderr);
     std::fflush(stdout);
     std::fflush(stderr);
     // Detached guest threads may still be running or blocked: leave without
     // destructors, like a real process exit.
-    std::_Exit(exit_code);
+    KernelFiles::report_lock_statistics(), std::_Exit(exit_code);
 }
 
 #ifdef _WIN32
@@ -1674,6 +3193,7 @@ int wmain(int argc, wchar_t** wargv) {
         print_host_backtrace();
         std::fflush(stdout);
         std::fflush(stderr);
+        stop_gamepad_motors();
         TerminateProcess(GetCurrentProcess(), 3);
     });
     // Guest faults are handled before this; only a host fault reaches it.
@@ -1684,9 +3204,19 @@ int wmain(int argc, wchar_t** wargv) {
             std::fprintf(stderr, " (%s %#llx)", record->ExceptionInformation[0] == 1 ? "write" : record->ExceptionInformation[0] == 8 ? "execute" : "read",
                          (unsigned long long)record->ExceptionInformation[1]);
         std::fprintf(stderr, " on thread %lu\n", GetCurrentThreadId());
+        // A worker inside the graphics stack may have no unwind symbols.
+        // Preserve the module and relative PC even when DbgHelp cannot.
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(record->ExceptionAddress, &memory, sizeof memory) && memory.Type == MEM_IMAGE) {
+            char module[MAX_PATH + 1]{};
+            if (GetModuleFileNameA(static_cast<HMODULE>(memory.AllocationBase), module, MAX_PATH))
+                std::fprintf(stderr, "  host image %s+%#llx\n", module,
+                             (unsigned long long)(uintptr_t(record->ExceptionAddress) - uintptr_t(memory.AllocationBase)));
+        }
         print_host_backtrace();
         std::fflush(stdout);
         std::fflush(stderr);
+        stop_gamepad_motors();
         return EXCEPTION_CONTINUE_SEARCH;
     });
     SetConsoleOutputCP(CP_UTF8);
@@ -1699,6 +3229,7 @@ int wmain(int argc, wchar_t** wargv) {
         report_host_memory(0);
         std::fflush(stdout);
         std::fflush(stderr);
+        stop_gamepad_motors();
         std::abort();
     });
     configure_scheduling();

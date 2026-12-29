@@ -24,6 +24,11 @@ struct DeviceTreeEntry {
     std::optional<std::string> location;
     std::vector<Property> properties;
     uint64_t id = 0; // registry entry ID
+    // The IOService root nub of a device whose tree this runner does not have:
+    // its name only, every property unknown (see platform_gap in mig.cpp).
+    bool virtual_platform = false;
+    // A node of such a device of which only some properties are known.
+    bool partial = false;
     const DeviceTreeEntry* parent = nullptr;
     std::vector<std::unique_ptr<DeviceTreeEntry>> children;
     const Property* property(std::string_view key) const;

@@ -63,6 +63,27 @@ static int workq_receive(mach_port_t task, struct message *msg) {
     return errors != 0;
 }
 
+extern mach_port_name_t mk_timer_create(void);
+extern kern_return_t mk_timer_destroy(mach_port_name_t);
+// ipc_mqueue_changed posts EV_VANISHED without a message or a later scan.
+static int workq_vanish(int timer) {
+    setup_fn setup = (setup_fn)dlsym(RTLD_DEFAULT, "_pthread_workqueue_init_with_kevent");
+    if (!setup || setup(unexpected,consume,0,0)) return 1;
+    if (timer) source = mk_timer_create();
+    else if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_PORT_SET, &source)) return 2;
+    struct event e = {.ident=source, .filter=EVFILT_MACHPORT, .flags=0x385, .udata=45, .qos=0x8ff};
+    callbacks = 1; // consume expects the terminal event second
+    if (!source || kevent_qos(-1,&e,1,NULL,0,NULL,NULL,0x20)) return 3;
+    if (timer ? mk_timer_destroy(source) : mach_port_deallocate(mach_task_self(),source)) return 4;
+    pthread_mutex_lock(&gate);
+    struct timespec timeout = {2,0};
+    while (callbacks == 1 && !pthread_cond_timedwait_relative_np(&changed,&gate,&timeout)) {}
+    printf("terminal events=%u errors=%u\n", callbacks-1, errors);
+    int failed = errors || callbacks != 2;
+    pthread_mutex_unlock(&gate);
+    return failed;
+}
+
 static int strict_receive(int with_voucher) {
     mach_port_t task = mach_task_self(), dest, reply, voucher = MACH_PORT_NULL;
     if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &dest) ||
@@ -193,6 +214,8 @@ static int verify_port_peek(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "vanish-set")) return workq_vanish(0);
+    if (argc == 2 && !strcmp(argv[1], "vanish-timer")) return workq_vanish(1);
     if (argc == 2 && !strcmp(argv[1], "port-peek")) return verify_port_peek();
     if (argc == 2 && !strcmp(argv[1], "port-set-order")) return verify_set_rotation();
     if (argc == 2) return strict_receive(!strcmp(argv[1], "bank-voucher"));

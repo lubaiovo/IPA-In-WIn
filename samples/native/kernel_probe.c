@@ -128,9 +128,10 @@ uint64_t ProbeUnknownProcInfo(void) {
 }
 
 uint64_t ProbeUnsupportedUpdate(uint64_t number) {
-    // bsd/kern/syscalls.master: setrlimit or bsdthread_ctl SET_SELF with
+    // bsd/kern/syscalls.master: setrlimit(RLIMIT_CPU) or bsdthread_ctl SET_SELF with
     // Unknown SET_SELF flag 0x20 (workqueue_internal.h has no such flag).
-    if (number == 195) return trap(195, 3, 0, 0, 0, 0, 0, 0).value;
+    static const uint64_t minute[2] = {60, 60};
+    if (number == 195) return trap(195, 0, (uint64_t)minute, 0, 0, 0, 0, 0).value;
     return trap(478, 0x100, 0, 0, 0x20, 0, 0, 0).value;
 }
 
@@ -556,10 +557,28 @@ uint64_t ProbeSysctlNames(void) {
     int route[] = {4,17,0,0,3,0};
     for (int op = 3; op <= 6; op += 3) {
         route[4] = op;
+        // Without a network lo0 is still attached (bsd_init.c loopattach): one
+        // RTM_IFINFO or RTM_IFINFO2 and an RTM_NEWADDR for each of its three addresses.
         uint8_t intact = 0xa7;
+        static uint8_t list[2048];
+        size = sizeof list;
+        r = trap(202, (uint64_t)route, 6, (uint64_t)list, (uint64_t)&size, 0, 0, 0);
+        if (r.error || size < 112 || size > sizeof list) return 29;
+        unsigned messages = 0;
+        for (uint64_t at = 0; at < size; ++messages) {
+            const uint16_t length = (uint16_t)(list[at] | list[at + 1] << 8);
+            const uint8_t type = list[at + 3];
+            if (length < 20 || length > size - at || type != (messages ? 0xc : op == 3 ? 0xe : 0x12)) return 92;
+            if (list[at + 12] != 1 || list[at + 13]) return 93; // ifm_index, ifam_index
+            at += length;
+        }
+        if (messages != 4) return 94;
+        size = 0;
+        r = trap(202, (uint64_t)route, 6, 0, (uint64_t)&size, 0, 0, 0);
+        if (r.error || size < 112) return 95;
         size = 1;
         r = trap(202, (uint64_t)route, 6, (uint64_t)&intact, (uint64_t)&size, 0, 0, 0);
-        if (r.error || size || intact != 0xa7) return 29;
+        if (!r.error || r.value != 12) return 96;
         r = trap(202, (uint64_t)route, 6, 0, 0, (uint64_t)&intact, 1, 0);
         if (!r.error || r.value != 1) return 30;
     }

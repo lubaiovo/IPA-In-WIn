@@ -7,6 +7,7 @@
 
 #include <mcl/assert.hpp>
 
+#include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
 
 namespace Dynarmic::A64 {
@@ -233,6 +234,10 @@ IR::U16 IREmitter::IpaFPHalf(const IR::U16& a, const IR::U16& b, u8 op) {
     return Inst<IR::U16>(Opcode::IpaFPHalf, a, b, Imm8(op));
 }
 
+IR::U128 IREmitter::IpaDotProduct(const IR::U128& sum, const IR::U128& n, const IR::U128& m, bool sign_n, bool sign_m) {
+    return Inst<IR::U128>(Opcode::IpaDotProduct, sum, n, m, Imm8(sign_n | (sign_m << 1)));
+}
+
 IR::U128 IREmitter::IpaFPVectorHalf(const IR::U128& a, const IR::U128& b, u8 op) {
     return Inst<IR::U128>(Opcode::IpaFPVectorHalf, a, b, Imm8(op));
 }
@@ -294,6 +299,15 @@ void IREmitter::SetS(const Vec vec, const IR::U128& value) {
 }
 
 void IREmitter::SetD(const Vec vec, const IR::U128& value) {
+    // A zero extension already defines all 128 bits of the new Q.
+    // Keep this fact for subsequent Q reads and for side-exit stores.
+    if (value.GetInst()->GetOpcode() == Opcode::VectorZeroUpper) {
+        const auto src = value.GetInst()->GetArg(0);
+        if (src.GetInst()->GetOpcode() == Opcode::ZeroExtendLongToQuad) {
+            SetQ(vec, IR::U128{src});
+            return;
+        }
+    }
     Inst(Opcode::A64SetD, IR::Value(vec), value);
 }
 

@@ -14,13 +14,14 @@ constexpr uint64_t kStubBytes = 16;
 }
 
 Hle::Hle(GuestMemory& mem) : mem_(mem), data_next_(layout::kHleDataBase) {
-    if (!mem_.map(layout::kHleStubBase, layout::kHleStubSize, kProtExec, "hle-stubs") ||
-        !mem_.map(layout::kHleDataBase, layout::kHleDataSize, kProtRead | kProtWrite, "hle-data"))
-        throw std::runtime_error("cannot map HLE areas");
     // Entry 0: return trap. Halting is done by the CPU when it sees this id.
     entries_.emplace_back();
     entries_.back().name = "<return-to-host>";
-    ensure_stub(kReturnId);
+}
+
+uint64_t Hle::return_trap() {
+    std::unique_lock lock(mutex_);
+    return ensure_stub(kReturnId);
 }
 
 uint64_t Hle::stub_address(uint64_t id) { return layout::kHleStubBase + id * kStubBytes; }
@@ -30,6 +31,10 @@ uint64_t Hle::ensure_stub(size_t id) {
     const uint64_t addr = stub_address(id);
     if (e.has_stub) return addr;
     if ((id + 1) * kStubBytes > layout::kHleStubSize) throw std::runtime_error("HLE stub area full");
+    // A process started by dyld has neither area: its libraries are the system's own.
+    if (!stubs_mapped_ && !mem_.map(layout::kHleStubBase, layout::kHleStubSize, kProtExec, "hle-stubs"))
+        throw std::runtime_error("cannot map the HLE stubs");
+    stubs_mapped_ = true;
     const uint32_t code[4] = {
         0xD2800000u | (uint32_t(id & 0xFFFF) << 5) | 16,          // movz x16, #lo
         0xF2A00000u | (uint32_t((id >> 16) & 0xFFFF) << 5) | 16,  // movk x16, #hi, lsl #16
@@ -67,6 +72,9 @@ uint64_t Hle::add_data(const std::string& symbol, size_t size, const void* init,
     if (auto it = data_.find(symbol); it != data_.end()) return it->second;
     const uint64_t addr = (data_next_ + align - 1) & ~uint64_t(align - 1);
     if (addr + size > layout::kHleDataBase + layout::kHleDataSize) throw std::runtime_error("HLE data area full");
+    if (!data_mapped_ && !mem_.map(layout::kHleDataBase, layout::kHleDataSize, kProtRead | kProtWrite, "hle-data"))
+        throw std::runtime_error("cannot map the HLE data");
+    data_mapped_ = true;
     if (init) mem_.write_force(addr, init, size);
     data_next_ = addr + size;
     data_[symbol] = addr;

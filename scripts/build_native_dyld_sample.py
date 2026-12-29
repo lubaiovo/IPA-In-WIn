@@ -1,9 +1,13 @@
 """Build the independent App used to test the real dyld/libSystem startup."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import os
+import plistlib
 import shutil
 import subprocess
 import tempfile
+import time
 
 from build_air_library import build as build_air, build_cpu_object
 from build_native_samples import ROOT, THEOS, VARIANTS, build_hello, clang, info_plist, run
@@ -54,12 +58,78 @@ $rsa.Dispose()
     return app
 
 
-def build_system_sample(name: str, source: str, *flags: str) -> Path:
-    app = ROOT / ".build/native-tests/signed" / (name + ".app")
+_sample_dir = ContextVar("sample_dir", default=None)
+
+
+@contextmanager
+def private_samples():
+    # A group can re-sign a sample or add resources after the compiler exits.
+    # Keep these paths private until its last runner has finished.
+    with tempfile.TemporaryDirectory(dir=ROOT / ".build", ignore_cleanup_errors=True) as work:
+        token = _sample_dir.set(Path(work))
+        try:
+            yield
+        finally:
+            _sample_dir.reset(token)
+
+
+@contextmanager
+def sample_lock(app: Path):
+    # Keep a stable inode outside the signed bundle. Closing the descriptor
+    # releases the lock even if the builder exits without running cleanup.
+    with app.with_suffix(".build-lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            until = time.monotonic() + 120
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except PermissionError:
+                    if time.monotonic() >= until:
+                        raise
+                    time.sleep(.05)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def build_system_sample(name: str, source: str, *flags: str, output_dir: Path | None = None) -> Path:
+    app = (output_dir or _sample_dir.get() or ROOT / ".build/native-tests/signed") / (name + ".app")
     app.mkdir(parents=True, exist_ok=True)
-    run(clang(VARIANTS["legacy"], "-Wl,-no_fixup_chains", "-Wl,-adhoc_codesign",
-              str(ROOT / "samples/native" / source), *flags, "-o", str(app / name)))
-    info_plist(app, name)
+    with sample_lock(app):
+        run(clang(VARIANTS["legacy"], "-Wl,-no_fixup_chains", "-Wl,-adhoc_codesign",
+                  str(ROOT / "samples/native" / source), *flags, "-o", str(app / name)))
+        info_plist(app, name)
+    return app
+
+
+def entitle(app: Path, identifier: str, more: dict | None = None, team: str = "TESTLOCAL1") -> Path:
+    """Sign the sample as an App of a store is: the services that know their client by its signature
+    (pasted, CPCopyBundleIdentifierAndTeamFromSecTaskRef) read application-identifier."""
+    with tempfile.TemporaryDirectory(prefix="native-entitlements-") as directory:
+        file = Path(directory) / "entitlements.plist"
+        file.write_bytes(plistlib.dumps({"application-identifier": f"{team}.{identifier}",
+                                         "com.apple.developer.team-identifier": team} | (more or {})))
+        proc = subprocess.run([str(THEOS / "bin/ldid.exe"), "-Hsha256", f"-S{file}", app.stem], cwd=app,
+                              capture_output=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if proc.returncode:
+        raise RuntimeError(f"signing {app.stem} failed: {proc.stderr.decode(errors='replace')}")
+    return app
+
+
+def build_metal_constants(output_dir: Path | None = None) -> Path:
+    """Assemble the raw initializer IR without simplifying the switch or PHIs."""
+    from build_air_library import AIR, BIN, TYPES, pack
+    app = build_system_sample("NativeMetalConstants", "metal_constants.m", "-framework", "Metal",
+                              "-framework", "Foundation", "-fobjc-arc", output_dir=output_dir)
+    with tempfile.TemporaryDirectory() as work:
+        bitcode = Path(work) / "constant_switch.bc"
+        run([str(BIN / "clang.exe"), "-x", "ir", "-target", "spir64", "-O0", "-Wno-override-module",
+             "-c", "-emit-llvm", str(AIR / "constant_switch.ll"), "-o", str(bitcode)])
+        (app / "default.metallib").write_bytes(pack([("choose", TYPES["kernel"], bitcode.read_bytes())]))
     return app
 
 

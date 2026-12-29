@@ -42,7 +42,7 @@ def main():
         folder = work / "app/installed/apps/probe" / app.name
 
         def probe(path, marker):
-            result = subprocess.run([runner, path, "--dyld-start", "--dyld-cache", cache,
+            result = subprocess.run([runner, path, "--dyld-start", "--mute-audio", "--dyld-cache", cache,
                                      "--host-cache", work / "cache", "--device-state", work / "device",
                                      "--fast-faults", "--exec-timeout-ms", "12000"],
                                     capture_output=True, timeout=35, cwd=ROOT)

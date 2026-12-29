@@ -6,6 +6,8 @@
 #include <netioapi.h>
 #include <netlistmgr.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -14,6 +16,7 @@
 
 namespace ipa {
 namespace {
+constexpr uint32_t kLoopbackMtu = 16384; // xnu bsd/net/if_loop.c LOMTU
 template<class T> void put(std::vector<uint8_t>& data, size_t at, T value) {
     std::memcpy(data.data() + at, &value, sizeof value);
 }
@@ -36,10 +39,37 @@ uint32_t generation(uint32_t index, uint64_t identity) {
     if (!item.second || item.first != identity) item = {identity, ++next};
     return item.second;
 }
+// The iPhone's own network interface is always en0, and apps look for that name
+// to show the address of a "Wi-Fi transfer" page. Here it is the physical
+// adapter that leads out of this computer; it keeps the name while it is up.
+struct Adapter { size_t item; uint64_t luid; int rank; };
+size_t main_adapter(const std::vector<Adapter>& adapters) {
+    static std::mutex mutex;
+    static uint64_t chosen = 0;
+    std::lock_guard lock(mutex);
+    const Adapter* best = nullptr;
+    for (const auto& a : adapters) {
+        if (a.luid == chosen && a.rank > 1) return a.item;
+        if (!best || a.rank > best->rank) best = &a; // equal ranks: the order of Windows
+    }
+    chosen = best ? best->luid : 0;
+    return best ? best->item : SIZE_MAX;
+}
 std::vector<uint8_t> default_address(int family) {
     std::vector<uint8_t> result(family == 2 ? 16 : 28);
     result[0] = uint8_t(result.size()); result[1] = uint8_t(family);
     return result;
+}
+// netinet6/in6_var.h IN6_IFF_*, from what Windows knows about the origin of the address.
+constexpr uint32_t kNoDad = 0x20;
+uint32_t address_flags(const IP_ADAPTER_UNICAST_ADDRESS& a, bool loopback) {
+    if (a.Address.lpSockaddr->sa_family != AF_INET6) return 0;
+    uint32_t flags = a.DadState == IpDadStateTentative ? 2 : a.DadState == IpDadStateDeprecated ? 0x10 : 0;
+    if (loopback) return flags | kNoDad; // in6_ifattach_loopback
+    if (a.PrefixOrigin == IpPrefixOriginDhcp) flags |= 0x100; // IN6_IFF_DYNAMIC
+    if (a.PrefixOrigin == IpPrefixOriginRouterAdvertisement) flags |= a.SuffixOrigin == IpSuffixOriginRandom ? 0xc0 : 0x440;
+    if (a.PrefixOrigin == IpPrefixOriginWellKnown) flags |= 0x400; // the link-local address: IN6_IFF_SECURED
+    return flags;
 }
 std::vector<uint8_t> netmask(const NetworkAddress& addr) {
     auto mask = default_address(addr.bytes[1]);
@@ -57,12 +87,12 @@ void append_address(std::vector<uint8_t>& out, const std::vector<uint8_t>& data)
 }
 }
 
-std::vector<NetworkInterface> network_interfaces() {
+static std::vector<NetworkInterface> read_adapters() {
     ULONG size = 16384;
     std::vector<uint8_t> storage(size);
     ULONG error;
     for (;;) {
-        error = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX,
+        error = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS,
             nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data()), &size);
         if (error != ERROR_BUFFER_OVERFLOW) break;
         storage.resize(size);
@@ -70,6 +100,8 @@ std::vector<NetworkInterface> network_interfaces() {
     if (error == ERROR_NO_DATA) return {};
     if (error) throw std::runtime_error("GetAdaptersAddresses " + std::to_string(error));
     std::vector<NetworkInterface> result;
+    std::vector<Adapter> physical;
+    bool lo0 = false;
     for (auto* adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data()); adapter; adapter = adapter->Next) {
         NetworkInterface item;
         item.adapter_order = result.size();
@@ -84,8 +116,11 @@ std::vector<NetworkInterface> network_interfaces() {
         // xnu bsd/net/if.h IFRTYPE_FUNCTIONAL_*, if_types.h IFT_*.
         item.functional_type = loopback ? 1 : ethernet ? 2 : wifi ? 3 : 0;
         item.type = uint8_t(adapter->IfType <= UINT8_MAX ? adapter->IfType : 1);
-        item.name = (loopback ? "lo" : ppp ? "utun" : "en") + std::to_string(item.index);
-        item.mtu = adapter->Mtu;
+        // if_loop.c loopattach: the one loopback ifnet is unit 0 with LOMTU.
+        const bool first = loopback && !lo0;
+        lo0 = lo0 || loopback;
+        item.name = first ? "lo0" : (loopback ? "lo" : ppp ? "utun" : "en") + std::to_string(item.index);
+        item.mtu = loopback ? kLoopbackMtu : adapter->Mtu;
         item.flags = (adapter->OperStatus == IfOperStatusUp ? 0x41 : 0) |
                      (loopback ? 8 : ppp ? 0x10 : 2) | (adapter->NoMulticast ? 0 : 0x8000);
         item.has_dns = adapter->FirstDnsServerAddress != nullptr;
@@ -94,19 +129,149 @@ std::vector<NetworkInterface> network_interfaces() {
         for (auto* a = adapter->FirstUnicastAddress; a; a = a->Next) {
             auto bytes = address(a->Address.lpSockaddr);
             if (!bytes.empty() && a->DadState != IpDadStateInvalid && a->DadState != IpDadStateDuplicate)
-                item.addresses.push_back({std::move(bytes), a->OnLinkPrefixLength});
+                item.addresses.push_back({std::move(bytes), a->OnLinkPrefixLength, address_flags(*a, loopback)});
         }
-        MIB_IF_ROW2 stats{}; stats.InterfaceLuid = adapter->Luid;
-        if (!GetIfEntry2(&stats)) {
-            item.counters = {stats.InUcastPkts + stats.InNUcastPkts, stats.InErrors,
-                stats.OutUcastPkts + stats.OutNUcastPkts, stats.OutErrors, 0,
-                stats.InOctets, stats.OutOctets, stats.InNUcastPkts, stats.OutNUcastPkts,
-                stats.InDiscards, stats.InUnknownProtos};
+        item.luid = adapter->Luid.Value;
+        if (adapter->PhysicalAddressLength && (ethernet || wifi)) {
+            const bool up = adapter->OperStatus == IfOperStatusUp;
+            const bool v4 = std::any_of(item.addresses.begin(), item.addresses.end(),
+                                        [](const auto& a) { return a.bytes[1] == 2 && !(a.bytes[4] == 169 && a.bytes[5] == 254); });
+            physical.push_back({result.size(), adapter->Luid.Value,
+                                up && adapter->FirstGatewayAddress ? 4 : up && v4 ? 3 : up ? 2 : wifi ? 1 : 0});
         }
         result.push_back(std::move(item));
     }
+    if (const size_t main = main_adapter(physical); main < result.size()) result[main].name = "en0";
     std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.index < b.index; });
     return result;
+}
+
+namespace {
+// GetAdaptersAddresses asks other Windows processes and takes 2 to 7 ms, and an App asks some ten times a second:
+// for every connection, every getifaddrs. The adapters stay as they are until Windows reports a change. It reports
+// none for new name servers, so they are read again after two seconds in any case. The counters are always new.
+struct Known {
+    std::mutex mutex;
+    std::atomic<uint64_t> changes{1};
+    uint64_t read_at = 0;
+    std::chrono::steady_clock::time_point time;
+    std::vector<NetworkInterface> list;
+    std::atomic<std::shared_ptr<const NetworkAddresses>> addresses;
+    std::atomic<bool> renewing{false};
+    std::atomic<uint64_t> failed_at{0};
+    void retry_on_read() {
+        // Concurrent failures must not lower the generation a reader needs.
+        const auto generation = changes.load();
+        auto last = failed_at.load();
+        while (last < generation && !failed_at.compare_exchange_weak(last, generation)) {}
+    }
+    std::atomic<int64_t> polled{0}; // steady_clock, only without the reports
+    bool watched = false;
+    Known() {
+        HANDLE interfaces{}, addresses_{}, routes{};
+        watched = !NotifyIpInterfaceChange(AF_UNSPEC, [](void* p, MIB_IPINTERFACE_ROW*, MIB_NOTIFICATION_TYPE) { static_cast<Known*>(p)->change(); }, this, FALSE, &interfaces) &&
+            !NotifyUnicastIpAddressChange(AF_UNSPEC, [](void* p, MIB_UNICASTIPADDRESS_ROW*, MIB_NOTIFICATION_TYPE) { static_cast<Known*>(p)->change(); }, this, FALSE, &addresses_) &&
+            !NotifyRouteChange2(AF_UNSPEC, [](void* p, MIB_IPFORWARD_ROW2*, MIB_NOTIFICATION_TYPE) { static_cast<Known*>(p)->change(); }, this, FALSE, &routes);
+    }
+    void change() {
+        ++changes;
+        if (renewing.exchange(true)) return;
+        const auto renew = [](PTP_CALLBACK_INSTANCE, void* p) {
+            auto& known = *static_cast<Known*>(p);
+            known.renewing = false; // before reading: a change meanwhile asks for another table
+            try {
+                std::lock_guard lock(known.mutex);
+                if (known.read_at != known.changes) known.read();
+            } catch (const std::exception&) { known.retry_on_read(); }
+        };
+        if (!TrySubmitThreadpoolCallback(renew, this, nullptr)) {
+            renewing = false; // include changes coalesced while submission was pending
+            retry_on_read();
+        }
+    }
+    void read() { // under the mutex
+        const uint64_t before = changes; // a change meanwhile makes this reading old
+        auto next = read_adapters();
+        auto table = std::make_shared<NetworkAddresses>();
+        table->changes = before;
+        for (const auto& item : next)
+            for (const auto& a : item.addresses) table->list.push_back({a.bytes, item.index});
+        // The worker catches allocation failures. Commit the generation
+        // only with a complete snapshot, so a foreground read can retry.
+        list = std::move(next);
+        addresses.store(std::move(table));
+        time = std::chrono::steady_clock::now();
+        read_at = before;
+    }
+    void poll() { // Windows refused the reports: count a change every two seconds
+        if (watched) return;
+        const int64_t now = std::chrono::steady_clock::now().time_since_epoch() / std::chrono::seconds(1);
+        int64_t last = polled;
+        if (now - last >= 2 && polled.compare_exchange_strong(last, now)) change();
+    }
+};
+Known& known_adapters() {
+    static Known& known = *new Known; // never destroyed: a notification can arrive while the program ends
+    return known;
+}
+}
+
+std::shared_ptr<const NetworkAddresses> network_addresses(bool current) {
+    auto& known = known_adapters();
+    known.poll();
+    auto table = known.addresses.load();
+    if (table && (current ? table->changes == known.changes : table->changes >= known.failed_at)) return table;
+    std::lock_guard lock(known.mutex);
+    if (known.read_at != known.changes) known.read();
+    return known.addresses.load();
+}
+
+uint64_t network_changes() {
+    auto& known = known_adapters();
+    known.poll();
+    return known.changes;
+}
+
+std::vector<NetworkInterface> network_interfaces() {
+    auto& known = known_adapters();
+    std::vector<NetworkInterface> result;
+    {
+        std::lock_guard lock(known.mutex);
+        if (!known.watched || known.read_at != known.changes || std::chrono::steady_clock::now() - known.time > std::chrono::seconds(2)) known.read();
+        result = known.list;
+    }
+    for (auto& item : result) {
+        MIB_IF_ROW2 stats{}; stats.InterfaceLuid.Value = item.luid;
+        if (GetIfEntry2(&stats)) continue;
+        item.counters = {stats.InUcastPkts + stats.InNUcastPkts, stats.InErrors,
+            stats.OutUcastPkts + stats.OutNUcastPkts, stats.OutErrors, 0,
+            stats.InOctets, stats.OutOctets, stats.InNUcastPkts, stats.OutNUcastPkts,
+            stats.InDiscards, stats.InUnknownProtos};
+    }
+    return result;
+}
+
+std::vector<uint8_t> network_mask(const NetworkAddress& address) { return netmask(address); }
+
+std::vector<NetworkInterface> attached_interfaces(bool network) {
+    if (network) return network_interfaces();
+    // xnu-10002.81.5 bsd_init.c calls loopattach on every boot, so a device
+    // without a network still has lo0: if_loop.c (IFT_LOOP, LOMTU, LOOPBACK |
+    // MULTICAST, then UP | RUNNING with its first address), in6_ifattach.c
+    // in6_ifattach_loopback (::1/128) and in6_ifattach_aliasreq (fe80::1/64).
+    // Apps read the first entry of getifaddrs without a check for that reason.
+    NetworkInterface lo;
+    lo.index = lo.generation = lo.functional_type = 1; // the first ifnet; IFRTYPE_FUNCTIONAL_LOOPBACK
+    lo.type = 24;
+    lo.name = "lo0";
+    lo.mtu = kLoopbackMtu;
+    lo.flags = 0x8049;
+    auto v4 = default_address(2), v6 = default_address(30), link = v6;
+    v4[4] = 127; v4[7] = 1;
+    v6[23] = link[23] = 1;
+    link[8] = 0xfe; link[9] = 0x80; put<uint32_t>(link, 24, lo.index);
+    lo.addresses = {{std::move(v4), 8}, {std::move(v6), 128, kNoDad}, {std::move(link), 64}};
+    return {std::move(lo)};
 }
 
 std::string network_resolver_config() {
@@ -147,6 +312,42 @@ std::string network_resolver_config() {
     return result;
 }
 
+uint32_t network_resolver_interface(const std::string& name) {
+    // configd IPMonitor makes the servers of the primary service the default resolver; those of the other services
+    // are asked for their own domains only (dns_configuration.c, supplemental match domains).
+    ULONG size = 16384, error;
+    std::vector<uint8_t> storage(size);
+    for (;;) {
+        error = GetAdaptersAddresses(AF_UNSPEC, 0, nullptr,
+            reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data()), &size);
+        if (error != ERROR_BUFFER_OVERFLOW) break;
+        storage.resize(size);
+    }
+    if (error) return 0;
+    uint32_t primary = 0;
+    for (uint8_t family : {uint8_t(2), uint8_t(30)}) {
+        std::vector<uint8_t> any(family == 2 ? 16 : 28);
+        any[0] = uint8_t(any.size()); any[1] = family;
+        if (const auto route = network_route(any)) { primary = route->index; break; }
+    }
+    std::string asked = name;
+    if (!asked.empty() && asked.back() == '.') asked.pop_back();
+    uint32_t result = 0;
+    size_t matched = 0;
+    for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data()); a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || !a->FirstDnsServerAddress) continue;
+        const uint32_t index = a->IfIndex ? a->IfIndex : a->Ipv6IfIndex;
+        if (!matched && index == primary) result = index;
+        std::string domain;
+        for (const wchar_t* ch = a->DnsSuffix; ch && *ch; ++ch) domain += *ch < 128 ? char(*ch) : '?';
+        if (domain.size() <= matched || asked.size() <= domain.size() || asked[asked.size() - domain.size() - 1] != '.' ||
+            _stricmp(asked.c_str() + asked.size() - domain.size(), domain.c_str())) continue;
+        matched = domain.size();
+        result = index;
+    }
+    return result;
+}
+
 std::optional<NetworkRoute> network_route(std::span<const uint8_t> destination, uint32_t scope) {
     if (destination.size() < 2 || (destination[1] != 2 && destination[1] != 30)) return {};
     const size_t size = destination[1] == 2 ? 16 : 28;
@@ -183,6 +384,30 @@ std::optional<NetworkRoute> network_route(std::span<const uint8_t> destination, 
     result.local |= route.Loopback != 0;
     MIB_IPINTERFACE_ROW iface{}; iface.Family = target.si_family; iface.InterfaceIndex = result.index;
     if (!GetIpInterfaceEntry(&iface)) result.metric += iface.Metric;
+    return result;
+}
+
+bool loopback_destination(std::span<const uint8_t> address) {
+    if (address.size() < 2) return false;
+    auto v4 = [](const uint8_t* a) { return a[0] == 127 || !(a[0] | a[1] | a[2] | a[3]); };
+    if (address[1] == 2) return address.size() >= 8 && v4(&address[4]);
+    if (address[1] != 30 || address.size() < 24) return false;
+    const uint8_t* a = &address[8];
+    if (std::any_of(a, a + 10, [](uint8_t b) { return b != 0; })) return false;
+    if (a[10] == 0xff && a[11] == 0xff) return v4(a + 12);
+    return !(a[10] | a[11] | a[12] | a[13] | a[14]) && a[15] <= 1;
+}
+
+std::optional<NetworkRoute> attached_route(std::span<const uint8_t> destination, uint32_t scope, bool network) {
+    if (network) return network_route(destination, scope);
+    if (!loopback_destination(destination) || scope > 1) return {};
+    NetworkRoute result; // 127/8 and ::1 through lo0 (attached_interfaces)
+    result.index = 1;
+    result.prefix_length = destination[1] == 2 ? 8 : 128;
+    result.local = result.direct = true;
+    result.source = result.gateway = default_address(destination[1]);
+    if (destination[1] == 2) result.source[4] = 127, result.source[7] = 1;
+    else result.source[23] = 1;
     return result;
 }
 
@@ -346,13 +571,17 @@ static std::vector<uint8_t> link_address(const NetworkInterface& iface) {
     std::copy(iface.hardware.begin(), iface.hardware.end(), link.begin()+8+iface.name.size());
     return link;
 }
+std::vector<uint8_t> interface_link_address(uint32_t index, bool network) {
+    for (const auto& i : attached_interfaces(network)) if (i.index == index) return link_address(i);
+    return {8, 18, 0, 0, 0, 0, 0, 0}; // ip_savecontrol makedummy
+}
 
 // xnu-10002.81.5 bsd/net/if.c ifconf: the loop requires strictly more
 // than sizeof(ifreq) bytes. Long sockaddrs are not rounded up for routing.
-std::vector<uint8_t> network_ifconf(size_t capacity) {
+std::vector<uint8_t> network_ifconf(size_t capacity, bool network) {
     std::vector<uint8_t> out;
     if (capacity <= 32) return out;
-    for (const auto& iface : network_interfaces()) {
+    for (const auto& iface : attached_interfaces(network)) {
         auto append = [&](const std::vector<uint8_t>& sa) {
             const size_t bytes = 16 + std::max<size_t>(16, sa.size()); // IFNAMSIZ + sockaddr
             const size_t at = out.size();
@@ -377,9 +606,9 @@ std::vector<uint8_t> network_ifconf(size_t capacity) {
     return out;
 }
 
-std::vector<uint8_t> network_interface_list(int family, uint32_t index, bool extended) {
+std::vector<uint8_t> network_interface_list(int family, uint32_t index, bool extended, bool network) {
     std::vector<uint8_t> out;
-    for (const auto& iface : network_interfaces()) {
+    for (const auto& iface : attached_interfaces(network)) {
         if (index && index != iface.index) continue;
         // xnu bsd/net/if.h if_msghdr(112), if_msghdr2(160); if_var.h
         // if_data/if_data64 are packed at 4 bytes, with 32-bit timeval fields.
@@ -419,19 +648,19 @@ std::vector<uint8_t> network_interface_list(int family, uint32_t index, bool ext
     return out;
 }
 
-std::vector<uint8_t> network_interface_details(uint32_t index) {
+std::vector<uint8_t> network_interface_details(uint32_t index, bool network) {
     // necp.h necp_interface_details: IFXNAMSIZ=24, two 21-byte signatures,
     // padding to 4, netmask/broadcast, three offload words and two radio bytes.
     std::vector<uint8_t> out(116);
-    for (const auto& iface : network_interfaces()) if (iface.index == index) {
+    for (const auto& iface : attached_interfaces(network)) if (iface.index == index) {
         std::memcpy(out.data(), iface.name.data(), std::min<size_t>(23, iface.name.size()));
         put<uint32_t>(out, 24, index); put<uint32_t>(out, 28, iface.generation);
         put<uint32_t>(out, 32, iface.functional_type); put<uint32_t>(out, 44, iface.mtu);
         uint32_t flags = (iface.flags & 0x8000 ? 0x200 : 0);
         // The dnssd_ipc service uses the host's configured DNS resolver.
         if (iface.has_dns) flags |= 0x0400;
-        if (network_route(default_address(2), index)) flags |= 0x1000;
-        if (network_route(default_address(30), index)) flags |= 0x2000;
+        if (network && network_route(default_address(2), index)) flags |= 0x1000;
+        if (network && network_route(default_address(30), index)) flags |= 0x2000;
         for (const auto& addr : iface.addresses) if (addr.bytes[1] == 2) {
             auto mask = netmask(addr); std::memcpy(out.data()+92, mask.data()+4, 4); flags |= 0x80;
             if (iface.flags & 2) {
@@ -442,6 +671,45 @@ std::vector<uint8_t> network_interface_details(uint32_t index) {
         put<uint32_t>(out, 40, flags); break;
     }
     return out; // XNU copy_interface returns a zeroed struct for an unknown nonzero index.
+}
+
+static std::optional<bool> metered(DWORD cost) {
+    if (cost == NLM_CONNECTION_COST_UNKNOWN) return {};
+    return (cost & (NLM_CONNECTION_COST_FIXED | NLM_CONNECTION_COST_VARIABLE | NLM_CONNECTION_COST_ROAMING)) != 0;
+}
+
+std::optional<bool> network_interface_expensive(const NetworkInterface& iface) {
+    // Loopback doesn't use a network connection. For physical interfaces
+    // ask about the named adapter, which needn't be the default route.
+    if (iface.flags & 8) return false;
+    NET_LUID luid{};
+    GUID adapter{};
+    if (ConvertInterfaceIndexToLuid(iface.index, &luid) || ConvertInterfaceLuidToGuid(&luid, &adapter)) return {};
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    INetworkListManager* manager = nullptr;
+    std::optional<bool> result;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&manager)))) {
+        IEnumNetworkConnections* connections = nullptr;
+        if (SUCCEEDED(manager->GetNetworkConnections(&connections))) {
+            INetworkConnection* connection = nullptr;
+            ULONG fetched = 0;
+            while (!result && connections->Next(1, &connection, &fetched) == S_OK) {
+                GUID id{};
+                INetworkConnectionCost* policy = nullptr;
+                if (SUCCEEDED(connection->GetAdapterId(&id)) && IsEqualGUID(id, adapter) &&
+                    SUCCEEDED(connection->QueryInterface(IID_PPV_ARGS(&policy)))) {
+                    DWORD cost = 0;
+                    if (SUCCEEDED(policy->GetCost(&cost))) result = metered(cost);
+                    policy->Release();
+                }
+                connection->Release();
+            }
+            connections->Release();
+        }
+        manager->Release();
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return result;
 }
 
 std::optional<bool> network_is_expensive(std::span<const uint8_t> destination) {
@@ -459,8 +727,7 @@ std::optional<bool> network_is_expensive(std::span<const uint8_t> destination) {
         }
         DWORD cost = 0;
         hr = manager->GetCost(&cost, valid ? &target : nullptr);
-        if (SUCCEEDED(hr) && cost != NLM_CONNECTION_COST_UNKNOWN)
-            result = (cost & (NLM_CONNECTION_COST_FIXED | NLM_CONNECTION_COST_VARIABLE | NLM_CONNECTION_COST_ROAMING)) != 0;
+        if (SUCCEEDED(hr)) result = metered(cost);
         manager->Release();
     }
     if (SUCCEEDED(initialized)) CoUninitialize();

@@ -13,7 +13,8 @@ namespace ipa {
 // window would miss it. This listener never shows or activates its window.
 class HostCalendarListener {
 public:
-    explicit HostCalendarListener(std::function<void(bool)> changed) : changed_(std::move(changed)) {
+    HostCalendarListener(std::function<void(bool)> changed, std::function<void()> power_changed)
+        : changed_(std::move(changed)), power_changed_(std::move(power_changed)) {
         std::promise<HWND> started;
         auto ready = started.get_future();
         thread_ = std::thread([this, started = std::move(started)]() mutable {
@@ -47,6 +48,10 @@ private:
     static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM value, LPARAM detail) {
         auto* self = reinterpret_cast<HostCalendarListener*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (self && message == WM_TIMECHANGE) self->changed_(true);
+        if (self && message == WM_POWERBROADCAST && value == PBT_APMPOWERSTATUSCHANGE) {
+            self->power_changed_();
+            return TRUE;
+        }
         if (self && message == WM_POWERBROADCAST && value == PBT_APMRESUMEAUTOMATIC) {
             self->changed_(false);
             return TRUE;
@@ -54,6 +59,7 @@ private:
         return DefWindowProcW(window, message, value, detail);
     }
     std::function<void(bool)> changed_;
+    std::function<void()> power_changed_;
     HWND window_ = nullptr;
     std::thread thread_;
 };
@@ -71,6 +77,11 @@ bool Kernel::ensure_calendar_listener() {
     if (!domain_->calendar_listener) {
         auto listener = std::make_shared<HostCalendarListener>([domain = domain_.get()](bool clock_set) {
             send_calendar_notifications(*domain, clock_set);
+        }, [domain = domain_.get()] {
+            // What powerd posts and IOPSNotificationCreateRunLoopSource and UIDevice listen to, IOPowerSources.h.
+            for (const char* name : {"com.apple.system.powersources.percent", "com.apple.system.powersources.timeremaining",
+                                     "com.apple.system.powersources.source", "com.apple.system.powersources"})
+                post_notification(*domain, name);
         });
         if (!listener->available()) return false;
         domain_->calendar_listener = std::move(listener);
@@ -109,7 +120,7 @@ void Kernel::send_calendar_notifications(IpcDomain& domain, bool clock_set) {
             message.bytes.resize(sizeof(header));
             std::memcpy(message.bytes.data(), header, sizeof(header));
             queue_message(*port, std::move(message));
-            if (auto* owner = port->receiver; owner && !owner->process_.exiting && !owner->notify_event_queues())
+            if (auto* owner = port->receiver; owner && !owner->process_.exiting && !owner->notify_event_queues(EventSource::Mach))
                 owner->process_.record_fault(Fault{"host calendar notification could not schedule receiver"});
         }
         requests.clear();

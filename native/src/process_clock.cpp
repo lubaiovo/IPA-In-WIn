@@ -45,16 +45,16 @@ ProcessClock::Execution::~Execution() {
     CloseHandle(handle_);
 }
 
-std::optional<uint64_t> ProcessClock::microseconds() {
+std::optional<uint64_t> ProcessClock::microseconds(bool user_only) {
     // xnu-10002.81.5 bsd/kern/kern_resource.c::calcru adds terminated and
     // live thread times. 21D61 libc clock() sums both modes in microseconds.
     std::lock_guard lock(mutex_);
     if (!available_) return {};
-    uint64_t total = finished_.user + finished_.system;
+    uint64_t total = finished_.user + (user_only ? 0 : finished_.system);
     for (const auto& [handle, start] : active_) {
         auto now = cpu_ticks(handle);
         if (!now || now->user < start.user || now->system < start.system) return {};
-        total += (now->user - start.user) + (now->system - start.system);
+        total += (now->user - start.user) + (user_only ? 0 : now->system - start.system);
     }
     return total / 10;
 }
@@ -96,20 +96,30 @@ std::optional<ProcessClock::Snapshot> ProcessClock::snapshot() {
     // Windows SDK winternl.h: system process records followed by thread
     // records. Query only scheduling states of this task's real host threads.
     using Query = NTSTATUS(NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
-    auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+    static const auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
     if (!query) return {};
-    std::vector<uint8_t> bytes(65536);
+    // xnu-10002.81.5 osfmk/kern/bsd_kern.c fill_taskprocinfo counts
+    // runnable threads anew on every request. Keep only the workspace:
+    // a 64 KiB probe otherwise repeats a failed system-wide query each
+    // time. Allow some growth between queries, parse only fresh bytes.
+    auto& bytes = scheduling_buffer_;
+    if (bytes.empty()) bytes.resize(65536);
     ULONG required = 0;
     for (;;) {
         auto status = query(SystemProcessInformation, bytes.data(), ULONG(bytes.size()), &required);
-        if (status == NTSTATUS(0xc0000004u)) { bytes.resize(std::max<size_t>(required, bytes.size() * 2)); continue; }
-        if (status < 0) return {};
+        if (status == NTSTATUS(0xc0000004u)) {
+            const size_t size = std::max<size_t>(size_t(required) + 65536, bytes.size() * 2);
+            if (size > UINT32_MAX) return {};
+            bytes.resize(size);
+            continue;
+        }
+        if (status < 0 || required > bytes.size()) return {};
         break;
     }
-    for (size_t at = 0; at + sizeof(SYSTEM_PROCESS_INFORMATION) <= bytes.size();) {
+    for (size_t at = 0; at + sizeof(SYSTEM_PROCESS_INFORMATION) <= required;) {
         auto* process = reinterpret_cast<const SYSTEM_PROCESS_INFORMATION*>(bytes.data() + at);
         if (ULONG_PTR(process->UniqueProcessId) == GetCurrentProcessId()) {
-            if (process->NumberOfThreads > (bytes.size() - at - sizeof(*process)) / sizeof(SYSTEM_THREAD_INFORMATION)) return {};
+            if (process->NumberOfThreads > (required - at - sizeof(*process)) / sizeof(SYSTEM_THREAD_INFORMATION)) return {};
             auto* threads = reinterpret_cast<const SYSTEM_THREAD_INFORMATION*>(process + 1);
             for (ULONG i = 0; i < process->NumberOfThreads; ++i) {
                 if (!ids.contains(ULONG_PTR(threads[i].ClientId.UniqueThread))) continue;
@@ -120,7 +130,7 @@ std::optional<ProcessClock::Snapshot> ProcessClock::snapshot() {
             }
             return result;
         }
-        if (!process->NextEntryOffset || process->NextEntryOffset > bytes.size() - at) break;
+        if (!process->NextEntryOffset || process->NextEntryOffset > required - at) break;
         at += process->NextEntryOffset;
     }
     return {};

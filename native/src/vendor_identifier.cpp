@@ -1,7 +1,7 @@
 #include "vendor_identifier.h"
 #include <windows.h>
 #include <bcrypt.h>
-#include <winsqlite/winsqlite3.h>
+#include "state_database.h"
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -15,10 +15,8 @@ std::array<uint8_t, 16> vendor_identifier(const std::filesystem::path& state, co
     // Apple UIDevice.identifierForVendor, non-App-Store installation (iOS 7+).
     const auto vendor = bundle.substr(0, bundle.rfind('.'));
     std::filesystem::create_directories(state);
-    const auto file = (state / "vendor-identifiers.sqlite3").u8string();
     sqlite3* raw = nullptr;
-    int status = sqlite3_open_v2(reinterpret_cast<const char*>(file.c_str()), &raw,
-                                 SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+    int status = open_state_database(state / "vendor-identifiers.sqlite3", &raw);
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
     auto check = [&](int code) {
         if (code != SQLITE_OK) throw std::runtime_error(raw ? sqlite3_errmsg(raw) : "cannot open device state");

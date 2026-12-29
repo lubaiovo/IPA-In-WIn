@@ -114,7 +114,12 @@ std::vector<MetalLibraryFunction> read_metal_library(uint64_t length, const Meta
                 f.name.assign(reinterpret_cast<const char*>(bytes(data, size)), size);
                 while (!f.name.empty() && !f.name.back()) f.name.pop_back();
             } else if (!std::memcmp(tag, "TYPE", 4) && size) {
-                f.type = *bytes(data, 1) + 1u;
+                // 21D61 Metal getFunctionAtOffset (0x1879b4568, table
+                // 0x187b24e78). Code 3 is excluded by mask 0x1f7.
+                static constexpr uint8_t types[] = {1, 2, 3, 0, 5, 4, 6, 7, 8};
+                const auto code_type = *bytes(data, 1);
+                if (code_type >= sizeof types || !types[code_type]) fail("function type");
+                f.type = types[code_type];
                 typed = true;
             } else if (!std::memcmp(tag, "HASH", 4) && size == 32) {
                 std::memcpy(f.hash, bytes(data, 32), 32);

@@ -1,4 +1,6 @@
 #include "exec.h"
+#include "precompile_app.h"
+#include "startup_file.h"
 #include "guest_process.h"
 #include "macho.h"
 #include <algorithm>
@@ -7,7 +9,9 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <random>
+#include <span>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -17,6 +21,30 @@
 
 namespace ipa {
 namespace {
+// The bootstrap is parsed from the complete file with the same slice
+// selection for every task. Reuse a successful verification only for
+// byte-identical input under the same policy, never by path or timestamp.
+std::optional<VerifiedCode> verify_bootstrap(const macho::Image& image, const std::vector<uint8_t>& bytes,
+                                             SignaturePolicy policy, std::string& error) {
+    struct Checked {
+        SignaturePolicy policy;
+        std::vector<uint8_t> bytes;
+        VerifiedCode signature;
+    };
+    static std::mutex mutex;
+    static std::optional<Checked> first;
+    {
+        std::lock_guard lock(mutex);
+        if (first && first->policy == policy && first->bytes == bytes) return first->signature;
+    }
+    auto signature = verify_image_signature(image, error, policy);
+    if (signature) {
+        std::lock_guard lock(mutex);
+        if (!first) first.emplace(policy, bytes, *signature);
+    }
+    return signature;
+}
+
 std::optional<std::array<uint8_t, 16>> cache_dyld_uuid(const DyldCache& cache) {
     // uuid_command is defined by xnu EXTERNAL_HEADERS/mach-o/loader.h.
     // Only read mapped load commands: in-cache LINKEDIT file offsets differ
@@ -45,7 +73,8 @@ std::optional<std::array<uint8_t, 16>> cache_dyld_uuid(const DyldCache& cache) {
     return {};
 }
 
-bool map_image(Process& p, const macho::Image& image, uint64_t slide, const std::string& name, const std::string& path, std::string& error) {
+bool map_image(Process& p, const macho::Image& image, uint64_t slide, const std::string& name, const std::string& path,
+               std::string& error, const std::shared_ptr<const uint8_t>& file_owner = {}) {
     // xnu-10002.81.5 bsd/kern/mach_loader.c load_segment(): map only the
     // executable's file segments and zero-fill. dyld owns all fixups/imports.
     std::map<uint64_t, int> pages, max_pages;
@@ -62,25 +91,35 @@ bool map_image(Process& p, const macho::Image& image, uint64_t slide, const std:
             max_pages[a] |= int(s.maxprot & 7);
         }
     }
-    struct Run { uint64_t start, size; int prot, maximum; };
+    struct Run { uint64_t start, size; int prot, maximum; bool paged = false; };
     std::vector<Run> runs; // one mapping for every segment, not for every page
     for (const auto& [a, prot] : pages) {
         if (!runs.empty() && runs.back().start + runs.back().size == a && runs.back().prot == prot && runs.back().maximum == max_pages[a])
             runs.back().size += GuestMemory::kPage;
         else runs.push_back({a, GuestMemory::kPage, prot, max_pages[a]});
     }
+    // vm_fault pages a segment in from the vnode on first access. Bytes that stay mapped (a bundle member) are copied a
+    // page at a time then, for a large segment that is a mapping of its own. An App has hundreds of MiB of code.
+    for (auto& run : runs)
+        for (const auto& s : image.segments)
+            if (const uint64_t at = s.vmaddr + slide, from = image.slice_off + s.fileoff;
+                file_owner && !run.paged && s.filesize >= (uint64_t{1} << 20) && run.start == at && run.size == GuestMemory::page_ceil(s.vmsize))
+                run.paged = p.mem.map_file_copy(at, run.size, run.prot, "exec:" + path, run.maximum, file_owner, from, from + s.filesize);
     for (const auto& run : runs) {
+        if (run.paged) continue;
         if (!p.mem.map(run.start, run.size, kProtRead | kProtWrite, "exec:" + path, false, run.maximum)) {
             error = "exec segment overlaps an existing mapping"; return false;
         }
     }
     for (const auto& s : image.segments) {
+        const uint64_t at = s.vmaddr + slide;
+        if (std::any_of(runs.begin(), runs.end(), [&](const Run& run) { return run.paged && run.start == at; })) continue;
         if (s.filesize && !p.mem.write(s.vmaddr + slide, image.file.data() + image.slice_off + s.fileoff, size_t(s.filesize))) {
             error = "cannot copy exec segment"; return false;
         }
     }
     for (const auto& run : runs) {
-        if (!p.mem.protect(run.start, run.size, run.prot)) { error = "cannot protect exec segment"; return false; }
+        if (!run.paged && !p.mem.protect(run.start, run.size, run.prot)) { error = "cannot protect exec segment"; return false; }
     }
     for (const auto& s : image.segments) {
         if (s.vmsize && (s.filesize || s.initprot))
@@ -88,6 +127,35 @@ bool map_image(Process& p, const macho::Image& image, uint64_t slide, const std:
     }
     return true;
 }
+}
+
+bool map_install_library(Process& p, Cpu& cpu, const macho::Image& image, const std::string& name,
+                         uint64_t& slide, std::string& error) {
+    // dyld-1122.1.2 MachOFile::analyzeSegmentsLayout and Loader::mapSegments.
+    // Reserve with the same flags and VM allocator as dyld. In this private
+    // VM there are no other threads between reservation and replacement.
+    const auto base = image.preferred_base();
+    uint64_t high = base;
+    for (const auto& seg : image.segments) {
+        if (seg.name == "__PAGEZERO" && !seg.initprot && !seg.filesize) continue;
+        if (seg.vmaddr < base || seg.vmaddr >= GuestMemory::kAddressLimit ||
+            seg.vmsize > GuestMemory::kAddressLimit - seg.vmaddr) return false;
+        high = std::max(high, seg.vmaddr + seg.vmsize);
+    }
+    uint64_t address = 0;
+    const auto bytes = GuestMemory::page_ceil(high - base);
+    if (!bytes || !p.kernel.reserve_image(cpu, address, bytes)) return false;
+    if (!p.mem.unmap(address, bytes)) return false;
+    if (address < base) {
+        error = "negative install slide";
+        return false;
+    }
+    slide = address - base;
+    if (map_image(p, image, slide, name, name, error)) return true;
+    // The span was free and no other thread can have claimed any part
+    // of it. Undo even a partially mapped library before predicting more.
+    p.mem.unmap(address, bytes);
+    return false;
 }
 
 bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std::string& bootstrap,
@@ -101,7 +169,9 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
     t.tpidrro_el0 = 0;
     std::string name;
     std::vector<std::string> system_services; // a host of system daemons names them in its Info.plist
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> launch_services;
     std::optional<std::vector<uint8_t>> bytes;
+    std::span<const uint8_t> mapped; // a bundle member, read in place
     std::string system_vnode;
     if (input.guest_path.empty()) {
         p.bundle = Bundle::open(path, error, p.opts.host_cache.empty() ? p.opts.host_cache : p.opts.host_cache / "bundles");
@@ -111,6 +181,22 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
         PlistStringArrays arrays;
         const auto plist = read_info_plist(*info, &arrays);
         if (const auto it = arrays.find("IPAMachServices"); it != arrays.end()) system_services = it->second;
+        // The scene host stands in for containermanagerd (Containers.m) when there is an App whose device it can reach.
+        // While the LaunchServices database is built there is none, and lsd gets the original (kernel.cpp startable_daemon).
+        if (const auto it = arrays.find("IPAContainerServices"); it != arrays.end() && p.device)
+            system_services.insert(system_services.end(), it->second.begin(), it->second.end());
+        // The scene host answers lsd's clients from the LaunchServices database of this firmware (LaunchServices.m).
+        // Its names are declared only when there is one: a client would wait for ever on a name nobody checks in.
+        if (const auto it = arrays.find("IPALaunchServices"); it != arrays.end() && !input.launch_services.empty()) {
+            for (const char* file : kLaunchServicesFiles) {
+                std::ifstream in(input.launch_services / file, std::ios::binary);
+                auto content = read_startup_file(in);
+                if (!in.bad() && !content.empty()) launch_services.emplace_back(file, std::move(content));
+            }
+            if (launch_services.size() == std::size(kLaunchServicesFiles))
+                system_services.insert(system_services.end(), it->second.begin(), it->second.end());
+            else launch_services.clear();
+        }
         if (auto id = plist.find("CFBundleIdentifier"); id != plist.end()) p.bundle_identifier = id->second;
         const auto exe = plist.find("CFBundleExecutable");
         if (exe == plist.end()) { error = "bundle has no CFBundleExecutable"; return false; }
@@ -120,11 +206,19 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
             const auto it = plist.find(key);
             if (it != plist.end() && !it->second.empty()) { p.display_name = it->second; break; }
         }
-        bytes = p.bundle->read(name);
-        if (!bytes) { error = "cannot read bundle executable"; return false; }
+        if (const auto view = p.bundle->view(name); view && !view->empty()) mapped = *view;
+        else if (bytes = p.bundle->read(name); !bytes) { error = "cannot read bundle executable"; return false; }
         p.files.bundle_root = "/private/var/containers/Bundle/Application/00000000-0000-0000-0000-000000000000/" +
                               p.bundle->app_name;
         out.executable = p.files.bundle_root + "/" + name;
+        p.files.mount_bundle(p.bundle);
+        for (auto& [file, content] : launch_services) p.files.add_file(p.files.bundle_root + "/" + file, std::move(content));
+        if (!p.bundle_identifier.empty()) {
+            std::string version;
+            for (const char* key : {"CFBundleVersion", "CFBundleShortVersionString"})
+                if (const auto it = plist.find(key); it != plist.end()) version += it->second + "\n";
+            p.files.add_bundle_container_metadata(p.bundle_identifier, version);
+        }
     } else {
         out.executable = input.guest_path;
         name = out.executable.substr(out.executable.rfind('/') + 1);
@@ -138,7 +232,7 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
         } else {
             std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
             if (!file) { error = "cannot open standalone executable: " + path; return false; }
-            bytes.emplace(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+            bytes = read_startup_file(file);
             if (file.bad()) { error = "cannot read standalone executable: " + path; return false; }
         }
     }
@@ -182,7 +276,7 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
         }
         environment.emplace_back(std::string(prefix) + inserted);
     }
-    auto parsed = macho::parse(*bytes, true);
+    auto parsed = macho::parse(bytes ? std::span<const uint8_t>(*bytes) : mapped, true);
     if (!parsed.image) { error = parsed.error; return false; }
     const auto& image = *parsed.image;
     if (image.filetype != macho::MH_EXECUTE || image.encrypted) {
@@ -200,8 +294,8 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
         if (!p.executable_signature) { error = name + ": " + error; return false; }
         report_signature_pages(name, *p.executable_signature);
         // mach_loader.c validates the initial pages; kern_cs.c cs_invalid_page
-        // clears CS_VALID when an invalid page is admitted. This runner eagerly
-        // copies the image segments at exec, instead of demand-paging them.
+        // clears CS_VALID when an invalid page is admitted. This runner checks
+        // every page here, including those of segments paged in later.
         p.invalid_code_pages = !p.executable_signature->mismatches.empty();
         // mach_loader.c parse_machfile validates the Mach header and load
         // commands. kern_exec.c exec_mach_imgact inherits csflags only when
@@ -228,24 +322,45 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
     // xnu-10002.81.5 kern_exec.c::proc_apply_jit_and_vm_policies,
     // tests/jumbo_va_spaces_28530648.entitlements and vm_map.c::vm_map_set_jumbo.
     // 21D61 MAP_JIT policy requires dynamic-codesigning (also in XNU tests).
-    // Only use grants from a verified platform trust cache. A self-signed
+    // Any developer can have the two VM entitlements: they need no platform
+    // trust. increased-memory-limit counts where the device tree has
+    // /defaults entitled_max_task_pmem (kern_memorystatus.c:7890), as D84AP does.
+    if (p.executable_signature) {
+        const auto granted = [&](const char* name) {
+            return signed_boolean_entitlement(*p.executable_signature, name).value_or(false);
+        };
+        p.increased_memory_limit = granted("com.apple.developer.kernel.increased-memory-limit");
+        p.jumbo_map = p.increased_memory_limit || granted("com.apple.developer.kernel.extended-virtual-addressing");
+    }
+    // Only use JIT grants from a verified platform trust cache. A self-signed
     // entitlement dictionary alone carries no platform authorization.
     if (p.executable_signature && (p.static_trust == true || p.cryptex_trust == true)) {
         const auto dynamic = signed_boolean_entitlement(*p.executable_signature, "dynamic-codesigning");
-        const auto extended = signed_boolean_entitlement(*p.executable_signature,
-                                                         "com.apple.developer.kernel.extended-virtual-addressing");
-        if (!dynamic || !extended) { error = name + ": cannot decode signed VM entitlements"; return false; }
+        if (!dynamic) { error = name + ": cannot decode signed VM entitlements"; return false; }
         p.jit_entitled = *dynamic;
-        p.jumbo_map = *dynamic || *extended;
+        p.jumbo_map |= *dynamic;
     }
     p.files.executable_path = out.executable;
-    if (!map_image(p, image, 0, name, out.executable, error)) return false;
+    if (!map_image(p, image, 0, name, out.executable, error,
+                   bytes ? nullptr : std::shared_ptr<const uint8_t>(p.bundle, mapped.data()))) return false;
+    // Use the slice identity already obtained above. Never reread all of
+    // __TEXT on the launch thread to build a speculative profile.
+    if (p.foreground_application && p.bundle && !p.opts.host_cache.empty() && p.executable_signature &&
+        p.executable_signature->mismatches.empty()) {
+        for (const auto& s : image.segments)
+            if ((s.initprot & (kProtWrite | kProtExec)) == kProtExec && s.filesize)
+                p.translations.track_image(out.header + (s.vmaddr - image.preferred_base()), s.filesize,
+                                           p.executable_signature->history_id, s.fileoff);
+    }
     // xnu-10002.81.5 mach_loader.c load_code_signature: the verified blob
     // belongs to this executable vnode and slice for later pager range checks.
     // The vnode takes the file's bytes (hundreds of MiB for large Apps): the
     // segments are already copied, and `image` is not read from them after this.
+    // A bundle member stays mapped: the vnode and deferred segments read it.
     const uint64_t slice_offset = image.slice_off;
-    if (system_vnode.empty()) {
+    if (system_vnode.empty() && !bytes) {
+        p.files.add_mapped_file(out.executable, mapped, p.executable_signature ? &*p.executable_signature : nullptr, slice_offset);
+    } else if (system_vnode.empty()) {
         p.files.add_file(out.executable, std::move(*bytes), p.executable_signature ? &*p.executable_signature : nullptr, slice_offset);
     } else if (p.executable_signature) {
         p.files.record_system_signature(system_vnode,*p.executable_signature,slice_offset);
@@ -262,7 +377,7 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
     if (!bootstrap.empty()) {
         std::ifstream dyld_file(std::filesystem::u8path(bootstrap), std::ios::binary);
         if (!dyld_file) { error = "missing on-disk /usr/lib/dyld: " + bootstrap; return false; }
-        std::vector<uint8_t> dyld_bytes((std::istreambuf_iterator<char>(dyld_file)), {});
+        auto dyld_bytes = read_startup_file(dyld_file);
         auto dyld = macho::parse(dyld_bytes, true);
         if (!dyld.image) { error = "dyld bootstrap: " + dyld.error; return false; }
         const auto& d = *dyld.image;
@@ -277,7 +392,7 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
             error = "dyld bootstrap UUID does not match /usr/lib/dyld in the shared cache";
             return false;
         }
-        const auto signature = verify_image_signature(d, error, p.opts.signature_policy);
+        const auto signature = verify_bootstrap(d, dyld_bytes, p.opts.signature_policy, error);
         if (!signature) { error = "on-disk dyld: " + error; return false; }
         report_signature_pages("/usr/lib/dyld", *signature);
         if (!signature->mismatches.empty()) p.invalid_code_pages = true;
@@ -371,8 +486,35 @@ bool prepare_exec(Process& p, GuestThread& t, const std::string& path, const std
     for (const auto& arg : args) argv.push_back(append(arg));
     for (const auto& variable : env) envv.push_back(append(variable));
     align_strings();
-    const std::vector<uint64_t> apple{path_offset, append(stack), append(port), append(munging),
-        append(guard), append(malloc_entropy), append("arm64e_abi=os")};
+    std::vector<uint64_t> apple{path_offset, append(stack), append(port)};
+    // kern_exec.c exec_add_apple_strings: with a code signature of the slice (ubc_cs_getcdhash, as CS_OPS_CDHASH)
+    // executable_cdhash, and executable_boothash, the first 20 bytes of SHA-256 over the salt of the boot, the
+    // string of the boot session with its NUL (uuid_string_t) and the cdhash. dyld compares the first with the
+    // launch closures of the shared cache, which it uses for a program of the system only when they agree, and
+    // binds the closure that it saves for an App to the second (dyld-1122.1.2 DyldRuntimeState.cpp
+    // initializeClosureMode, buildBootToken). An App that starts with DYLD_INSERT_LIBRARIES, as every App with the
+    // shim does, gets no closure at all (PathOverrides::dontUsePrebuiltForApp).
+    if (p.executable_signature && p.executable_signature->end_offset) {
+        const auto& cdhash = p.executable_signature->cdhash;
+        const auto session = boot_session(p.kernel.domain(), error);
+        if (!error.empty()) return false;
+        constexpr char digits[] = "0123456789abcdef";
+        const auto hex = [&](std::string text, std::span<const uint8_t> bytes) {
+            for (const auto byte : bytes) { text += digits[byte >> 4]; text += digits[byte & 15]; }
+            return text;
+        };
+        std::vector<uint8_t> salted(sizeof session.salt + session.uuid.size() + cdhash.size());
+        std::memcpy(salted.data(), &session.salt, sizeof session.salt);
+        std::memcpy(salted.data() + sizeof session.salt, session.uuid.data(), session.uuid.size());
+        std::memcpy(salted.data() + sizeof session.salt + session.uuid.size(), cdhash.data(), cdhash.size());
+        const auto digest = sha256(salted);
+        apple.push_back(append(hex("executable_cdhash=", cdhash)));
+        apple.push_back(append(hex("executable_boothash=", std::span(digest).first(cdhash.size()))));
+    }
+    // kern_exec.c NANO_ENGAGE_KEY. A bundle is an App, or the scene host in place of SpringBoard, a job of the type App too.
+    if (input.nano_allocator || p.bundle) apple.push_back(append("MallocNanoZone=1"));
+    for (const auto& each : {std::string(munging), std::string(guard), std::string(malloc_entropy), std::string("arm64e_abi=os")})
+        apple.push_back(append(each));
     align_strings();
 
     const uint64_t stack_top = t.stack_low + t.stack_size - 16;

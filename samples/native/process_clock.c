@@ -13,7 +13,11 @@ static uint64_t self_ns(void) {
     // A just-started worker can have zero accounted CPU time.
     return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
 }
+static int refused;
 static void* burn_cpu(void* unused) {
+    // Libc takes a count of 0 from the kernel for a failure: JavaScriptCore stops an App for it.
+    struct timespec first;
+    refused = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &first);
     uint64_t start = self_ns();
     worker_start = clock();
     volatile unsigned value = 1;
@@ -34,6 +38,7 @@ int main(void) {
     pthread_t worker;
     if (pthread_create(&worker, NULL, burn_cpu, NULL) || pthread_join(worker, NULL)) return 3;
     clock_t joined = clock();
+    if (refused) return 5;
     uint64_t main_end = self_ns();
     printf("thread_cpu_ns=%llu waiting_thread_ns=%llu\n", worker_ns, main_end - main_start);
     if (main_end == UINT64_MAX || main_end < main_start || !worker_ns || main_end - main_start >= worker_ns) return 4;

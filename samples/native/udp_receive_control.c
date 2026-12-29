@@ -40,10 +40,14 @@ static int ipv4(void) {
     if (getsockopt(in, IPPROTO_IP, IP_RECVTTL, &value, &length) || value != 1) return 3;
     unsigned char control[64];
     int flags = 0;
-    for (int round = 0; round < 2; ++round) {
+    // copyout_control enters the next cmsghdr only if len > 0. Cutting
+    // *inside* a record sets MSG_CTRUNC, ending exactly between them does not.
+    const socklen_t rooms[] = {sizeof control, CMSG_SPACE(1), CMSG_SPACE(1) + 1};
+    for (int round = 0; round < 3; ++round) {
         if (sendto(out, "ping", 4, 0, (struct sockaddr *)&address, size) != 4) return 4;
-        // The second datagram leaves room for the TTL record only.
-        const int got = receive(in, control, round ? CMSG_SPACE(1) : sizeof control, &flags);
+        memset(control, 0xcc, sizeof control);
+        const int got = receive(in, control, rooms[round], &flags);
+        if (got < 0 || got >= (int)sizeof control || control[got] != 0xcc) return 9;
         struct msghdr message = {.msg_control = control, .msg_controllen = (socklen_t)got};
         struct cmsghdr *first = CMSG_FIRSTHDR(&message);
         if (!first || first->cmsg_level != IPPROTO_IP || first->cmsg_type != IP_RECVTTL ||
@@ -51,7 +55,7 @@ static int ipv4(void) {
         struct cmsghdr *second = CMSG_NXTHDR(&message, first);
         if (!round && (got != 2 * (int)CMSG_SPACE(1) || !second || second->cmsg_type != IP_RECVTOS ||
                        second->cmsg_len != CMSG_LEN(1) || (flags & MSG_CTRUNC))) return 6;
-        if (round && (got != (int)CMSG_SPACE(1) || !(flags & MSG_CTRUNC))) return 7;
+        if (round && (got != rooms[round] || !!(flags & MSG_CTRUNC) != (round == 2))) return 7;
     }
     close(in);
     close(out);

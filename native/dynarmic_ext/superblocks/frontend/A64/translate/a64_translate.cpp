@@ -55,6 +55,18 @@ static bool TryInlineLeaf(TranslatorVisitor& visitor, u32 instruction, const Mem
     return true;
 }
 
+// Look for a guarded CAS followed by CMP and a retry branch. This is only
+// a layout hint: the translator still fetches and decodes every instruction
+// it uses. Don't look beyond the current executable page or through calls.
+static std::optional<u64> FindGuardedCAS(u64 pc, const MemoryReadCodeFuncType& read_code) {
+    for (u64 offset = 4; offset <= 64 && ((pc + offset) >> 12) == (pc >> 12); offset += 4) {
+        const auto word = read_code(pc + offset);
+        if (!word || (*word & 0x7c000000) == 0x14000000 || (*word & 0xfe000000) == 0xd6000000) break;
+        if ((*word & 0xbfa07c00) == 0x88a07c00) return pc + offset + 8; // CAS{A}{L} W/X
+    }
+    return std::nullopt;
+}
+
 IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options) {
     const bool single_step = descriptor.SingleStepping();
 
@@ -66,7 +78,22 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
     do {
         const u64 pc = visitor.ir.current_location->PC();
 
-        if (const auto instruction = memory_read_code(pc)) {
+        if (auto instruction = memory_read_code(pc)) {
+            // Keep a successful equality guard in this block so that copy
+            // propagation can prove the exit unreachable. A failed check
+            // still executes the original BRK in its own block.
+            if (*instruction == 0x54000040 && !single_step && options.inlined_leaf &&
+                visitor.options.side_exits > 1 && ((pc + 8) >> 12) == (pc >> 12)) { // B.EQ +8
+                const auto next = memory_read_code(pc + 4);
+                if (next && (*next & 0xffe0001f) == 0xd4200000) {
+                    *instruction = 0x54000021; // B.NE +4
+                    visitor.next_location = visitor.ir.current_location->AdvancePC(8);
+                }
+            }
+            if (block.CycleCount() < 4 && (*instruction & 0xff800010) == 0x54800000 && // backwards B.cond
+                !single_step && options.inlined_leaf && visitor.options.side_exits == options.side_exits) {
+                visitor.cas_retry_pc = FindGuardedCAS(pc, memory_read_code);
+            }
             if (!single_step && TryInlineLeaf(visitor, *instruction, memory_read_code, should_continue)) {
                 // Continue at the architectural link address after the leaf.
             } else if (auto decoder = Decode<TranslatorVisitor>(*instruction)) {
@@ -89,9 +116,11 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
             visitor.next_location.reset();
         }
         block.CycleCount()++;
-    } while (should_continue && !single_step);
+    } while (should_continue && !single_step && block.CycleCount() < options.instructions);
 
-    if (single_step && should_continue) {
+    // Straight-line code has no branch to enforce the translation limit.
+    // Split it before it can exhaust the host space committed for one block.
+    if (should_continue && !block.HasTerminal()) {
         visitor.ir.SetTerm(IR::Term::LinkBlock{*visitor.ir.current_location});
     }
 

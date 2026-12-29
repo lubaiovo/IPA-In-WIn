@@ -1,14 +1,15 @@
 #include "kernel.h"
 #include "cpu.h"
 #include "guest_process.h"
+#include <bit>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <random>
 
 // xnu-10002.81.5 bsd/kern/kern_sig.c postsig_locked and bsd/dev/arm/unix_signal.c
-// sendsig/sigreturn, for signals that a thread raises on itself: kill, raise,
-// pthread_kill and SIGPIPE, and the BSD fallback for synchronous data aborts.
+// sendsig/sigreturn, for process- and thread-directed signals
+// and the BSD fallback for synchronous data aborts.
 namespace ipa {
 namespace {
 struct Frame {
@@ -35,6 +36,7 @@ struct Frame {
 static_assert(sizeof(Frame::info) == 104 && sizeof(Frame::user) == 56 && sizeof(Frame::machine) == 816 && sizeof(Frame) == 976);
 
 constexpr uint32_t kCannotMask = 1u << (9 - 1) | 1u << (17 - 1);
+constexpr uint32_t kStops = 1u << 17 | 1u << 18 | 1u << 21 | 1u << 22; // sigprop, indexed by signum
 // sys/signal.h SA_ONSTACK, SA_RESETHAND, SA_NODEFER, SA_SIGINFO
 constexpr int32_t kOnStack = 1, kReset = 4, kNoDefer = 0x10, kSigInfo = 0x40;
 
@@ -59,6 +61,8 @@ bool Kernel::memory_exception(Cpu& c, uint64_t address, uint32_t code, uint32_t 
     const unsigned signal = code == 1 ? 11 : 10;
     bool mach_handler = false;
     bool thread_handler = false;
+    SigAction action;
+    uint32_t restored = 0;
     {
         std::scoped_lock lock(mutex_, bsd_mutex);
         // kern/exception.c exception_triage_thread checks the thread before
@@ -69,8 +73,9 @@ bool Kernel::memory_exception(Cpu& c, uint64_t address, uint32_t code, uint32_t 
             thread_handler = action.port && action.port->active;
         }
         mach_handler = thread_handler || (exception_actions_[1].port && exception_actions_[1].port->active);
-        const auto& action = sigactions[signal];
+        action = sigactions[signal];
         if (!mach_handler && (action.handler <= 1 || (c.thread.sigmask & (1u << (signal - 1))))) return false;
+        if (!mach_handler) restored = prepare_signal_locked(c.thread, signal, action);
     }
     if (mach_handler) {
         std::fprintf(stderr, "[exec] EXC_BAD_ACCESS delivery to a Mach exception port is not implemented\n");
@@ -79,61 +84,201 @@ bool Kernel::memory_exception(Cpu& c, uint64_t address, uint32_t code, uint32_t 
         return false;
     }
     const MemoryException exception{address, syndrome};
-    return raise_signal(c, signal, &exception);
+    send_signal_frame(c, signal, action, restored, 0, 0, &exception);
+    return true;
+}
+
+void Kernel::interrupt_safe_wait(GuestThread& thread) {
+    // thread_act.c clear_wait_internal wins only if no message has already
+    // woken the receive. Peek in the target's space without rotating its set.
+    if (!thread.safe_abort_pending()) return;
+    uint32_t member = 0;
+    if (thread.receive_wait_name && !ready_receiver(thread.receive_wait_name, member))
+        thread.receive_wait_interrupted = true;
+    interrupt_ulocks();
+    cv_.notify_all();
+    thread.proc.files.interrupt_waits();
 }
 
 std::pair<unsigned, Kernel::HostSignal> Kernel::terminate_job() {
-    // XNU proc_info.c proc_terminate -> kern_memorystatus.c memorystatus_on_terminate.
-    // No suspended processes here. Serialize the test and P_DIRTY_TERMINATED
-    // with proc_set_dirty, not with launchd's snapshot of the job list.
+    // proc_info.c proc_terminate -> kern_memorystatus.c memorystatus_on_terminate.
+    // Serialize P_DIRTY_TERMINATED with proc_set_dirty and signal selection.
     std::scoped_lock lock(mutex_, bsd_mutex);
     activity_terminated = true;
     const unsigned signal = (activity_control & 1 /* PROC_DIRTY_TRACK */) && !activity_dirty ? 9 : 15;
-    // kern_sig.c psignal_internal from outside the task (launchd stopping a
-    // job): NOTE_SIGNAL is posted before p_sigignore is consulted, so an
-    // ignoring task's signal sources still fire. Delivery to a handler from
-    // another thread is left to the caller to refuse.
-    ++signal_posts_[signal];
-    if (!notify_event_queues() && !process_.exiting) return {signal, HostSignal::unscheduled};
-    const auto handler = sigactions[signal].handler;
-    if (signal_ignored(signal, handler)) return {signal, HostSignal::ignored};
-    return {signal, handler ? HostSignal::handler : HostSignal::terminates};
+    return {signal, post_signal_locked(signal, nullptr)};
 }
 
-bool Kernel::raise_signal(Cpu& c, unsigned signal, const MemoryException* exception) {
-    SigAction action;
+Kernel::HostSignal Kernel::post_signal_locked(unsigned signal, Cpu* sender, GuestThread* target, bool prefer_self) {
+    // kern_sig.c psignal_internal: PSIG_THREAD does not post a process knote.
+    // For process signals NOTE_SIGNAL precedes the p_sigignore test.
+    if (!target) {
+        ++signal_posts_[signal];
+        if (!notify_event_queues() && !process_.exiting) return HostSignal::unscheduled;
+    }
+    const auto handler = sigactions[signal].handler;
+    if (process_.exiting || signal_ignored(signal, handler)) return HostSignal::ignored;
+    if (signal == 9) return HostSignal::terminates;
+    const uint32_t bit = 1u << (signal - 1);
+    std::vector<std::shared_ptr<GuestThread>> threads;
+    if (!target) {
+        // get_signalthread: first eligible ordinary thread, then a worker.
+        // get_signalact falls back to the first live thread when all block.
+        auto eligible = [&](GuestThread& t) {
+            return !t.finished && !t.no_thread_signals && (!(t.sigmask & bit) || (t.sigwait_mask & bit));
+        };
+        if (prefer_self && sender && eligible(sender->thread)) target = &sender->thread;
+        if (!target) {
+            threads = process_.threads();
+            GuestThread* fallback = nullptr;
+            for (auto& t : threads) {
+                if (t->finished) continue;
+                if (!fallback) fallback = t.get();
+                if (!eligible(*t)) continue;
+                if (!t->workqueue_thread) { target = t.get(); break; }
+                if (!target) target = t.get();
+            }
+            if (!target) target = fallback;
+        }
+    }
+    if (!target) return HostSignal::unscheduled;
+    if (target->sigwait_mask & bit) {
+        target->sigwait_result = bit;
+        target->sigwait_mask = 0;
+        target->pending_signals &= ~bit;
+        cv_.notify_all();
+        return HostSignal::queued;
+    }
+    if (signal == 19 && handler <= 1) return HostSignal::ignored; // SIGCONT, no stopped process
+    const bool blocked = (target->sigmask & bit) != 0;
+    // kern_sig.c psignal_internal: an unblocked SIG_DFL with SA_KILL
+    // acts like SIGKILL. Commit the task's exit before the sender resumes.
+    if (!blocked && !handler && !(kStops >> signal & 1)) return HostSignal::terminates;
+    // One bit per ordinary signal. Keep sender identity with that bit until
+    // postsig, including while held. proc_terminate is issued by launchd.
+    target->signal_senders[signal] = sender
+        ? GuestThread::SignalSender{sender->proc.pid, sender->proc.audit_token[3]}
+        : GuestThread::SignalSender{1, 0};
+    target->pending_signals |= bit;
+    if (!(target->sigmask & bit)) {
+        if (sender && &sender->thread == target) sender->request_suspend();
+        else if (!target->abort_safely(true)) interrupt_safe_wait(*target);
+    }
+    return HostSignal::queued;
+}
+
+void Kernel::report_signal_end(Cpu& c, unsigned signal) {
+    if (!(0x1df8u >> signal & 1)) return; // xnu-10002.81.5 bsd/sys/signalvar.h sigprop: SA_CORE, 3 to 8 and 10 to 12
+    std::fprintf(stderr, "[exec] process %s (pid %u) ended with signal %u\n  lr=%s\nbacktrace:\n%s",
+                 c.proc.bundle_identifier.c_str(), c.proc.pid, signal, c.proc.describe(c.x(30)).c_str(), c.backtrace(c.pc()).c_str());
+    if (const auto said = c.proc.crash_messages(); !said.empty())
+        std::fprintf(stderr, "[exec] the system libraries said:\n%s", said.c_str());
+}
+
+void Kernel::raise_signal(Cpu& c, unsigned signal, bool prefer_self) {
+    HostSignal result;
     {
         std::scoped_lock lock(mutex_, bsd_mutex);
-        // psignal_internal posts NOTE_SIGNAL before checking p_sigignore.
-        ++signal_posts_[signal];
-        notify_event_queues(c);
-        action = sigactions[signal];
+        result = post_signal_locked(signal, &c, nullptr, prefer_self);
     }
-    const uint32_t bit = 1u << (signal - 1);
-    if (signal_ignored(signal, action.handler)) return true;
-    if (c.thread.sigmask & bit) return false; // stays pending
-    if (signal == 9 || !action.handler) {
-        constexpr uint32_t stops = 1u << 17 | 1u << 18 | 1u << 21 | 1u << 22; // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
-        if (stops >> signal & 1) return false;
-        // postsig_locked -> exit_with_reason(W_EXITCODE(0, sig)): no return
-        // to the caller. The host status is 128 + sig, as a shell shows it.
-        std::fprintf(stderr, "[exec] process ended itself with signal %u\n  lr=%s\n", signal, c.proc.describe(c.x(30)).c_str());
-        c.proc.request_exit(128 + int(signal));
+    if (result == HostSignal::terminates) {
+        report_signal_end(c, signal);
+        c.proc.request_signal_exit(signal);
         c.stop(Stop::Exit);
-        return true;
+    } else if (result == HostSignal::unscheduled && !c.proc.exiting) {
+        c.fault("could not schedule signal " + std::to_string(signal), c.pc() - 4, 0);
     }
+}
 
+int Kernel::wait_signal(Cpu& c, bool cancellable) {
+    // kern_sig.c __sigwait_nocancel: even another thread's pending signal
+    // can satisfy the wait. Otherwise atomically install a temporary mask.
+    if (!c.x(0)) return 22;
+    auto set = c.proc.mem.load<uint32_t>(c.x(0));
+    if (!set) return 14;
+    const auto wanted = *set & ~kCannotMask;
+    if (!wanted) return 22;
+    std::unique_lock lock(mutex_);
+    uint32_t found = 0;
+    for (auto& thread : process_.threads()) {
+        const auto pending = thread->pending_signals & wanted;
+        if (!pending) continue;
+        found = pending & (0u - pending);
+        thread->pending_signals &= ~found;
+        break;
+    }
+    if (!found) {
+        auto& t = c.thread;
+        const uint32_t old = t.sigmask.exchange(~(wanted | kCannotMask));
+        t.sigwait_mask = wanted;
+        t.sigwait_result = 0;
+        cv_.wait(lock, [&] { return t.sigwait_result || c.proc.exiting || t.safe_abort_pending() ||
+                                   (cancellable && t.cancellation_requested()); });
+        t.sigmask = old;
+        t.sigwait_mask = 0;
+        found = t.sigwait_result;
+        t.sigwait_result = 0;
+        if (t.deliverable_signals()) c.request_suspend();
+        if (!found) return 4;
+    }
+    lock.unlock();
+    if (c.x(1) && !c.proc.mem.store<int32_t>(c.x(1), std::countr_zero(found) + 1)) return 14;
+    return 0;
+}
+
+void Kernel::deliver_pending_signal(Cpu& c) {
+    // kern_sig.c issignal_locked / postsig_locked. Resolve the disposition
+    // at delivery, once the target has left any syscall and saved its result.
     auto& thread = c.thread;
-    const uint32_t restored = thread.sigsuspend_oldmask.value_or(thread.sigmask);
+    SigAction action;
+    GuestThread::SignalSender sender;
+    unsigned signal = 0;
+    uint32_t restored = 0;
+    {
+        std::scoped_lock lock(mutex_, bsd_mutex);
+        while (const auto bits = thread.deliverable_signals()) {
+            const unsigned index = std::countr_zero(bits);
+            thread.pending_signals &= ~(1u << index);
+            if (signal_ignored(index + 1, sigactions[index + 1].handler)) continue;
+            signal = index + 1;
+            action = sigactions[signal];
+            sender = thread.signal_senders[signal];
+            if (action.handler > 1) restored = prepare_signal_locked(thread, signal, action);
+            break;
+        }
+    }
+    if (!signal) return;
+    if (action.handler <= 1) {
+        if (kStops >> signal & 1) {
+            c.fault("process stop by signal " + std::to_string(signal) + " is not implemented", c.pc(), 0);
+            return;
+        }
+        if (signal == 19) return;
+        report_signal_end(c, signal);
+        c.proc.request_signal_exit(signal);
+        return;
+    }
+    send_signal_frame(c, signal, action, restored, sender.pid, sender.uid);
+}
+
+uint32_t Kernel::prepare_signal_locked(GuestThread& thread, unsigned signal, const SigAction& action) {
+    const auto restored = thread.sigsuspend_oldmask.value_or(thread.sigmask.load());
     thread.sigsuspend_oldmask.reset();
     thread.sigmask |= action.mask & ~kCannotMask;
-    if (!(action.flags & kNoDefer)) thread.sigmask |= bit;
+    if (!(action.flags & kNoDefer)) thread.sigmask |= 1u << (signal - 1);
     if ((action.flags & kReset) && signal != 4 && signal != 5) {
-        std::lock_guard lock(bsd_mutex);
         sigactions[signal].handler = 0;
         sigactions[signal].flags &= ~(kSigInfo | kNoDefer);
     }
+    return restored;
+}
 
+void Kernel::send_signal_frame(Cpu& c, unsigned signal, const SigAction& action, uint32_t restored,
+                               uint32_t pid, uint32_t uid, const MemoryException* exception) {
+    auto& thread = c.thread;
+    if (c.proc.opts.trace_kernel)
+        std::fprintf(stderr, "[sendsig] pid=%u thread=%d signal=%u sender=%u uid=%u\n",
+                     c.proc.pid, thread.processor_id, signal, pid, uid);
     Frame frame;
     frame.machine.registers = c.register_state();
     frame.machine.vectors = c.vector_state();
@@ -155,8 +300,10 @@ bool Kernel::raise_signal(Cpu& c, unsigned signal, const MemoryException* except
     frame.user.context = sp + offsetof(Frame, machine);
     frame.info.signal = int32_t(signal);
     frame.info.address = frame.machine.registers.pc;
-    frame.info.pid = int32_t(c.proc.pid);
-    frame.info.uid = c.proc.audit_token[3]; // the sender (this task): its real uid
+    // kern_exit.c siginfo_user_to_user64 copies the public fields only.
+    frame.info.pid = int32_t(pid);
+    frame.info.uid = uid;
+    if (!exception && signal != 20) frame.info.status = int32_t(signal);
     if (exception) {
         frame.info.code = signal == 10 ? 1 : 2; // BUS_ADRALN / SEGV_ACCERR
         frame.info.address = exception->address;
@@ -169,9 +316,9 @@ bool Kernel::raise_signal(Cpu& c, unsigned signal, const MemoryException* except
     }
     if (!c.proc.mem.write(sp, &frame, sizeof frame)) {
         std::fprintf(stderr, "[exec] process ended: no stack for a signal handler\n");
-        c.proc.request_exit(128 + 4); // sendsig: SIGILL without a handler
+        c.proc.request_signal_exit(4); // sendsig: SIGILL without a handler
         c.stop(Stop::Exit);
-        return true;
+        return;
     }
     c.set_x(0, action.handler);
     c.set_x(1, action.flags & kSigInfo ? 0x1e : 1); // UC_FLAVOR, UC_TRAD
@@ -182,7 +329,6 @@ bool Kernel::raise_signal(Cpu& c, unsigned signal, const MemoryException* except
     c.set_pstate(0);
     c.set_sp(sp);
     c.set_pc(action.tramp);
-    return true;
 }
 
 bool Kernel::signal_return(Cpu& c) {
@@ -200,8 +346,12 @@ bool Kernel::signal_return(Cpu& c) {
     if (!c.proc.mem.read(user.context, &machine, sizeof machine)) return fail(14);
     if (c.x(2) != token_of(c.thread, address)) return fail(22);
     c.thread.signal_stack.flags = user.on_stack & 1 ? c.thread.signal_stack.flags | 1u : c.thread.signal_stack.flags & ~1u;
-    c.thread.sigmask = user.mask & ~kCannotMask;
+    {
+        std::lock_guard lock(mutex_);
+        c.thread.sigmask = user.mask & ~kCannotMask;
+    }
     c.set_state(machine.registers, machine.vectors);
+    if (c.thread.deliverable_signals()) c.request_suspend();
     return true;
 }
 }

@@ -191,7 +191,8 @@ private:
 
 std::optional<VerifiedCode> validate_directory(Bytes cd, Bytes code, const std::map<uint32_t, Bytes>& blobs,
                                                uint32_t directory, SignaturePolicy policy, std::string& error,
-                                               const DecryptedCopy* decrypted) {
+                                               const DecryptedCopy* decrypted, bool hash_pages,
+                                               std::vector<uint8_t>& actual_pages) {
     auto reject = [&](std::string why) -> std::optional<VerifiedCode> { error = std::move(why); return {}; };
     // bsd/kern/ubc_subr.c cs_validate_codedirectory, cs_validate_hash.
     if (cd.size() < 44 || be32(cd, 0) != directory_magic) return reject("invalid CodeDirectory header");
@@ -228,11 +229,20 @@ std::optional<VerifiedCode> validate_directory(Bytes cd, Bytes code, const std::
     PageHash hash(type);
     std::vector<PageMismatch> mismatches, decrypted_pages;
     std::array<uint8_t, 48> digest{};
-    // The pages are independent: large executables (hundreds of MiB) hash
-    // them on several threads. Each range keeps its mismatching pages in
-    // order, and the ranges are merged in order, so the result and the first
-    // rejected slot are those of a single pass.
-    const uint32_t workers = pages < 4096 ? 1u : std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+    // The pages are independent: executables of a few MiB and more hash them
+    // on several threads, at least 64 pages each (dyld adds the signatures
+    // of every framework on the launching thread). Each range keeps its
+    // mismatching pages in order, and the ranges are merged in order, so the
+    // result and the first rejected slot are those of a single pass.
+    const uint32_t workers = !hash_pages ? 0u : std::clamp(std::min(std::thread::hardware_concurrency(), pages / 64), 1u, 16u);
+    // The CDHash alone identifies ciphertext, not necessarily the bytes
+    // mapped by exec. Reuse the page digests before cryptid normalization.
+    // Each worker owns disjoint slots. Reserve a prefix for the CDHash.
+    if (hash_pages && decrypted) {
+        try {
+            actual_pages.resize(20 + size_t(pages) * slot_size);
+        } catch (const std::bad_alloc&) {} // optional history
+    }
     std::vector<std::vector<uint32_t>> bad(workers), plaintext(workers);
     std::vector<char> failed(workers, 0);
     auto check_range = [&](uint32_t worker) {
@@ -244,6 +254,8 @@ std::optional<VerifiedCode> validate_directory(Bytes cd, Bytes code, const std::
             const size_t size = std::min<size_t>(page_size, code.size() - start);
             const uint8_t* expected = cd.data() + hashes + size_t(i) * slot_size;
             if (!own.digest(code.subspan(start, size), out)) { failed[worker] = 1; return; }
+            if (!actual_pages.empty())
+                std::memcpy(actual_pages.data() + 20 + size_t(i) * slot_size, out.data(), slot_size);
             if (std::memcmp(out.data(), expected, slot_size) == 0) continue;
             if (decrypted) {
                 // The page with cryptid is verified exactly: as signed, the
@@ -267,7 +279,7 @@ std::optional<VerifiedCode> validate_directory(Bytes cd, Bytes code, const std::
         }
     };
     if (workers == 1) check_range(0);
-    else {
+    else if (workers > 1) {
         std::vector<std::thread> threads;
         for (uint32_t w = 1; w < workers; ++w) threads.emplace_back(check_range, w);
         check_range(0);
@@ -464,10 +476,20 @@ std::optional<VerifiedCode> verify_code_signature(Bytes file, uint64_t offset, u
     // xnu-10002.81.5 ubc_subr.c hash_rank / cs_validate_csblob: prefer
     // SHA384, full SHA256, truncated SHA256, then SHA1. Verify every CD.
     constexpr int rank[] = {0, 1, 3, 2, 4};
+    // ubc_subr.c cs_validate_hash checks a page against csb_cd alone, the
+    // directory that cs_validate_csblob ranked highest: the pages of the
+    // others are not hashed. An unknown type is rejected below.
+    uint32_t paged = 0;
+    for (int best = -1; const auto& [slot, cd] : blobs) {
+        if ((slot != 0 && (slot < 0x1000 || slot >= 0x1005)) || cd.size() < 38 || cd[37] < 1 || cd[37] > 4) continue;
+        if (rank[cd[37]] > best) { best = rank[cd[37]]; paged = slot; }
+    }
     bool duplicate_hash_type = false;
+    std::vector<uint8_t> actual_pages;
     for (const auto& [slot, cd] : blobs) {
         if (slot != 0 && (slot < 0x1000 || slot >= 0x1005)) continue;
-        auto verified = validate_directory(cd, file.first(offset), blobs, slot, policy, error, decrypted);
+        auto verified = validate_directory(cd, file.first(offset), blobs, slot, policy, error, decrypted, slot == paged,
+                                           actual_pages);
         if (!verified) return {};
         mismatches.insert(mismatches.end(), verified->mismatches.begin(), verified->mismatches.end());
         decrypted_pages.insert(decrypted_pages.end(), verified->decrypted.begin(), verified->decrypted.end());
@@ -500,6 +522,16 @@ std::optional<VerifiedCode> verify_code_signature(Bytes file, uint64_t offset, u
     result->has_xml_entitlements = blobs.contains(5);
     result->mismatches = std::move(mismatches);
     result->decrypted = std::move(decrypted_pages);
+    if (result->mismatches.empty()) {
+        if (!decrypted) {
+            result->history_id = result->cdhash;
+        } else if (!actual_pages.empty()) {
+            std::copy(result->cdhash.begin(), result->cdhash.end(), actual_pages.begin());
+            std::array<uint8_t, 48> digest;
+            if (PageHash(2).digest(actual_pages, digest))
+                std::copy_n(digest.begin(), result->history_id.size(), result->history_id.begin());
+        }
+    }
     return result;
 }
 

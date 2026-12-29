@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+#include <unistd.h>
 
 @interface FrameObserver : NSObject
 @property NSUInteger count;
@@ -10,6 +11,49 @@
 @property CFTimeInterval interval;
 @property BOOL invalid;
 @end
+
+// A callback that always crosses a refresh. Source 0, a timer and the
+// main queue must all have run before the last callback, not just after it.
+static unsigned sources, timers, blocks;
+static void sourceFired(void *unused) { ++sources; }
+@interface SlowObserver : NSObject
+@property(nonatomic) CFRunLoopSourceRef source;
+@property(nonatomic) unsigned calls;
+@property(nonatomic) BOOL passed;
+@end
+@implementation SlowObserver
+- (void)frame:(CADisplayLink *)link {
+    if (++_calls == 16) {
+        printf("slow callbacks=%u source=%u timer=%u main=%u\n", _calls, sources, timers, blocks);
+        _passed = sources && timers && blocks;
+        [link invalidate];
+        CFRunLoopStop(CFRunLoopGetMain());
+        return;
+    }
+    CFRunLoopSourceSignal(_source);
+    dispatch_async(dispatch_get_main_queue(), ^{ ++blocks; });
+    usleep(24000);
+}
+@end
+
+static int verifyLateFrames(void) {
+    SlowObserver *observer = [SlowObserver new];
+    CFRunLoopSourceContext context = {.perform=sourceFired};
+    CFRunLoopSourceRef source = CFRunLoopSourceCreate(NULL, 0, &context);
+    observer.source = source;
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopDefaultMode);
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:observer selector:@selector(frame:)];
+    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSDefaultRunLoopMode];
+    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:.01 repeats:YES block:^(NSTimer *t) {
+        if (observer.calls) ++timers;
+    }];
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 4, false);
+    [timer invalidate];
+    [link invalidate];
+    CFRunLoopSourceInvalidate(source);
+    CFRelease(source);
+    return observer.passed ? 0 : 7;
+}
 
 @implementation FrameObserver
 - (void)frame:(CADisplayLink *)sender {
@@ -85,6 +129,7 @@ static int verifyForwardedFrames(void) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 2 && !strcmp(argv[1], "forwarding")) return verifyForwardedFrames();
+        if (argc == 2 && !strcmp(argv[1], "late")) return verifyLateFrames();
         FrameObserver *observer = [FrameObserver new];
         CADisplayLink *link = [CADisplayLink displayLinkWithTarget:observer selector:@selector(frame:)];
         link.preferredFramesPerSecond = 30;

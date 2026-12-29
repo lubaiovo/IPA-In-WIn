@@ -57,6 +57,28 @@ int main(void) {
     writable[64] = mov_w0(70);
     sys_icache_invalidate(code, 65 * 4);
     if (first() != 7 || second() != 70) return 7;
+    // With IPA_FASTMEM_RECOMPILE=1 repeated first touches make the STR
+    // use a checked callback. Neither replacement inherits that decision.
+    uint8_t *data = mmap(NULL, pool, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (data == MAP_FAILED || mprotect(data, pool, PROT_READ | PROT_WRITE)) return 8;
+    typedef uint64_t (*op)(uint64_t *, uint64_t);
+    const op apply = (op)(code + 128);
+    writable[128] = 0xf9000001u; // str x1, [x0]
+    writable[129] = 0xaa0103e0u; // mov x0, x1
+    writable[130] = ret;
+    sys_icache_invalidate(code + 128, 12);
+    for (unsigned i = 0; i < 32; ++i) {
+        uint64_t *dst = (void *)(data + i * page);
+        if (apply(dst, i + 1) != i + 1 || *dst != i + 1) return 9;
+    }
+    uint64_t *word = (void *)data;
+    writable[128] = 0xf8218001u; // swp x1, x1, [x0]
+    sys_icache_invalidate(code + 128, 4);
+    if (apply(word, 42) != 1 || *word != 42) return 10;
+    writable[128] = 0xc8a17c1fu; // cas x1, xzr, [x0]
+    sys_icache_invalidate(code + 128, 4);
+    if (apply(word, 42) != 42 || *word) return 11;
+    if (munmap(data, pool)) return 12;
     printf("JIT alias rewrites visible after icache invalidation: %u rounds\n", changed);
     return 0;
 }

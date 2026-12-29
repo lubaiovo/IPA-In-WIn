@@ -24,6 +24,10 @@ static int check_pages(volatile unsigned char *p, size_t size) {
 
 int main(int argc, char **argv) {
     const int jumbo = argc > 1 && !strcmp(argv[1], "jumbo");
+    // Without its own buffer printf may allocate one while the 36 GiB are mapped, and
+    // libmalloc puts a new 8 MiB region (one for each core) behind them: no room is left then.
+    static char out[4096];
+    setvbuf(stdout, out, _IOFBF, sizeof out);
     const size_t gib = (size_t)1 << 30, size = 36 * gib;
     unsigned char *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     int error = p == MAP_FAILED ? errno : 0;

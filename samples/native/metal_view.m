@@ -59,6 +59,10 @@
     [[cmd renderCommandEncoderWithDescriptor:pass] endEncoding];
     [cmd presentDrawable:view.currentDrawable];
     [cmd commit];
+    // This probe counts MetalKit callbacks. Let the submitter run the
+    // present handler before another callback can take a drawable. A cold
+    // compositor can otherwise leave all three waiting for submission.
+    [cmd waitUntilScheduled];
 }
 @end
 int main(int argc, char **argv) {

@@ -25,7 +25,7 @@ std::pair<uint16_t,uint16_t> policy(std::span<const uint8_t> sa) {
     if(p[0]==0x3f && p[1]==0xfe) return {12,1};
     return {1,40};
 }
-int netsrc(std::span<const uint8_t> request,std::vector<uint8_t>& reply) {
+int netsrc(std::span<const uint8_t> request,std::vector<uint8_t>& reply,bool network) {
     // bsd/net/netsrc.h: req=36, repv1=40, repv2=56; native-endian fields.
     if(request.size()<36) return 22;
     uint32_t version=read<uint32_t>(request.data()),scope=read<uint32_t>(request.data()+4);
@@ -34,7 +34,7 @@ int netsrc(std::span<const uint8_t> request,std::vector<uint8_t>& reply) {
     if((destination[1]!=2 && destination[1]!=30) || destination[0]<(destination[1]==2?16:28)) return 22;
     size_t start=destination[1]==2?4:8,end=destination[1]==2?8:24;
     if(std::all_of(destination.begin()+start,destination.begin()+end,[](uint8_t b){return !b;})) return 22;
-    auto route=network_route(destination,scope);
+    auto route=attached_route(destination,scope,network);
     if(version==1 && !route) return 65;
     reply.assign(version==1?40:56,0);
     uint32_t flags=0;
@@ -118,13 +118,13 @@ void KernelFiles::fill_control_info(const Descriptor& descriptor, ProcFdSocketIn
     std::memcpy(ctl.name, socket_abi::netsrc_name, sizeof socket_abi::netsrc_name);
 }
 
-bool KernelFiles::control_socket_call(Cpu& c,int64_t call,std::unique_lock<std::mutex>& lock) {
+bool KernelFiles::control_socket_call(Cpu& c,int64_t call,std::unique_lock<std::mutex>& lock, const SocketWrite* input) {
     auto fail=[&](int e){c.set_x(0,e);c.set_pstate(c.pstate()|(1u<<29));return true;};
     auto done=[&](uint64_t n=0){c.set_x(0,n);c.set_pstate(c.pstate()&~(1u<<29));return true;};
     auto missing=[&](const std::string& s){c.fault("kernel control "+s+" is not implemented",c.pc()-4,0);return true;};
     auto& mem=c.proc.mem;
     // kern_control.c: PF_SYSTEM/SYSPROTO_CONTROL datagram endpoint.
-    if(call==97 && c.proc.opts.network && c.x(0)==32) {
+    if(call==97 && c.x(0)==32) {
         if(c.x(1)!=2 || c.x(2)!=2) return missing("socket type/protocol");
         ensure_network(c.proc);
         auto file=std::make_shared<OpenFile>();file->flags=2;
@@ -198,21 +198,22 @@ bool KernelFiles::control_socket_call(Cpu& c,int64_t call,std::unique_lock<std::
     }
     if(call==54 && c.x(1)==0x4004667f)
         return mem.store<uint32_t>(c.x(2),endpoint.queued_bytes)?done():fail(14); // soo_ioctl FIONREAD
-    const bool send=call==133 || call==413 || call==4 || call==397;
+    const bool send=call==133 || call==413 || input;
     const bool receive=call==29 || call==403 || call==3 || call==396;
     if(!send && !receive) return false;
     if(!endpoint.unit) return fail(57);
-    if(c.x(2)>INT32_MAX) return fail(22);
+    const size_t count=input?input->size:c.x(2);
+    if(count>INT32_MAX) return fail(22);
     const bool addressed=call==133 || call==413 || call==29 || call==403;
     int flags=addressed?int(c.x(3)):0;
     if(flags&~(send?0x80:0x82)) return missing("send/receive flags");
     if(addressed && c.x(4)) return missing("send/receive address");
     socket.update_owner(c.proc);
     if(send) {
-        if (c.x(2) > uint32_t(socket.buffer_bytes[0])) return fail(40); // sosendcheck, PR_ATOMIC
-        std::vector<uint8_t> request(size_t(c.x(2)),0),reply;
-        if(!mem.read(c.x(1),request.data(),request.size())) return fail(14);
-        int e=netsrc(request,reply);if(e)return fail(e);
+        if (count > uint32_t(socket.buffer_bytes[0])) return fail(40); // sosendcheck, PR_ATOMIC
+        std::vector<uint8_t> request(count,0),reply;
+        if(!(input?input->copy(c,request.data()):mem.read(c.x(1),request.data(),count))) return fail(14);
+        int e=netsrc(request,reply,c.proc.opts.network);if(e)return fail(e);
         // netsrc_reply -> ctl_enqueuedata(CTL_DATA_EOR). SB_KCTL uses
         // character space for admission, not a count of datagrams.
         if (endpoint.queued_bytes + reply.size() > uint32_t(socket.buffer_bytes[1])) return fail(55);
@@ -224,8 +225,8 @@ bool KernelFiles::control_socket_call(Cpu& c,int64_t call,std::unique_lock<std::
     while(socket.control_replies.empty()) {
         if((file->flags&4) || (flags&0x80)) return fail(35);
         const auto generation=readiness_generation_;
-        file_locks_changed_.wait(lock,file_wait_stop_.get_token(),[&]{return generation!=readiness_generation_;});
-        if(file_wait_stop_.stop_requested()) return fail(4);
+        if(const int slept=sleep(c,file_locks_changed_,lock,std::chrono::steady_clock::time_point::max(),
+                                 [&]{return generation!=readiness_generation_;})) return fail(slept);
     }
     const auto& reply=socket.control_replies.front();const size_t n=std::min<size_t>(c.x(2),reply.size());
     if(n && !mem.write(c.x(1),reply.data(),n)) return fail(14);

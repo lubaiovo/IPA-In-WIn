@@ -1,15 +1,36 @@
 #import <Metal/Metal.h>
+#include <mach/mach.h>
 #include <stdio.h>
 
 @protocol DeviceTopology
 - (NSUInteger)gpuCoreCount;
 @end
 
+extern mach_port_t IOServiceGetMatchingService(mach_port_t, CFDictionaryRef CF_RELEASES_ARGUMENT);
+extern CFMutableDictionaryRef IORegistryEntryIDMatching(uint64_t);
+extern kern_return_t IORegistryEntryGetRegistryEntryID(mach_port_t, uint64_t *);
+extern kern_return_t IORegistryEntryCreateCFProperties(mach_port_t, CFMutableDictionaryRef *, CFAllocatorRef, uint32_t);
+extern kern_return_t IOObjectRelease(mach_port_t);
+
+// registryID is the number of the GPU's IOKit service. Monitors look up its properties that way.
+static int check_registry(uint64_t number) {
+    const mach_port_t service = IOServiceGetMatchingService(0, IORegistryEntryIDMatching(number));
+    uint64_t found = 0;
+    CFMutableDictionaryRef properties = NULL;
+    if (!service || IORegistryEntryGetRegistryEntryID(service, &found) || found != number) return 1;
+    if (IORegistryEntryCreateCFProperties(service, &properties, NULL, 0) || !properties) return 2;
+    if (![((__bridge NSDictionary *)properties)[@"MetalPluginClassName"] isKindOfClass:NSString.class]) return 3;
+    CFRelease(properties);
+    IOObjectRelease(service);
+    return IOServiceGetMatchingService(0, IORegistryEntryIDMatching(number + 0x12345678)) ? 4 : 0;
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device || !device.registryID || device.registryID != MTLCreateSystemDefaultDevice().registryID) return 1;
         printf("Metal adapter registry ID %llu\n", (unsigned long long)device.registryID);
+        if (check_registry(device.registryID)) return 16;
         if ([(id<DeviceTopology>)device gpuCoreCount] != 6) return 12;
         for (NSUInteger count = 0; count <= 16; ++count)
             if ([device supportsTextureSampleCount:count] != (count == 1 || count == 2 || count == 4))
@@ -44,6 +65,15 @@ int main(void) {
         ends[0] = 0x35;
         ends[buffer.length - 1] = 0xa7;
         if (ends[0] != 0x35 || ends[buffer.length - 1] != 0xa7) return 10;
+        // The driver hands out units of 256 bytes. QQ asks for 24 bytes and writes its colors past them.
+        id<MTLBuffer> small[8];
+        for (int i = 0; i < 8; ++i) {
+            small[i] = [device newBufferWithLength:24 options:MTLResourceStorageModeShared];
+            if (small[i].length != 24 || (uintptr_t)small[i].contents % 256) return 17;
+            memset(small[i].contents, i + 1, 256);
+        }
+        for (int i = 0; i < 8; ++i)
+            if (((unsigned char *)small[i].contents)[0] != i + 1 || ((unsigned char *)small[i].contents)[255] != i + 1) return 18;
         MTLRasterizationRateLayerDescriptor *layer =
             [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(1, 1, 1)];
         layer.horizontalSampleStorage[0] = layer.verticalSampleStorage[0] = 1.0f;

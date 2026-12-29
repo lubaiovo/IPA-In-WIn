@@ -1,10 +1,12 @@
 #include "air_constants.h"
 #include "air_to_dxil.h"
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 
 namespace ipa::air {
@@ -144,6 +146,33 @@ public:
                 case Op::Branch:
                     next = i.args.empty() || (get(i.args[0]).bits() & 1) ? i.extra.at(0) : i.extra.at(1);
                     continue;
+                case Op::Switch: {
+                    // LLVM FUNC_CODE_INST_SWITCH (21D61 AIR static initializers).
+                    // args[0] selects a case. extra[0] is the default edge.
+                    // Compare the actual iN bit patterns, including sign-extended
+                    // constants. Keep the normal block transition for successor PHIs.
+                    if (i.args.empty() || i.args.size() != i.extra.size() || &i != &code.back())
+                        unsupported("malformed switch");
+                    const auto& type = m_.types.at(i.code);
+                    if (type.kind != Type::Int || !type.bits || type.bits > 64) unsupported("switch type");
+                    const auto selector = get(i.args[0]);
+                    if (selector.type != i.code || selector.lanes.size() != 1) unsupported("switch selector");
+                    const auto bits = mask(i.code);
+                    const auto key = selector.bits() & bits;
+                    if (i.extra[0] >= f.blocks.size()) unsupported("switch default block");
+                    next = i.extra[0];
+                    std::set<uint64_t> seen;
+                    for (size_t k = 1; k < i.args.size(); ++k) {
+                        const auto* c = constant(f, i.args[k]);
+                        if (!c || c->type != i.code || (c->kind != Constant::Integer && c->kind != Constant::Null))
+                            unsupported("switch case without an integer constant");
+                        if (i.extra[k] >= f.blocks.size()) unsupported("switch case block");
+                        const auto label = c->kind == Constant::Null ? uint64_t(0) : c->bits & bits;
+                        if (!seen.insert(label).second) unsupported("duplicate switch case");
+                        if (label == key) next = i.extra[k];
+                    }
+                    continue;
+                }
                 case Op::Return: return;
                 default: unsupported("instruction " + std::to_string(int(i.op)));
                 }
@@ -409,6 +438,26 @@ private:
             const auto v = get(i.args.at(0));
             return (v.bits() & mask(scalar(v.type))) != 0;
         }
+        // AIR convert.<dst kind>.<dst>.<src kind>.<src>, as in air_to_dxil.
+        // The signedness comes from the intrinsic, not LLVM's signless iN.
+        // In particular u.i1 true is +1.0, whereas s.i1 true is -1.0.
+        if (name.starts_with("air.convert.f.") && i.args.size() == 1) {
+            const auto v = get(i.args[0]);
+            const auto& src = m_.types.at(v.type);
+            const auto dst = m_.types.at(i.type).kind;
+            if (src.kind == Type::Int && src.bits && src.bits <= 64 && v.lanes.size() == 1 &&
+                (dst == Type::Float || dst == Type::Double)) {
+                const auto prefix = "air.convert.f.f" + std::to_string(width(i.type));
+                const auto suffix = ".i" + std::to_string(src.bits);
+                const auto convert = [dst](auto value) -> uint64_t {
+                    // Round directly to the destination precision even for i64.
+                    if (dst == Type::Float) return std::bit_cast<uint32_t>(static_cast<float>(value));
+                    return std::bit_cast<uint64_t>(static_cast<double>(value));
+                };
+                if (name == prefix + ".u" + suffix) return convert(v.bits() & mask(v.type));
+                if (name == prefix + ".s" + suffix) return convert(int64_t(sign(v.bits(), v.type)));
+            }
+        }
         unsupported("call to " + name);
     }
 };
@@ -468,6 +517,206 @@ std::vector<DeclaredConstant> declared_constants(const Module& m) {
         const auto expected = data_type(type);
         if (!expected) throw std::runtime_error("AIR function constant of type " + type + " is not supported");
         out.push_back({std::string(m.text(n, 2)), uint32_t(m.integer(n, 3)), expected->first, required(m, n)});
+    }
+    return out;
+}
+
+std::vector<StageAttribute> stage_attributes(const Module& m) {
+    std::vector<StageAttribute> out;
+    for (const char* name : {"air.vertex", "air.kernel"}) {
+        const auto* list = m.find_named(name);
+        if (!list || list->empty()) continue;
+        const auto& entry = m.node(list->at(0));
+        if (entry.items.size() < 3) continue;
+        // An argument that lost its last use to the optimizer is not active
+        // either, and has no air.arg_unused.
+        const auto& f = m.functions.at(size_t(m.values.at(m.value(entry, 0)).bits));
+        const auto used = [&](uint64_t argument) {
+            const auto id = f.first_argument + argument;
+            for (const auto& block : f.blocks) for (const auto& i : block.code)
+                if (std::ranges::find(i.args, id) != i.args.end()) return true;
+            return false;
+        };
+        const auto append = [&](const Metadata& n, size_t start, bool active, bool patch, bool control) {
+            StageAttribute a;
+            a.active = active;
+            a.patch = patch;
+            a.control = control;
+            for (size_t i = start; i < n.items.size(); ++i) {
+                const auto key = m.text(n, i);
+                if (key == "air.location_index") {
+                    a.index = uint32_t(m.integer(n, i + 1));
+                    if (m.integer(n, i + 2) != 1) throw std::runtime_error("AIR stage attribute array");
+                    i += 2;
+                } else if (key == "air.arg_type_name") {
+                    const std::string type(m.text(n, ++i));
+                    const auto known = data_type(type);
+                    if (!known) throw std::runtime_error("AIR stage attribute of type " + type + " is not supported");
+                    a.data_type = known->first;
+                } else if (key == "air.arg_name") a.name = m.text(n, ++i);
+                else if (key == "air.arg_unused") a.active = false;
+            }
+            out.push_back(std::move(a));
+        };
+        for (const auto id : m.node(entry.items[2]).items) {
+            if (m.disabled.contains(id)) continue;
+            const auto& n = m.node(id);
+            const auto kind = m.text(n, 1);
+            if (kind == "air.patch_control_point_input") {
+                // The accessor reference precedes the individual field nodes.
+                for (size_t i = 3; i < n.items.size(); ++i)
+                    append(m.node(n.items[i]), 0, used(m.integer(n, 0)), false, true);
+            } else if (kind == "air.vertex_input" || kind == "air.stage_in" || kind == "air.patch_input") {
+                append(n, 2, used(m.integer(n, 0)), kind == "air.patch_input", false);
+            }
+        }
+    }
+    return out;
+}
+
+uint32_t declared_return_type(const Module& m) {
+    const Metadata* entry = nullptr;
+    // air.visible: a [[visible]] function (MTLFunctionTypeVisible), whose
+    // node has the layout of the others: function, outputs, arguments.
+    for (const char* name : {"air.vertex", "air.fragment", "air.kernel", "air.visible"})
+        if (const auto* list = m.find_named(name); list && !list->empty()) entry = &m.node(list->at(0));
+    if (!entry || entry->items.empty()) {
+        std::string names;
+        for (const auto& [name, items] : m.named) names += " " + name;
+        throw std::runtime_error("AIR module without an entry point (named metadata:" + names + ")");
+    }
+    const auto& f = m.values.at(m.value(*entry, 0));
+    if (f.kind != Constant::Function) throw std::runtime_error("AIR entry point metadata");
+    const auto& result = m.types.at(m.types.at(m.functions.at(size_t(f.bits)).type).element);
+    if (result.kind == Type::Void) return 0; // MTLDataTypeNone
+    if (result.kind == Type::Struct) return 1; // MTLDataTypeStruct
+    // One value: the type name of the single entry of the output list.
+    if (entry->items.size() > 1) {
+        const auto& outputs = m.node(entry->items[1]);
+        if (outputs.items.size() == 1) {
+            const auto& n = m.node(outputs.items[0]);
+            for (size_t i = 0; i + 1 < n.items.size(); ++i)
+                if (m.text(n, i) == "air.arg_type_name") {
+                    const std::string name(m.text(n, i + 1));
+                    if (const auto type = data_type(name)) return type->first;
+                    throw std::runtime_error("AIR function return type " + name + " is not supported");
+                }
+        }
+    }
+    throw std::runtime_error("AIR function return type without output metadata");
+}
+
+namespace {
+// One type node of !air.stitching_info: {!"air.<kind>_type", i32 size,
+// i32 alignment, null, ...}. A vector adds its element node and count; a
+// structure its name and a list of {!"air.record_field", i32 offset,
+// i32 alignment, type, !"name", null}; a texture its element node and access;
+// a reference or pointer its pointee.
+StitchingType stitching_type(const Module& m, const Metadata& n, int depth) {
+    if (depth > 16) throw std::runtime_error("AIR stitching type nested too deeply");
+    const std::string kind(m.text(n, 0));
+    // MTLDataType of a scalar; vectors follow it (MTLArgument.h order).
+    static const std::map<std::string_view, uint32_t> scalars{
+        {"air.float_type", 3}, {"air.half_type", 16}, {"air.int_type", 29}, {"air.uint_type", 33}, {"air.short_type", 37}, {"air.ushort_type", 41},
+        {"air.char_type", 45}, {"air.uchar_type", 49}, {"air.bool_type", 53}, {"air.long_type", 81}, {"air.ulong_type", 85}};
+    static const std::map<std::string_view, uint32_t> textures{
+        {"1d", 0}, {"1d_array", 1}, {"2d", 2}, {"2d_array", 3}, {"2d_ms", 4}, {"cube", 5}, {"cube_array", 6},
+        {"3d", 7}, {"2d_ms_array", 8}, {"buffer_1d", 9}};
+    const auto child = [&](size_t operand) -> const Metadata& {
+        if (operand >= n.items.size() || n.items[operand] == kNone) throw std::runtime_error("AIR stitching type " + kind + " without its operand");
+        return m.node(n.items[operand]);
+    };
+    StitchingType t;
+    if (n.items.size() > 2) {
+        t.size = m.integer(n, 1);
+        t.alignment = m.integer(n, 2);
+    }
+    if (const auto s = scalars.find(kind); s != scalars.end()) {
+        t.data_type = s->second;
+        return t;
+    }
+    if (kind == "air.vector_type" || kind == "air.packed_vector_type") {
+        const auto element = stitching_type(m, child(4), depth + 1);
+        const auto count = n.items.size() > 5 ? m.integer(n, 5) : 0;
+        if (element.kind != StitchingType::Value || count < 2 || count > 4)
+            throw std::runtime_error("AIR stitching vector of " + std::to_string(count) + " elements");
+        t.data_type = element.data_type + uint32_t(count) - 1;
+        return t;
+    }
+    // {!"air.matrix_type", size, alignment, attributes, element, columns, rows}
+    if (kind == "air.matrix_type") {
+        const auto element = stitching_type(m, child(4), depth + 1);
+        const auto columns = n.items.size() > 6 ? m.integer(n, 5) : 0, rows = n.items.size() > 6 ? m.integer(n, 6) : 0;
+        const uint32_t base = element.kind != StitchingType::Value ? 0 : element.data_type == 3 ? 7 : element.data_type == 16 ? 20 : 0;
+        if (!base || columns < 2 || columns > 4 || rows < 2 || rows > 4) throw std::runtime_error("AIR stitching matrix type");
+        t.data_type = base + uint32_t(columns - 2) * 3 + uint32_t(rows - 2);
+        return t;
+    }
+    if (kind == "air.struct_type") {
+        t.kind = StitchingType::Struct;
+        t.name = std::string(m.text(n, 4));
+        for (auto id : child(5).items) {
+            const auto& f = m.node(id);
+            if (m.text(f, 0) != "air.record_field" || f.items.size() < 5) throw std::runtime_error("AIR stitching structure field");
+            StitchingType::Field field;
+            field.offset = m.integer(f, 1);
+            field.type = std::make_shared<StitchingType>(stitching_type(m, m.node(f.items.at(3)), depth + 1));
+            field.name = std::string(m.text(f, 4));
+            t.fields.push_back(std::move(field));
+        }
+        return t;
+    }
+    for (const char* prefix : {"air.texture_", "air.depth_"}) {
+        const std::string_view p(prefix);
+        if (!kind.starts_with(p) || !kind.ends_with("_type")) continue;
+        const auto shape = textures.find(std::string_view(kind).substr(p.size(), kind.size() - p.size() - 5));
+        if (shape == textures.end()) break;
+        t.kind = StitchingType::Texture;
+        t.texture_type = shape->second;
+        t.depth = p == "air.depth_";
+        const auto element = stitching_type(m, child(4), depth + 1);
+        if (element.kind != StitchingType::Value) throw std::runtime_error("AIR stitching texture element");
+        t.data_type = element.data_type;
+        t.name = std::string(m.text(n, 5));
+        return t;
+    }
+    // {!"air.array_type", size, alignment, attributes, element, count}
+    if (kind == "air.array_type") {
+        t.kind = StitchingType::Array;
+        t.pointee = std::make_shared<StitchingType>(stitching_type(m, child(4), depth + 1));
+        t.count = n.items.size() > 5 ? m.integer(n, 5) : 0;
+        if (!t.count) throw std::runtime_error("AIR stitching array without its length");
+        return t;
+    }
+    if (kind == "air.sampler_type") {
+        t.kind = StitchingType::Sampler;
+        return t;
+    }
+    if (kind == "air.lvalue_reference_type" || kind == "air.pointer_type") {
+        t.kind = StitchingType::Pointer;
+        t.pointee = std::make_shared<StitchingType>(stitching_type(m, child(4), depth + 1));
+        return t;
+    }
+    throw std::runtime_error("AIR stitching type " + kind + " is not supported");
+}
+}
+
+std::vector<StitchingArgument> stitching_arguments(const Module& m) {
+    const auto* visible = m.find_named("air.visible");
+    if (!visible || visible->empty()) throw std::runtime_error("AIR module without a visible function");
+    const auto& entry = m.node(visible->at(0));
+    const Metadata* info = nullptr;
+    for (auto id : entry.items)
+        if (id < m.metadata.size() && m.metadata[id].kind == Metadata::Node && m.text(m.node(id), 0) == "air.stitching_info") info = &m.node(id);
+    if (!info) throw std::runtime_error("AIR visible function without air.stitching_info");
+    std::vector<StitchingArgument> out;
+    // Operand 1 is the result's !"air.stitching_type"; the arguments follow.
+    for (size_t i = 2; i < info->items.size(); ++i) {
+        const auto& a = m.node(info->items[i]);
+        if (m.text(a, 0) != "air.stitching_argument" || a.items.size() < 3) throw std::runtime_error("AIR stitching argument");
+        const auto& typed = m.node(a.items[1]);
+        if (m.text(typed, 0) != "air.stitching_type" || typed.items.size() < 2) throw std::runtime_error("AIR stitching argument type");
+        out.push_back({std::string(m.text(a, 2)), stitching_type(m, m.node(typed.items[1]), 0)});
     }
     return out;
 }

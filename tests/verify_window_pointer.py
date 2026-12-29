@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-def verify(runner, scene, app, cache, shim, log, *, orientation="portrait"):
+def verify(runner, scene, app, cache, shim, log, *, orientation="portrait", busy_touch=False):
     scene_orientation = {"portrait": 1, "landscape": 3, "landscape-left": 4}[orientation]
     axis = "portrait" if scene_orientation == 1 else "landscape"
     logical_width, logical_height = (844, 390) if axis == "landscape" else (390, 844)
@@ -45,13 +45,14 @@ def verify(runner, scene, app, cache, shim, log, *, orientation="portrait"):
             info["UISupportedInterfaceOrientations"] = ["UIInterfaceOrientationLandscapeLeft"]
             info["CFBundleDisplayName"] = "游戏窗口 · 居中测试"
             manifest.write_bytes(plistlib.dumps(info))
+        info = plistlib.loads((Path(app) / "Info.plist").read_bytes())
         proc = subprocess.Popen([str(runner), str(scene), "--client-app", str(app), "--dyld-cache", str(cache),
                                  "--dyld-start", "--launchd-service", "com.apple.frontboard.systemappservices",
-                                 "--shim", str(shim), "--hidden-window", "--report", str(report),
+                                 "--shim", str(shim), "--hidden-window", "--mute-audio", "--report", str(report),
                                  "--device-state", str(Path(tmp) / "device"),
                                  "--display-settings", str(settings),
                                  "--capture-frame", str(frame), "--capture-frame-count", "8",
-                                 "--", "dev.ipaworkbench.native.nativemousetouch"],
+                                 "--", info["CFBundleIdentifier"]],
                                 stdout=output, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
         deadline = time.monotonic() + 100
         def wait_marker(marker):
@@ -86,11 +87,19 @@ def verify(runner, scene, app, cache, shim, log, *, orientation="portrait"):
             if len(matches) != 1 or user32.IsWindowVisible(matches[0]):
                 raise RuntimeError("expected one hidden renderer window in the test process")
             hwnd = matches[0]
+            # EnumWindows can find the zero-size parent before CreateWindowEx
+            # creates the child and fit_picture lays it out. Check dimensions
+            # after a presentation, still rejecting any incorrectly sized frame.
+            while proc.poll() is None and time.monotonic() < deadline:
+                if frame.is_file() and frame.stat().st_size >= 54:
+                    break
+                time.sleep(0.02)
+            else:
+                raise RuntimeError(f"missing first presentation, runner exit={proc.poll()}")
             rect = wintypes.RECT()
             outer = wintypes.RECT()
             if not user32.GetClientRect(hwnd, ctypes.byref(rect)) or not user32.GetWindowRect(hwnd, ctypes.byref(outer)):
                 raise ctypes.WinError(ctypes.get_last_error())
-            info = plistlib.loads((Path(app) / "Info.plist").read_bytes())
             expected = next(info[k] for k in ("CFBundleDisplayName", "CFBundleName", "CFBundleExecutable") if info.get(k))
             title = ctypes.create_unicode_buffer(1024)
             user32.GetWindowTextW(wintypes.HWND(hwnd), title, len(title))
@@ -163,15 +172,22 @@ def verify(runner, scene, app, cache, shim, log, *, orientation="portrait"):
             # A click in the black margin must not begin the guest's gesture.
             if not user32.PostMessageW(hwnd, 0x201, 1, bar + (50 if picture_width < rect.right else 5) << 16 | 20):
                 raise ctypes.WinError(ctypes.get_last_error())
-            for message, keys, x, y, marker in [(0x201, 1, 45, 100, b"mouse began"),
-                                                (0x200, 1, 60, 126, b"mouse moved"),
-                                                (0x202, 0, 60, 126, b"mouse ended in target view")]:
+            messages = [(0x201, 1, 45, 100, b"mouse began"), (0x200, 1, 60, 126, b"mouse moved")]
+            if busy_touch:
+                # WM_CANCELMODE ends capture. The next press must route anew.
+                messages.extend([(0x1F, 0, 0, 0, b"mouse cancelled in target view"),
+                                 (0x201, 1, 45, 100, b"second contact began"),
+                                 (0x200, 1, 60, 126, b"second contact moved")])
+            messages.append((0x202, 0, 60, 126, b"mouse ended in target view"))
+            for message, keys, x, y, marker in messages:
                 position = round(y * bounds.bottom / logical_height) << 16 | round(x * bounds.right / logical_width)
                 if not user32.PostMessageW(picture, message, keys, position):
                     raise ctypes.WinError(ctypes.get_last_error())
                 wait_marker(marker)
             if proc.wait(timeout=max(0, deadline-time.monotonic())):
                 raise RuntimeError("mouse sample failed after event delivery")
+            if busy_touch and Path(log).read_bytes().count(b"release entered UIKit while main thread occupied") != 2:
+                raise RuntimeError("missing cancel/up delivery while UIKit's main thread was busy")
         finally:
             if proc.poll() is None:
                 proc.kill()

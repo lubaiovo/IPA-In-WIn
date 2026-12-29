@@ -108,6 +108,11 @@ void legacy_samplers(texture t, global float *out, uint index) {
 void offset_pixels(texture t, sampler s, global float *out, uint index) {
     out[index] = sample_2d(t, s, (float2)(0.375f, 0.5f), true, (int2)((int)index - 1, 0), true, 0.0f).x;
 }
+// Texel coordinates: the centre of texel index, for a sampler made with
+// normalizedCoordinates NO (MPSImage's samplers, 21D61 MPSCore+0x42218).
+void texel_pixels(texture t, sampler s, global float *out, uint index) {
+    out[index] = sample_2d(t, s, (float2)(index + 0.5f, 0.5f), false, (int2)(0), true, 0.0f).x;
+}
 void integer_pixels(texture t, sampler s, global uint *out, uint index) {
     float2 uv = (float2)((index + 0.5f) / 4.0f, 0.5f);
     out[index] = sample_uint(t, s, uv, false, (int2)(0), true, 0).x;
@@ -171,6 +176,11 @@ void image(texture from, texture to, sampler s, uint2 p) {
     write_2d(to, (int2)(p.x, p.y), p.x < 4 ? a : b, 0);
 }
 
+// Textures over the rows of a buffer (MTLBuffer newTextureWithDescriptor:
+// offset:bytesPerRow:): one kernel writes p.x + 10 p.y, another reads back.
+void fill_texels(texture to, uint2 p) { write_2d(to, (int2)(p.x, p.y), (float4)(p.x + 10.0f * p.y), 0); }
+void read_texels(texture from, global float *out, uint2 p) { out[p.y * 4 + p.x] = read_2d(from, (int2)(p.x, p.y), 0).x; }
+
 // Writes at mipmap levels: level 1 by a constant, levels[0] and levels[1] (past
 // the texture: not written) chosen at run time.
 void mip_writes(texture to, constant uint *levels, uint2 p) {
@@ -193,6 +203,21 @@ void constexpr_samplers(texture depth, texture integers, global float *out, uint
     out[index * 3] = compare_2d(depth, (sampler)&shadow_state, 1, (float2)(u, 0.5f), 0.5f, true, (int2)(0), true, 0.0f);
     out[index * 3 + 2] = sample_depth(depth, (sampler)&shadow_state, 1, (float2)(u, 0.5f), false, (int2)(0), true, 0.0f);
     out[index * 3 + 1] = (float)sample_uint(integers, (sampler)&point_state, (float2)(u, 0.5f), false, (int2)(0), true, 0.0f).x;
+}
+// A constexpr sampler chosen at run time, as MetalFilter's colorCubeFragment2D
+// does: a select of two states, and a phi of them after a branch that stores.
+constant ulong linear_state = 0x807bff0000080a49UL;  /* clamp_to_edge, linear */
+constant ulong nearest_state = 0x807bff0000080049UL; /* clamp_to_edge, nearest */
+void sampler_choice(texture t, global float *out, uint index) {
+    const float2 uv = (float2)(0.3125f, 0.5f);
+    sampler chosen = (index & 1) ? (sampler)&linear_state : (sampler)&nearest_state;
+    out[index * 2] = sample_2d(t, chosen, uv, false, (int2)(0), true, 0.0f).x;
+    sampler merged = (sampler)&nearest_state;
+    if (index & 2) {
+        out[8 + index] = 1.0f;
+        merged = (sampler)&linear_state;
+    }
+    out[index * 2 + 1] = sample_2d(t, merged, uv, false, (int2)(0), true, 0.0f).x;
 }
 struct Vertex { float4 position; float2 uv; float3 color; uint id; };
 struct PointVertex { float4 position; float size; float tone; };

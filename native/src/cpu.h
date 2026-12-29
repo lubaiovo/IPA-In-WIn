@@ -28,6 +28,7 @@ namespace ipa {
 
 struct Process;
 class GuestThread;
+class HostSchedule;
 struct Port;
 
 // xnu-10002.81.5 osfmk/kern/work_interval.c struct work_interval. Joined
@@ -80,6 +81,10 @@ struct Fault {
     uint64_t addr = 0;
     uint64_t lr = 0;
     std::string backtrace;  // frame-pointer chain, one "  #n addr [image+off]" per line
+    // The guest executed brk: on a device, EXC_BREAKPOINT ends the process
+    // (SIGTRAP), as for any crash of its own. Other faults are this
+    // runtime's named stops.
+    bool guest_trap = false;
 };
 
 class Cpu final : public Dynarmic::A64::UserCallbacks {
@@ -100,7 +105,7 @@ public:
 
     // Ends the current Run() with the given reason.
     void stop(Stop reason);
-    void fault(const std::string& what, uint64_t pc, uint64_t addr);
+    void fault(const std::string& what, uint64_t pc, uint64_t addr, bool guest_trap = false);
     std::string backtrace(uint64_t pc) const;
     // Called from other host threads (process exit).
     void request_exit();
@@ -160,6 +165,9 @@ private:
     static constexpr std::uint32_t kHostAtomicSvc = 0x10000;
 
     std::unique_ptr<Dynarmic::A64::Jit> jit_;
+    friend class Quiescence;
+    std::shared_ptr<class Quiescence> quiescence_;
+    std::atomic<uint64_t> observed_generation_{UINT64_MAX};
     Stop pending_ = Stop::Returned;
     struct MemoryAbort { std::string description; uint64_t address; uint32_t code, syndrome; uint64_t pc; };
     std::optional<MemoryAbort> memory_abort_;
@@ -168,6 +176,10 @@ private:
 class GuestThread {
 public:
     std::shared_ptr<Port> special_reply_port;
+    // While blocked in ipc_mqueue_receive, protected by the IPC domain
+    // mutex. Remember the result of clear_wait until the waiter runs.
+    uint32_t receive_wait_name = 0;
+    bool receive_wait_interrupted = false;
     // xnu-10002.81.5 kern/thread.c ith_voucher, retained independently
     // of any IPC-space send right. Access under the IPC domain lock.
     std::shared_ptr<Port> voucher;
@@ -188,11 +200,13 @@ public:
     RunResult start(uint64_t entry, uint64_t stack, std::initializer_list<uint64_t> args = {});
     struct Usage { uint64_t user = 0, system = 0; int load = 0; }; // 100 ns units, load of 1000
     std::optional<Usage> usage(bool require_running = false);
+    uint64_t runtime(); // CPU time of the calling thread, this one, in 24 MHz ticks
     int run_state(int& suspended); // TH_STATE_* and the suspend count
-    // Called by the owning thread after start() has returned.
-    std::string stopped_backtrace() const;
-    std::string stopped_trap_arguments() const; // x16 and x0..x6 of the outermost frame
+    // Diagnostics for a caller or a peer. Only a stopped context may be read.
+    struct StopSnapshot { std::string trap, backtrace; };
+    StopSnapshot stop_snapshot();
     Cpu* current_cpu() { return depth_ >= 0 ? cpus_[size_t(depth_)].get() : nullptr; }
+    void release_cpus(); // of a thread that has ended: they hold on to the translated code
     void request_exit();
     // osfmk/kern/restartable.c act_set_ast_reset_pcs: halts this thread's
     // guest code so it checks its PC against the task's restartable ranges.
@@ -200,16 +214,81 @@ public:
     bool request_reset_pcs(); // false when no guest code runs on this thread yet
     int suspend(bool self);
     int resume();
+    int abort_safely(bool signal_ast = false);
+    bool safe_abort_pending() const { return safe_abort_.load(std::memory_order_relaxed); }
     void enter_kernel(Cpu&);
     void leave_kernel();
     void suspension_point(Cpu&);
     std::optional<ArmThreadState64> stopped_state();
     VectorState stopped_vectors(); // the thread is in the kernel, suspended or not started
+    // thread_set_state of the calling thread or of one that suspend() has stopped.
+    // False: no context to change (not started, or held inside a host call).
+    bool set_stopped_state(const ArmThreadState64* registers, const VectorState* vectors);
     void prepare_pthread(const ArmThreadState64& initial, bool suspended);
     std::atomic<bool> in_kernel{false}, reset_pcs_pending{false};
+    // Inside a host call of the shim (bridge.cpp): no guest code runs, as in
+    // a kernel entry, but without the accounting of one.
+    std::atomic<bool> in_bridge{false};
+    // ipc_tt.c: one movable control object per live thread. IPC domain
+    // mutex protects the object and local name hint, including retirement.
+    std::shared_ptr<Port> control_port;
+    uint32_t control_name = 0;
+    bool control_retired = false;
+    // Read outside the domain by waiters, invalidated before last uref
+    // loss and retirement. Exiting unrelated threads need no invalidation.
+    std::atomic<uint64_t> control_epoch{1};
+    // Read and written only by this guest thread. Positive translations
+    // for adaptive spin and unfair waits; revalidate identity and right
+    // epoch after the locked comparison. Targeted wakes always resolve.
+    struct SpinOwner {
+        uint64_t epoch = 0;
+        uint32_t name = 0;
+        std::weak_ptr<GuestThread> thread;
+    };
+    // Mach names have an 8-bit generation. Mix the higher index bits too:
+    // concurrent owners separated by one small table stride otherwise evict
+    // each other on every wait. Retain weak references only.
+    struct OwnerSet {
+        std::array<SpinOwner,4> entries{};
+        unsigned next = 0;
+    };
+    std::array<OwnerSet,32> spin_owners{};
+    OwnerSet& owner_set(uint32_t name) {
+        const uint32_t index = name >> 8;
+        return spin_owners[(index ^ (index >> 5) ^ (index >> 10)) % spin_owners.size()];
+    }
+    std::shared_ptr<GuestThread> cached_owner(uint32_t name) {
+        for (const auto& item : owner_set(name).entries) {
+            if (item.name != name) continue;
+            auto t = item.thread.lock();
+            if (t && &t->proc == &proc && t.get() != this && !t->finished &&
+                item.epoch == t->control_epoch.load()) return t;
+            break;
+        }
+        return {};
+    }
+    void cache_owner(uint32_t name, const std::shared_ptr<GuestThread>& t) {
+        auto& set = owner_set(name);
+        SpinOwner* slot = nullptr;
+        for (auto& item : set.entries) {
+            if (item.name == name) { slot = &item; break; }
+            if (!slot && (!item.name || item.thread.expired())) slot = &item;
+        }
+        if (!slot) slot = &set.entries[set.next++ % set.entries.size()];
+        *slot = {t->control_epoch.load(), name, t};
+    }
+    // osfmk/kern/thread.c thread_set_cpulimit(THREAD_CPULIMIT_BLOCK): once it has used its share of an interval, this
+    // thread waits for the next one. The members are its own; the CPU usage monitor of the task leaves such a thread out.
+    void limit_cpu(uint8_t percentage, uint64_t interval_ns);
+    void block_over_cpu_limit(); // on the way out of the kernel
+    std::atomic<bool> cpu_limited{false};
+    struct CpuLimit { // counter ticks; the share used is measured in cycles since `began`
+        uint64_t period, limit, began, last_refill, refilled, began_stamp, began_cycles;
+    } cpu_limit{};
     // Counter ticks at the last kernel entry: the workqueue treats a worker that
     // stays in the kernel past the stalled window as blocked, not active.
     std::atomic<uint64_t> kernel_entered_at{0};
+    std::atomic<uint64_t> host_blocked_at{0}; // the same for a wait in a host call (host_wait.h), 0 outside
 
     Process& proc;
     const int processor_id;
@@ -223,7 +302,17 @@ public:
 
     std::optional<Fault> fault;
     uint64_t exit_value = 0;
-    uint32_t sigmask = 0;     // blocked signals (Darwin sigset_t)
+    // XNU kern_sig.c: uu_sigmask, uu_siglist and uu_sigwait. Check for
+    // deliverable signals without locking on the JIT path. Sender metadata
+    // and sigwait state are protected by the IPC domain lock.
+    std::atomic<uint32_t> sigmask{0}, pending_signals{0};
+    struct SignalSender { uint32_t pid = 0, uid = 0; };
+    std::array<SignalSender, 32> signal_senders{};
+    uint32_t sigwait_mask = 0, sigwait_result = 0;
+    uint32_t deliverable_signals() const {
+        const auto pending = pending_signals.load(std::memory_order_relaxed);
+        return pending ? pending & ~sigmask.load(std::memory_order_relaxed) : 0;
+    }
     struct AltStack { uint64_t address = 0, size = 0; uint32_t flags = 4, pad = 0; };
     AltStack signal_stack;
     uint64_t signal_token = 0;
@@ -231,9 +320,10 @@ public:
     std::optional<uint32_t> sigsuspend_oldmask; // UT_SAS_OLDMASK, consumed at caught-signal delivery
     bool no_thread_signals = false, cancel_disabled = false;
     std::atomic<bool> cancel_pending{false};
-    bool cancel_consumed = false;
+    bool cancel_consumed = false, cancel_point = false; // !UT_NOTCANCELPT, for its own calls
     bool cancellation_requested() const { return cancel_pending.load() && !cancel_disabled; }
     bool workqueue_thread = false, workqueue_returned = false, workqueue_kill_allowed = false;
+    bool terminated = false; // bsdthread_terminate released its stack and port
     bool exec_main_thread = false;
     int workqueue_event_count = 0;
     uint64_t workqueue_event_sp = 0;
@@ -241,6 +331,7 @@ public:
     unsigned bound_bucket = 0;
     uint64_t bound_event_thread = 0; // pthread address stored by the event request
     uint64_t thread_id = 0;   // thread_selfid(), assigned by the kernel on first use
+    uint32_t latency_tier = 0, throughput_tier = 0; // THREAD_LATENCY_QOS_POLICY, THREAD_THROUGHPUT_QOS_POLICY; under waiter_priority_mutex
     uint32_t taskwatch_pid = 0; // proc_pidbind: the task whose app state this thread follows; under bsd_mutex
     std::array<char, 64> bsd_name{}; // xnu bsd/sys/bsdtask_info.h: MAXTHREADNAMESIZE
     bool bsd_name_allocated = false;  // uthread pth_name is non-NULL once a name was set
@@ -262,7 +353,15 @@ public:
     // THREAD_BACKGROUND_POLICY requests (thrp_int_darwinbg, set by the thread
     // itself, and thrp_ext_darwinbg, by another thread of its task).
     bool darwin_bg_internal = false, darwin_bg_external = false;
-    uint32_t effective_priority() const; // used under the shared kernel lock
+    // Read under the IPC domain or, for a thread immobilized in a ulock
+    // queue, under its bucket and Process::waiter_priority_mutex.
+    uint32_t effective_priority() const;
+    // Refresh under the IPC domain. Defer workq changes until start(), outside IPC.
+    void refresh_host_schedule(bool defer = false);
+    const std::shared_ptr<HostSchedule> host_schedule;
+    // mach_msg with an urgent request that waits for its reply, and what it lends to the thread that serves it.
+    bool lends_request = false;
+    std::shared_ptr<class HostLoan> request_loan;
     bool effective_darwin_bg() const;    // thep_darwinbg, under the same lock
     bool workqueue_overcommit = false;
     bool workqueue_cooperative = false;
@@ -274,11 +373,15 @@ public:
     static thread_local GuestThread* current;
 
 private:
+    // set_stopped_state inside a kernel entry: takes effect on the way out of it.
+    std::optional<ArmThreadState64> new_registers_; // guarded by cpus_mutex_, as the next
+    std::optional<VectorState> new_vectors_;
     void attach_host(); // by the host thread that runs this guest thread
     void detach_host();
     std::mutex usage_mutex_;
     void* host_handle_ = nullptr;
     std::array<uint64_t, 2> started_{};
+    uint64_t started_cycles_ = 0;
     uint64_t sampled_ = 0, sampled_at_ = 0;
     int load_ = 0;
     std::vector<std::unique_ptr<Cpu>> cpus_;
@@ -286,6 +389,7 @@ private:
     mutable std::mutex cpus_mutex_;  // guards cpus_ vector growth against request_exit()
     std::condition_variable suspension_changed_;
     unsigned user_stop_count_ = 0;
+    std::atomic<bool> safe_abort_{false}; // only THREAD_ABORTSAFE wait sites consult this
     bool parked_ = false;
     // XNU arm64/pcb.c::machine_thread_create allocates the user save area
     // before a new worker is assigned its first upcall. status.c::

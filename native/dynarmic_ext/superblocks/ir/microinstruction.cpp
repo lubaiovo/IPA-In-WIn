@@ -14,6 +14,24 @@
 
 namespace Dynarmic::IR {
 
+// New instructions have no previous uses to detach. Check the signature
+// once, and follow each Identity chain once for both type and immediacy.
+// As in SetArg, link the original producer, not the resolved one.
+Inst::Inst(Opcode opcode, std::initializer_list<Value> initial)
+        : op(opcode) {
+    const auto& info = Info();
+    ASSERT(initial.size() == info.count);
+    size_t index = 0;
+    for (const Value& arg : initial) {
+        const Value& value = arg.Resolved();
+        const bool reference = value.type == Type::Opaque;
+        const Type type = reference ? value.inner.inst->GetType() : value.type;
+        ASSERT_MSG(AreTypesCompatible(type, info.args[index]), "Inst: type {} of argument {} not compatible with operation {} ({})", type, index, op, info.args[index]);
+        if (reference) Use(arg);
+        args[index++] = arg;
+    }
+}
+
 bool Inst::IsArithmeticShift() const {
     return op == Opcode::ArithmeticShiftRight32
         || op == Opcode::ArithmeticShiftRight64;
@@ -654,20 +672,16 @@ Type Inst::GetType() const {
     return GetTypeOf(op);
 }
 
-size_t Inst::NumArgs() const {
-    return GetNumArgsOf(op);
-}
-
-Value Inst::GetArg(size_t index) const {
-    ASSERT_MSG(index < GetNumArgsOf(op), "Inst::GetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
-    ASSERT_MSG(!args[index].IsEmpty() || GetArgTypeOf(op, index) == IR::Type::Opaque, "Inst::GetArg: index {} is empty", index, args[index].GetType());
-
-    return args[index];
+[[noreturn]] void Inst::BadArgument(size_t index) const {
+    if (index >= NumArgs())
+        ASSERT_FALSE("Inst::GetArg: index {} >= number of arguments of {} ({})", index, op, NumArgs());
+    ASSERT_FALSE("Inst::GetArg: index {} is empty", index);
 }
 
 void Inst::SetArg(size_t index, Value value) {
-    ASSERT_MSG(index < GetNumArgsOf(op), "Inst::SetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
-    ASSERT_MSG(AreTypesCompatible(value.GetType(), GetArgTypeOf(op, index)), "Inst::SetArg: type {} of argument {} not compatible with operation {} ({})", value.GetType(), index, op, GetArgTypeOf(op, index));
+    const auto& info = Info();
+    ASSERT_MSG(index < info.count, "Inst::SetArg: index {} >= number of arguments of {} ({})", index, op, info.count);
+    ASSERT_MSG(AreTypesCompatible(value.GetType(), info.args[index]), "Inst::SetArg: type {} of argument {} not compatible with operation {} ({})", value.GetType(), index, op, info.args[index]);
 
     if (!args[index].IsImmediate()) {
         UndoUse(args[index]);
@@ -685,7 +699,10 @@ void Inst::Invalidate() {
 }
 
 void Inst::ClearArgs() {
-    for (auto& value : args) {
+    // Unused slots start empty. The only changes of opcode go through
+    // Invalidate, which clears all slots of the old opcode first.
+    for (size_t i = 0, n = NumArgs(); i < n; ++i) {
+        auto& value = args[i];
         if (!value.IsImmediate()) {
             UndoUse(value);
         }

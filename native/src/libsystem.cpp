@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -208,7 +209,7 @@ constexpr uint32_t kMutexSigInit = 0x32AAABA7;    // PTHREAD_MUTEX_INITIALIZER
 constexpr uint32_t kRecursiveSigInit = 0x32AAABA2;  // PTHREAD_RECURSIVE_MUTEX_INITIALIZER
 constexpr int kPthreadMutexRecursive = 2;
 
-void thread_main(std::shared_ptr<GuestThread> t, uint64_t fn, uint64_t arg) {
+void thread_main(std::shared_ptr<GuestThread> t, uint64_t fn, uint64_t arg, std::shared_ptr<std::mutex> lifecycle) {
     GuestThread::current = t.get();
     RunResult r = t->call(fn, {arg});
     Process& p = t->proc;
@@ -218,9 +219,13 @@ void thread_main(std::shared_ptr<GuestThread> t, uint64_t fn, uint64_t arg) {
         if (t->fault) p.record_fault(*t->fault);
         p.request_exit(134);
     }
-    t->finished = true;
     p.kernel.release_thread_exception_ports(*t);
-    if (t->detached) p.forget_thread(t->pthread_self());
+    {
+        std::lock_guard lock(*lifecycle);
+        t->finished = true;
+        if (!t->detached) return;
+    }
+    p.forget_thread(t->pthread_self());
 }
 
 }  // namespace
@@ -481,22 +486,35 @@ void register_libsystem(Process& proc) {
 
     // ---- pthread ----
     h.add_function("_pthread_self", [](Cpu& c) { c.ret(c.thread.pthread_self()); });
-    h.add_function("_pthread_create", [](Cpu& c) {
+    // Route A: the child can detach itself before std::thread assignment.
+    // Serialize handle publication and ownership, never the join itself.
+    auto lifecycle = std::make_shared<std::mutex>();
+    h.add_function("_pthread_create", [lifecycle](Cpu& c) {
         const uint64_t out = c.x(0), fn = c.x(2), arg = c.x(3);
         if (!writable(c, out, 8)) return;
         std::string error;
         auto t = c.proc.create_thread(c.proc.opts.thread_stack, error);
-        if (!t) return c.ret(11);  // EAGAIN
+        if (!t) return c.ret(35);  // xnu-10002.81.5 bsd/sys/errno.h EAGAIN
+        std::lock_guard lock(*lifecycle);
         c.proc.mem.store<uint64_t>(out, t->pthread_self());
-        t->host = std::thread(thread_main, t, fn, arg);
+        try { t->host = std::thread(thread_main, t, fn, arg, lifecycle); }
+        catch (const std::system_error&) {
+            c.proc.forget_thread(t->pthread_self());
+            return c.ret(35);
+        }
         c.ret(0);
     });
-    h.add_function("_pthread_join", [](Cpu& c) {
+    h.add_function("_pthread_join", [lifecycle](Cpu& c) {
         const uint64_t id = c.x(0), out = c.x(1);
         if (id == c.thread.pthread_self()) return c.ret(kEDEADLK);
         auto t = c.proc.find_thread(id);
-        if (!t || t->detached) return c.ret(kESRCH);
-        if (t->host.joinable()) t->host.join();
+        std::thread host;
+        {
+            std::lock_guard lock(*lifecycle);
+            if (!t || t->detached || !t->host.joinable()) return c.ret(kESRCH);
+            host = std::move(t->host);
+        }
+        host.join();
         if (out) {
             if (!writable(c, out, 8)) return;
             c.proc.mem.store<uint64_t>(out, t->exit_value);
@@ -504,16 +522,17 @@ void register_libsystem(Process& proc) {
         c.proc.forget_thread(id);
         c.ret(0);
     });
-    h.add_function("_pthread_detach", [](Cpu& c) {
+    h.add_function("_pthread_detach", [lifecycle](Cpu& c) {
         auto t = c.proc.find_thread(c.x(0));
-        if (!t) return c.ret(kESRCH);
-        t->detached = true;
-        if (t->finished) {
-            if (t->host.joinable()) t->host.join();
-            c.proc.forget_thread(c.x(0));
-        } else if (t->host.joinable()) {
+        bool finished;
+        {
+            std::lock_guard lock(*lifecycle);
+            if (!t || t->detached || !t->host.joinable()) return c.ret(kESRCH);
             t->host.detach();
+            t->detached = true;
+            finished = t->finished;
         }
+        if (finished) c.proc.forget_thread(c.x(0));
         c.ret(0);
     });
     h.add_function("_pthread_exit", [](Cpu& c) {

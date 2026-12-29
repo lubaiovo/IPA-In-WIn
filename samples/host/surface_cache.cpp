@@ -22,15 +22,14 @@
     std::fprintf(stderr, "surface cache line %d: %s\n", __LINE__, #expr); return 1; \
 } } while (0)
 
-static bool has_cache_mode(uint8_t* current, uint64_t size, bool write_combine) {
+// The pixels of every surface are ordinary cached pages (surface_memory.cpp).
+static bool cached(uint8_t* current, uint64_t size) {
     const auto* end = current + size;
     while (current < end) {
         MEMORY_BASIC_INFORMATION info{};
         if (VirtualQuery(current, &info, sizeof(info)) != sizeof(info) ||
             info.State != MEM_COMMIT || info.Type != MEM_MAPPED ||
-            (info.Protect & 0xff) != PAGE_READWRITE ||
-            (info.Protect & (PAGE_WRITECOMBINE | PAGE_NOCACHE)) !=
-                (write_combine ? PAGE_WRITECOMBINE : 0)) return false;
+            (info.Protect & 0xff) != PAGE_READWRITE || (info.Protect & (PAGE_WRITECOMBINE | PAGE_NOCACHE))) return false;
         auto* next = static_cast<uint8_t*>(info.BaseAddress) + info.RegionSize;
         if (next <= current) return false;
         current = next;
@@ -38,9 +37,8 @@ static bool has_cache_mode(uint8_t* current, uint64_t size, bool write_combine) 
     return true;
 }
 
-static bool has_cache_mode(const ipa::GuestMemory& memory, uint64_t address,
-                           uint64_t size, bool write_combine) {
-    return has_cache_mode(memory.ptr(address), size, write_combine);
+static bool cached(const ipa::GuestMemory& memory, uint64_t address, uint64_t size) {
+    return cached(memory.ptr(address), size);
 }
 
 static int check_mapping(ipa::GuestMemory& memory, uint64_t pixel_size, bool write_combine) {
@@ -48,20 +46,20 @@ static int check_mapping(ipa::GuestMemory& memory, uint64_t pixel_size, bool wri
     const uint64_t before = memory.mapped_bytes();
     SurfaceMemory surface;
     CHECK(map_surface_memory(memory, pixel_size, write_combine, surface));
-    CHECK(surface.pixel_size == pixel_size && surface.address && surface.state && surface.client_state && surface.storage);
+    CHECK(surface.pixel_size == pixel_size && surface.address && surface.state && surface.times && surface.storage);
     CHECK(surface.mapped_size % GuestMemory::kSectionGranularity == 0);
     CHECK(surface.state_mapped_size == (write_combine ? GuestMemory::kSectionGranularity : 0));
-    CHECK(surface.client_mapped_size == GuestMemory::kSectionGranularity);
-    CHECK(memory.mapped_bytes() == before + surface.mapped_size + surface.state_mapped_size + surface.client_mapped_size);
+    CHECK(surface.times_mapped_size == GuestMemory::kSectionGranularity);
+    CHECK(memory.mapped_bytes() == before + surface.mapped_size + surface.state_mapped_size + surface.times_mapped_size);
     CHECK(memory.permits(surface.address, pixel_size, kProtRead | kProtWrite));
     CHECK(!memory.permits(surface.address, pixel_size, kProtExec));
-    CHECK(has_cache_mode(memory, surface.address, surface.mapped_size, write_combine));
-    CHECK(has_cache_mode(memory, surface.state,
-                         write_combine ? surface.state_mapped_size : GuestMemory::kPage, false));
-    CHECK(has_cache_mode(memory, surface.client_state, surface.client_mapped_size, false));
-    CHECK(has_cache_mode(surface.storage->pixels, surface.mapped_size, write_combine));
-    CHECK(has_cache_mode(surface.storage->state,
-                         write_combine ? surface.state_mapped_size : GuestMemory::kPage, false));
+    CHECK(cached(memory, surface.address, surface.mapped_size));
+    CHECK(cached(memory, surface.state,
+                         write_combine ? surface.state_mapped_size : GuestMemory::kPage));
+    CHECK(cached(memory, surface.times, surface.times_mapped_size));
+    CHECK(cached(surface.storage->pixels, surface.mapped_size));
+    CHECK(cached(surface.storage->state,
+                         write_combine ? surface.state_mapped_size : GuestMemory::kPage));
     if (write_combine) {
         CHECK(surface.state + surface.state_mapped_size <= surface.address ||
               surface.address + surface.mapped_size <= surface.state);
@@ -75,7 +73,6 @@ static int check_mapping(ipa::GuestMemory& memory, uint64_t pixel_size, bool wri
         CHECK(pixels[i] == 0);
         pixels[i] = uint8_t(i * 37 + 11);
     }
-    // Drain WC writes before checking data or publishing synchronization state.
     _mm_mfence();
     for (uint64_t i = 0; i < pixel_size; ++i) CHECK(pixels[i] == uint8_t(i * 37 + 11));
     CHECK(memory.load<uint32_t>(surface.state) == 0);
@@ -85,12 +82,12 @@ static int check_mapping(ipa::GuestMemory& memory, uint64_t pixel_size, bool wri
     CHECK(memory.load<uint32_t>(surface.state) == 18);
     CHECK(memory.store<uint8_t>(surface.state + GuestMemory::kPage - 1, 93));
     CHECK(memory.load<uint8_t>(surface.state + GuestMemory::kPage - 1) == 93);
-    CHECK(memory.store<uint32_t>(surface.client_state + 0x28, 0x12345678));
-    CHECK(memory.load<uint32_t>(surface.client_state + 0x28) == 0x12345678);
+    CHECK(memory.store<uint32_t>(surface.times + 0x28, 0x12345678));
+    CHECK(memory.load<uint32_t>(surface.times + 0x28) == 0x12345678);
     _mm_mfence();
 
     CHECK(unmap_surface_memory(memory, surface));
-    CHECK(!memory.region_at(surface.address) && !memory.region_at(surface.state) && !memory.region_at(surface.client_state));
+    CHECK(!memory.region_at(surface.address) && !memory.region_at(surface.state) && !memory.region_at(surface.times));
     CHECK(memory.mapped_bytes() == before);
     std::printf("surface cache: %s pixels=%llu mapped=%llu state-mapped=%llu, attributes/data/release passed\n",
                 write_combine ? "write-combined" : "cached",
@@ -110,9 +107,9 @@ static int shared_lifetime(bool write_combine) {
     auto storage = first.storage;
     CHECK(map_surface_memory(receiver, storage, second));
     CHECK(second.storage == storage && source->ptr(first.address) != receiver.ptr(second.address));
-    CHECK(has_cache_mode(receiver, second.address, second.mapped_size, write_combine));
-    CHECK(has_cache_mode(receiver, second.state, page, false));
-    CHECK(has_cache_mode(receiver, second.client_state, second.client_mapped_size, false));
+    CHECK(cached(receiver, second.address, second.mapped_size));
+    CHECK(cached(receiver, second.state, page));
+    CHECK(cached(receiver, second.times, second.times_mapped_size));
     for (uint64_t at = 0; at < 5 * page; at += page) {
         CHECK(source->store<uint8_t>(first.address + at, uint8_t(at / page + 19)));
     }
@@ -127,17 +124,17 @@ static int shared_lifetime(bool write_combine) {
     auto* shared_counter = reinterpret_cast<volatile LONG*>(storage->state + 12);
     CHECK(InterlockedIncrement(shared_counter) == 32);
     CHECK(source->load<uint32_t>(first.state + 12) == 32 && receiver.load<uint32_t>(second.state + 12) == 32);
-    CHECK(source->store<uint32_t>(first.client_state + 0x28, 0x41));
-    CHECK(receiver.load<uint32_t>(second.client_state + 0x28) == 0);
-    CHECK(receiver.store<uint32_t>(second.client_state + 0x28, 0x73));
-    CHECK(source->load<uint32_t>(first.client_state + 0x28) == 0x41);
+    CHECK(source->store<uint32_t>(first.times + 0x28, 0x41));
+    CHECK(receiver.load<uint32_t>(second.times + 0x28) == 0x41);
+    CHECK(receiver.store<uint32_t>(second.times + 0x28, 0x73));
+    CHECK(source->load<uint32_t>(first.times + 0x28) == 0x73);
 
     GuestMemory::VmPageCounts aliases;
     CHECK(source->count_vm_pages(aliases) && receiver.count_vm_pages(aliases));
     GuestMemory::add_cache_pages(aliases);
-    // Five pixel pages and one global state page, plus each client's own
-    // touched state page. The second pixel/global-state aliases add no pages.
-    CHECK(aliases.active + aliases.wired == 8);
+    // Five pixel pages and one page of each shared block. The aliases of the
+    // second client add no pages.
+    CHECK(aliases.active + aliases.wired == 7);
     uint64_t resident = 0, wired = 0;
     CHECK(GuestMemory::shared_object_residency(storage->pixel_object, 0, 5 * page, resident, wired));
     CHECK(resident == 5 * page && wired == 0);
@@ -159,7 +156,7 @@ static int shared_lifetime(bool write_combine) {
     CHECK(resident == 5 * page && wired == 0);
     GuestMemory::VmPageCounts retained;
     GuestMemory::add_cache_pages(retained);
-    CHECK(retained.active == 6 && retained.wired == 0);
+    CHECK(retained.active == 7 && retained.wired == 0);
 
     // Only the export-like storage reference remains. Native state access
     // and a later import must work after both task mappings have disappeared.
@@ -171,8 +168,8 @@ static int shared_lifetime(bool write_combine) {
     CHECK(map_surface_memory(later, storage, third));
     CHECK(later.load<uint8_t>(third.address + 37) == 0xb8);
     CHECK(later.load<uint32_t>(third.state + 12) == 33);
-    CHECK(later.load<uint32_t>(third.client_state + 0x28) == 0);
-    CHECK(has_cache_mode(later, third.address, third.mapped_size, write_combine));
+    CHECK(later.load<uint32_t>(third.times + 0x28) == 0x73);
+    CHECK(cached(later, third.address, third.mapped_size));
     CHECK(unmap_surface_memory(later, third));
     std::weak_ptr<SurfaceStorage> lifetime = storage;
     third = {};
@@ -181,7 +178,7 @@ static int shared_lifetime(bool write_combine) {
     GuestMemory::VmPageCounts released;
     GuestMemory::add_cache_pages(released);
     CHECK(released.active == 0 && released.wired == 0);
-    std::printf("surface cache: %s shared pixels/state, private clients, physical dedup and export lifetime passed\n",
+    std::printf("surface cache: %s shared pixels/state, state and times of all clients, physical dedup and export lifetime passed\n",
                 write_combine ? "write-combined" : "cached");
     return 0;
 }

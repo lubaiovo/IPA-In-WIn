@@ -52,7 +52,8 @@ int main(int argc, char** argv) {
     if (getattrlist("/", &query, short_read, 4, FSOPT_PACK_INVAL_ATTRS | FSOPT_REPORT_FULLSIZE) ||
         short_read[0] != sizeof full || short_read[1] != 0xcafef00d ||
         getattrlist("/", &query, short_read, 4, FSOPT_PACK_INVAL_ATTRS) || short_read[0] != 4) return 4;
-    if (pathconf("/", _PC_FILESIZEBITS) != 8 * sizeof(off_t) ||
+    if (pathconf("/", _PC_FILESIZEBITS) != 56 || // apfs 21D61 apfs_vnop_pathconf
+
         pathconf("/absent-volume-test-entry", _PC_FILESIZEBITS) != -1 || errno != ENOENT) return 6;
     query.commonattr = 0;
     if (!getattrlist("/", &query, &full, sizeof full, 0) || errno != EINVAL ||

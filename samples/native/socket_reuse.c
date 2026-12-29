@@ -1,8 +1,11 @@
 // XNU 10002.81.5 uipc_socket.c::sosetoptlock/sogetoptlock: a nonzero
-// integer sets the option and getsockopt returns the option mask. Exercise
-// actual UDP delivery, dup sharing and the explicitly unsupported shared bind.
+// integer sets the option and getsockopt returns the option mask. in_pcb.c
+// in_pcbbind: sockets that both have it share a port. Exercise actual UDP
+// delivery, dup sharing, a shared port, and the shared port of streams, which
+// is explicitly unsupported.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -47,9 +50,24 @@ int main(int argc, char **argv) {
         b = socket(AF_INET, SOCK_DGRAM, 0);
         if (b < 0) return 10;
         if (setsockopt(b, SOL_SOCKET, SO_REUSEPORT, &value, sizeof value)) return 10;
-        puts("requesting shared binding");
+        if (bind(b, (struct sockaddr *)&address, size)) return 11;
+        int from = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sendto(from, payload, sizeof payload, 0, (struct sockaddr *)&address, size) != sizeof payload) return 14;
+        struct pollfd ready[2] = {{a, POLLIN, 0}, {b, POLLIN, 0}};
+        if (poll(ready, 2, 2000) != 1) return 15; // one of them has it, not both
+        memset(received, 0, sizeof received);
+        if (recv(ready[0].revents ? a : b, received, sizeof received, 0) != sizeof payload || memcmp(payload, received, sizeof payload)) return 16;
+        puts("SO_REUSEPORT: a datagram to a shared port reaches one socket");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "streams")) {
+        int one = socket(AF_INET, SOCK_STREAM, 0), two = socket(AF_INET, SOCK_STREAM, 0);
+        address.sin_port = 0;
+        if (setsockopt(one, SOL_SOCKET, SO_REUSEPORT, &value, sizeof value) || setsockopt(two, SOL_SOCKET, SO_REUSEPORT, &value, sizeof value) ||
+            bind(one, (struct sockaddr *)&address, size) || getsockname(one, (struct sockaddr *)&address, &size)) return 17;
+        puts("requesting shared binding of streams");
         fflush(stdout);
-        bind(b, (struct sockaddr *)&address, size);
+        bind(two, (struct sockaddr *)&address, size);
         return 11; // This boundary must stop explicitly, never fake success.
     }
     int c = socket(AF_INET, SOCK_DGRAM, 0);

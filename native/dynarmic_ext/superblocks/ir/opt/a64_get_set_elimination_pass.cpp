@@ -33,6 +33,20 @@ static std::optional<IR::Opcode> ExitStoreFor(IR::Opcode set) {
 void A64GetSetElimination(IR::Block& block) {
     using Iterator = IR::Block::iterator;
 
+    // Like MayHaveSideEffects in DCE, these queries only inspect the opcode.
+    struct Clobbers {
+        bool flags, registers;
+    };
+    static const auto clobbers = [] {
+        std::array<Clobbers, IR::OpcodeCount> table{};
+        for (size_t i = 0; i < table.size(); ++i) {
+            const IR::Inst inst(static_cast<IR::Opcode>(i));
+            table[i] = {inst.ReadsFromCPSR() || inst.WritesToCPSR(),
+                        inst.ReadsFromCoreRegister() || inst.WritesToCoreRegister()};
+        }
+        return table;
+    }();
+
     // Side exits so far. A store that the rest of the block does not need is
     // only made by the exits between it and the next store of that register.
     std::vector<Iterator> exits;
@@ -242,10 +256,11 @@ void A64GetSetElimination(IR::Block& block) {
             break;
         }
         default: {
-            if (inst->ReadsFromCPSR() || inst->WritesToCPSR()) {
+            const auto effects = clobbers.at(static_cast<size_t>(inst->GetOpcode()));
+            if (effects.flags) {
                 nzcv_info = {};
             }
-            if (inst->ReadsFromCoreRegister() || inst->WritesToCoreRegister()) {
+            if (effects.registers) {
                 reg_info = {};
                 vec_info = {};
                 sp_info = {};

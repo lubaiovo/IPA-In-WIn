@@ -61,7 +61,11 @@ static int check_wider_predicates(void) {
     WIDE_CHECK("fmov d0, %2", "fccmpe d0, d0, #10, eq", snan64, 0, 10, 0);
     WIDE_CHECK("fmov d0, %2", "fccmpe d0, d0, #10, eq", snan64, 1, 3, 1);
 #undef WIDE_CHECK
-    return 0;
+    // Rewriting FPCR must not clear the pending Invalid exception.
+    __asm__ volatile("mrs x9, fpcr\n msr fpsr, xzr\n fmov d0, %1\n fcmp d0, d0\n"
+                     "msr fpcr, x9\n mrs %0, fpsr"
+                     : "=r"(status) : "r"(snan64) : "x9", "v0", "cc", "memory");
+    return status != 1;
 }
 
 int main(void) {

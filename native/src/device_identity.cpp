@@ -1,7 +1,7 @@
 #include "device_identity.h"
 #include <windows.h>
 #include <bcrypt.h>
-#include <winsqlite/winsqlite3.h>
+#include "state_database.h"
 #include <array>
 #include <memory>
 #include <stdexcept>
@@ -9,10 +9,8 @@ namespace ipa {
 std::string device_udid(const std::filesystem::path& state, bool renew) {
     if (state.empty()) throw std::runtime_error("missing virtual device state");
     std::filesystem::create_directories(state);
-    const auto file = (state / "device-identity.sqlite3").u8string();
     sqlite3* raw = nullptr;
-    const int opened = sqlite3_open_v2(reinterpret_cast<const char*>(file.c_str()), &raw,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+    const int opened = open_state_database(state / "device-identity.sqlite3", &raw);
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
     auto check = [&](int code) { if (code != SQLITE_OK) throw std::runtime_error(raw ? sqlite3_errmsg(raw) : "device identity database unavailable"); };
     check(opened); check(sqlite3_busy_timeout(raw, 10000));

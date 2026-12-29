@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include "ipc_mutex.h"
 #include <string>
 #include <vector>
 
@@ -13,6 +14,9 @@ class GuestMemory;
 struct Port;
 struct SurfaceObject;
 struct IpcDomain;
+struct CfValue;
+struct SurfacePool;
+bool ensure_surface_pool(const IpcDomain&, SurfacePool&, const CfValue&);
 // xnu mach/task_info.h rev3, uncompressed slots for each VM_LEDGER_TAG.
 struct SurfaceLedger {
     std::array<int64_t, 6> nonvolatile{}, other{};
@@ -29,7 +33,7 @@ uint32_t import_surface(Cpu&, Port&, const std::shared_ptr<SurfaceObject>&,
 constexpr size_t surface_reply_size = 0xa68;
 uint32_t create_surface(Cpu&, Port&, IpcDomain&, const std::vector<uint8_t>& request,
                         std::array<uint8_t, surface_reply_size>& output, std::string& missing);
-uint32_t surface_trap(Cpu&, Port&, std::unique_lock<std::mutex>&, std::string& missing);
+uint32_t surface_trap(Cpu&, Port&, IpcLock&, std::string& missing);
 uint32_t change_surface_value(Cpu&, Port&, const std::vector<uint8_t>& request,
                            uint32_t& generation, std::string& missing);
 uint32_t copy_surface_values(Cpu&, Port&, const std::vector<uint8_t>& request,

@@ -1,6 +1,9 @@
 #include "display_settings.h"
 #include "display_profiles.h"
+#include "scene_orientation.h"
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #define BOOST_ALL_NO_LIB
 #include <boost/json/src.hpp>
 #include <boost/uuid/name_generator_sha1.hpp>
@@ -15,22 +18,96 @@ namespace json = boost::json;
 
 std::filesystem::path library_directory(const std::filesystem::path& runner) {
     auto directory = std::filesystem::absolute(runner).parent_path();
-    const auto build_dir = std::filesystem::u8path(dev_build_dir);
-    if (std::filesystem::exists(build_dir) && std::filesystem::equivalent(directory, build_dir))
+    // On other computers that drive letter may belong to an empty or a locked drive, which is no reason to stop.
+    std::error_code elsewhere;
+    if (std::filesystem::equivalent(directory, std::filesystem::u8path(dev_build_dir), elsewhere))
         directory = std::filesystem::u8path(dev_library_dir);
     return directory;
 }
 
+static json::object read_settings(const std::filesystem::path& runner, const std::filesystem::path& override_path) {
+    const auto path = override_path.empty() ? library_directory(runner) / "settings.json" : override_path;
+    if (override_path.empty() && !std::filesystem::exists(path)) return {};
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open library display settings: " + path.string());
+    const std::string bytes{std::istreambuf_iterator<char>(in), {}};
+    return json::parse(bytes).as_object();
+}
+
+DeviceSettings load_device_settings(const std::filesystem::path& runner, const std::filesystem::path& override_path) {
+    const auto settings = read_settings(runner, override_path);
+    // These end up in property lists and in paths of the guest.
+    const auto plain = [](const json::value& value, const char* name) {
+        const std::string text(value.as_string());
+        const bool path = !std::strcmp(name, "time_zone"); // "America/Argentina/Buenos_Aires", "Etc/GMT+8"
+        if (text.empty() || text.size() > 64 || text.front() == '/' || text.back() == '/' || !std::all_of(text.begin(), text.end(), [&](unsigned char c) {
+                return (c < 128 && std::isalnum(c)) || c == '-' || (path && (c == '/' || c == '_' || c == '+')); }))
+            throw std::runtime_error(std::string("invalid device setting: ") + name);
+        return text;
+    };
+    const auto text = [&](const char* name) {
+        const auto* value = settings.if_contains(name);
+        return value ? plain(*value, name) : std::string();
+    };
+    const auto choice = [&](const char* name, std::initializer_list<const char*> known) {
+        const auto value = text(name);
+        if (!value.empty() && std::find(known.begin(), known.end(), value) == known.end())
+            throw std::runtime_error(std::string("invalid device setting: ") + name);
+        return value;
+    };
+    const auto flag = [&](const char* name) {
+        const auto* value = settings.if_contains(name);
+        return value && value->as_bool();
+    };
+    DeviceSettings device;
+    if (const auto* languages = settings.if_contains("languages"))
+        for (const auto& language : languages->as_array()) device.languages.push_back(plain(language, "languages"));
+    device.region = text("region");
+    device.calendar = choice("calendar", {"gregorian", "japanese", "buddhist"});
+    device.time_zone = text("time_zone");
+    if (const auto clock = choice("clock", {"12", "24"}); !clock.empty()) device.clock_24_hours = clock == "24";
+    device.temperature = choice("temperature", {"celsius", "fahrenheit"});
+    device.measurement = choice("measurement", {"metric", "us", "uk"});
+    if (const auto* day = settings.if_contains("first_weekday")) {
+        device.first_weekday = int(day->as_int64());
+        if (device.first_weekday < 1 || device.first_weekday > 7) throw std::runtime_error("invalid device setting: first_weekday");
+    }
+    device.text_size = choice("text_size", {"XS", "S", "M", "L", "XL", "XXL", "XXXL", "AccessibilityM", "AccessibilityL",
+                                            "AccessibilityXL", "AccessibilityXXL", "AccessibilityXXXL"});
+    device.bold_text = flag("bold_text");
+    device.increase_contrast = flag("increase_contrast");
+    device.reduce_motion = flag("reduce_motion");
+    device.dark = choice("interface_style", {"light", "dark"}) == "dark";
+    if (const auto* place = settings.if_contains("location")) {
+        const auto& at = place->as_object();
+        device.location = {at.at("latitude").to_number<double>(), at.at("longitude").to_number<double>()};
+        if (!(std::abs(device.location->latitude) <= 90 && std::abs(device.location->longitude) <= 180))
+            throw std::runtime_error("invalid device setting: location");
+    }
+    return device;
+}
+
+// 21D61 SpringBoardHome +[UISApplicationSupportDisplayEdgeInfo _sbh_displayEdgeInfoForScreenType:] 0x1d2f21c50. A device
+// with a home button has none; SpringBoard then makes room for the status bar (0x1d395be70).
+std::string scene_edges(const IPADisplayConfig& display) {
+    const auto catalog = json::parse(profile_catalog).as_object();
+    std::string key = "custom";
+    for (const auto& [name, value] : catalog.at("profiles").as_object()) {
+        const auto& profile = value.as_array();
+        const auto w = uint32_t(profile[1].as_int64()), h = uint32_t(profile[2].as_int64());
+        if (name != "custom" && std::minmax(w, h) == std::minmax(display.width_points, display.height_points)) key = name;
+    }
+    std::string text;
+    for (const auto& edge : catalog.at("edges").at(key).as_array()) {
+        if (!text.empty()) text += ',';
+        text += std::to_string(edge.as_int64());
+    }
+    return text;
+}
+
 IPADisplayConfig load_display_settings(const std::filesystem::path& runner, const std::filesystem::path& override_path,
                                        const PlistStringArrays& arrays, int& scene_orientation, double& window_scale) {
-    auto path = override_path.empty() ? library_directory(runner) / "settings.json" : override_path;
-    json::object settings;
-    if (!override_path.empty() || std::filesystem::exists(path)) {
-        std::ifstream in(path, std::ios::binary);
-        if (!in) throw std::runtime_error("cannot open library display settings: " + path.string());
-        const std::string bytes{std::istreambuf_iterator<char>(in), {}};
-        settings = json::parse(bytes).as_object();
-    }
+    const auto settings = read_settings(runner, override_path);
     auto string_setting = [&](const char* name, const char* fallback) -> std::string {
         const auto* v = settings.if_contains(name);
         return v ? std::string(v->as_string()) : fallback;
@@ -48,6 +125,8 @@ IPADisplayConfig load_display_settings(const std::filesystem::path& runner, cons
     const auto catalog = json::parse(profile_catalog).as_object();
     const auto& profiles = catalog.at("profiles").as_object();
     auto key = string_setting("profile", "iphone13");
+    // SpringBoard shows it on an iPad as an iPhone in the middle of the screen. Here the window is that iPhone.
+    if (key == "ipad" && phone_only(arrays)) key = "iphone13";
     const auto* entry = profiles.if_contains(key);
     if (!entry) throw std::runtime_error("unknown display profile: " + key);
     const auto& profile = entry->as_array();
@@ -55,25 +134,7 @@ IPADisplayConfig load_display_settings(const std::filesystem::path& runner, cons
     if (orientation != "portrait" && orientation != "landscape") throw std::runtime_error("invalid display orientation");
     auto w = int_setting("width", 390, 240, 2048), h = int_setting("height", 844, 240, 2048);
     if (key != "custom") { w = uint32_t(profile[1].as_int64()); h = uint32_t(profile[2].as_int64()); }
-    // UIApplication.h maps landscape right to 3 and landscape left to 4.
-    // Prefer the configured axis when supported, then the app's first valid choice.
-    scene_orientation = orientation == "landscape" ? 3 : 1;
-    const std::string orientations = "UISupportedInterfaceOrientations";
-    auto it = arrays.find(orientations + (key == "ipad" ? "~ipad" : "~iphone"));
-    if (it == arrays.end()) it = arrays.find(orientations);
-    if (it != arrays.end()) {
-        int first = 0;
-        for (const auto& value : it->second) {
-            const std::string_view names[] = {"UIInterfaceOrientationPortrait", "UIInterfaceOrientationPortraitUpsideDown",
-                                              "UIInterfaceOrientationLandscapeRight", "UIInterfaceOrientationLandscapeLeft"};
-            auto found = std::find(std::begin(names), std::end(names), value);
-            if (found == std::end(names)) continue;
-            int candidate = int(found - std::begin(names)) + 1;
-            if (!first) first = candidate;
-            if ((candidate >= 3) == (orientation == "landscape")) { first = candidate; break; }
-        }
-        if (first) scene_orientation = first;
-    }
+    scene_orientation = choose_scene_orientation(arrays,key == "ipad",orientation == "landscape");
     if ((scene_orientation >= 3 && w < h) || (scene_orientation <= 2 && w > h)) std::swap(w,h);
     IPADisplayConfig config{};
     config.width_points = w;

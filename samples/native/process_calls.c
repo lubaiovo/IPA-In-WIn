@@ -96,7 +96,13 @@ static int identity(void) {
     CHECK(!setuid(getuid()) && setuid(0) == -1 && errno == EPERM && !setgid(getgid()));
     gid_t groups[16];
     CHECK(getgroups(0, NULL) >= 1 && getgroups(16, groups) >= 1 && groups[0] == getgid());
-    CHECK(getpgrp() == getpgid(0) && getsid(0) >= 0);
+    // launchd starts each task with POSIX_SPAWN_SETSID: it leads a session and
+    // a process group of its own, and cannot leave them.
+    const pid_t me = getpid();
+    CHECK(getpgrp() == me && getpgid(0) == me && getpgid(me) == me && getsid(0) == me && getsid(me) == me);
+    CHECK(getpgid(99999) == -1 && errno == ESRCH && getsid(99999) == -1 && errno == ESRCH);
+    CHECK(setsid() == -1 && errno == EPERM && setpgid(0, 0) == -1 && errno == EPERM);
+    CHECK(setpgid(99999, 0) == -1 && errno == ESRCH);
     CHECK(getdtablesize() >= 256);
     errno = 0;
     CHECK(getpriority(PRIO_PROCESS, 0) == 0 && !errno && !setpriority(PRIO_PROCESS, 0, 5) && getpriority(PRIO_PROCESS, 0) == 5);

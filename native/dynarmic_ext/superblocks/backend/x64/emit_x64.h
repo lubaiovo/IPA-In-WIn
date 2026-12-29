@@ -14,6 +14,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include <boost/container/flat_set.hpp>
+#include <boost/container/small_vector.hpp>
 #include <mcl/bitsizeof.hpp>
 #include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
@@ -63,7 +65,9 @@ struct EmitContext {
     RegAlloc& reg_alloc;
     IR::Block& block;
 
-    std::vector<std::function<void()>> deferred_emits;
+    // Keep short lists in the block's own context. Longer lists grow
+    // normally, without sharing storage with another emission.
+    boost::container::small_vector<std::function<void()>, 4> deferred_emits;
 
     /// The NZCV value that the host flags hold at this point.
     struct {
@@ -73,7 +77,8 @@ struct EmitContext {
         u8 fp_condition = 0;
     } flags;
     /// NZCV values that are used only while the host flags hold them.
-    std::unordered_set<const IR::Inst*> flags_only;
+    using FlagList = boost::container::small_vector<const IR::Inst*, 4>;
+    boost::container::flat_set<const IR::Inst*, std::less<const IR::Inst*>, FlagList> flags_only;
     /// Host condition code for `cond`, after the instructions to prepare the flags.
     u8 UseCondition(BlockOfCode& code, IR::Cond cond, IR::Inst* nzcv, Argument& arg);
     /// The same with an NZCV value in RAX.

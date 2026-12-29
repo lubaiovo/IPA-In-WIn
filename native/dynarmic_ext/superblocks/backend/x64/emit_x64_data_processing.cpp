@@ -4,6 +4,7 @@
  */
 
 #include <cstddef>
+#include <iterator>
 #include <type_traits>
 
 #include <mcl/assert.hpp>
@@ -53,7 +54,26 @@ void EmitX64::EmitPack2x64To1x128(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitLeastSignificantWord(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
-    // TODO: DefineValue directly on Argument
+    // A W branch reads only the low bits. Other consumers may rely on
+    // a cleared upper half, so alias the X value only for this single use.
+    if (inst->UseCount() == 1) {
+        auto next = std::next(IR::Block::iterator(inst));
+        IR::Inst* source = inst;
+        const auto consumes = [&] {
+            return next != ctx.block.end() && next->NumArgs() && !next->GetArg(0).IsImmediate()
+                && next->GetArg(0).GetInst() == source;
+        };
+        // Get/set elimination replaces the W read with an identity.
+        if (consumes() && next->GetOpcode() == IR::Opcode::Identity && next->UseCount() == 1) {
+            source = &*next++;
+        }
+        if (consumes() && (next->GetOpcode() == IR::Opcode::A64ExitIfBit32 || next->GetOpcode() == IR::Opcode::A64ExitIfZero32)
+            && args[0].IsInGpr()) {
+            ctx.reg_alloc.DefineValue(inst, args[0]);
+            return;
+        }
+    }
+
     const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
     const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
     code.mov(result.cvt32(), source.cvt32());
@@ -180,7 +200,7 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
         condition = ctx.UseCondition(code, cond, nzcv, args[3]);
     } else {
         if (!nzcv) {
-            code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+            code.mov(eax, dword[code.State() + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
         }
         condition = ctx.LoadCondition(code, cond);
     }
@@ -918,6 +938,12 @@ static Xbyak::Reg64 DoNZCV(BlockOfCode& code, RegAlloc& reg_alloc, IR::Inst* nzc
     return nzcv;
 }
 
+// x86-64 sign-extends the imm32 of a 64-bit ALU instruction.
+// Complementing the immediate for ADC commutes with that extension.
+static bool IsALUImmediate(const Argument& arg, int bitsize) {
+    return bitsize == 32 ? arg.IsImmediate() : arg.FitsInImmediateS32();
+}
+
 static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
     const auto carry_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp);
     const auto overflow_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetOverflowFromOp);
@@ -953,8 +979,8 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     const Xbyak::Reg8 carry = DoCarry(ctx.reg_alloc, carry_in, carry_inst);
     const Xbyak::Reg8 overflow = overflow_inst ? ctx.reg_alloc.ScratchGpr().cvt8() : Xbyak::Reg8{-1};
 
-    if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-        const u32 op_arg = args[1].GetImmediateU32();
+    if (IsALUImmediate(args[1], bitsize)) {
+        const u32 op_arg = u32(args[1].GetImmediateU64());
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
                 code.stc();
@@ -1041,19 +1067,27 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     bool invert_output_carry = true;
 
     if (is_cmp) {
-        if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-            const u32 op_arg = args[1].GetImmediateU32();
+        if (IsALUImmediate(args[1], bitsize)) {
+            const u32 op_arg = u32(args[1].GetImmediateU64());
             code.cmp(result, op_arg);
         } else {
             OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
             op_arg.setBit(bitsize);
             code.cmp(result, *op_arg);
         }
-    } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-        const u32 op_arg = args[1].GetImmediateU32();
+    } else if (IsALUImmediate(args[1], bitsize)) {
+        const u32 op_arg = u32(args[1].GetImmediateU64());
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
-                code.sub(result, op_arg);
+                // For a positive signed imm32, adding its negative
+                // gives the same N/Z/V and sets CF directly to ARM C.
+                // Leave pure comparisons and flags-only uses alone.
+                if (nzcv_inst && !only_flags && op_arg != 0 && op_arg <= 0x7fffffff) {
+                    code.add(result, 0u - op_arg);
+                    invert_output_carry = false;
+                } else {
+                    code.sub(result, op_arg);
+                }
             } else {
                 code.add(result, ~op_arg);
                 invert_output_carry = false;
@@ -1087,7 +1121,10 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
             code.cmc();
         }
         code.lahf();
-        code.seto(code.al);
+        // DoNZCV already cleared AL. Comparing with zero cannot overflow.
+        if (!is_cmp || !args[1].IsImmediate() || args[1].GetImmediateU64() != 0) {
+            code.seto(code.al);
+        }
         ctx.reg_alloc.DefineValue(nzcv_inst, nzcv);
         ctx.flags = {nzcv_inst, false};
     }

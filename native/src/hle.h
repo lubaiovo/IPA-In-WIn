@@ -41,7 +41,7 @@ public:
     std::optional<uint64_t> lookup(const std::string& library, const std::string& symbol) override;
     void dispatch(Cpu& cpu, uint64_t id);
 
-    uint64_t return_trap() const { return stub_address(kReturnId); }
+    uint64_t return_trap();
     std::optional<std::string> name_at(uint64_t addr) const;
     bool trace = false;
 
@@ -67,6 +67,7 @@ private:
     std::unordered_map<std::string, size_t> functions_;
     std::unordered_map<std::string, uint64_t> data_;
     uint64_t data_next_;
+    bool stubs_mapped_ = false, data_mapped_ = false; // the areas are mapped when the first symbol needs them
 };
 
 }  // namespace ipa

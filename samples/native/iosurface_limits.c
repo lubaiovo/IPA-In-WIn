@@ -165,8 +165,50 @@ static int create_pixels(void) {
     return 0;
 }
 
+// kIOSurfaceClientAddress ("IOSurfaceAddress", as CoreImage passes it with
+// the size, pitch and format): the surface is the creator's own pages. The
+// kext maps them anew; the base keeps the address's offset in its page, and
+// the pages outlive the creator's mapping (21D61 IOSurface 0xfffffff029cef0c0,
+// 0xfffffff029cf4c60, 0xfffffff029d00fa0).
+static CFNumberRef number64(uint64_t value) { return CFNumberCreate(NULL, kCFNumberSInt64Type, &value); }
+static int client_address(void) {
+    vm_address_t memory = 0;
+    const vm_size_t length = 4 * vm_page_size;
+    if (vm_allocate(mach_task_self(), &memory, length, VM_FLAGS_ANYWHERE)) return 41;
+    unsigned char *pixels = (unsigned char *)memory + 0x100;
+    const uint64_t width = 64, height = 40, pitch = 256, size = pitch * height;
+    for (uint64_t i = 0; i < size; ++i) pixels[i] = (unsigned char)(i * 7 + 3);
+    const void *keys[] = {CFSTR("IOSurfaceAddress"), kIOSurfaceAllocSize, kIOSurfaceBytesPerRow, kIOSurfaceWidth,
+                          kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceBytesPerElement};
+    const void *values[] = {number64((uintptr_t)pixels), number64(size), number64(pitch), number64(width),
+                            number64(height), number64('BGRA'), number64(4)};
+    CFDictionaryRef props = CFDictionaryCreate(NULL, keys, values, 7, &kCFTypeDictionaryKeyCallBacks,
+                                               &kCFTypeDictionaryValueCallBacks);
+    for (int i = 0; i < 7; ++i) CFRelease(values[i]);
+    IOSurfaceRef surface = IOSurfaceCreate(props);
+    CFRelease(props);
+    if (!surface) return 42;
+    unsigned char *base = IOSurfaceGetBaseAddress(surface);
+    if (!base || ((uintptr_t)base & (vm_page_size - 1)) != 0x100 || IOSurfaceGetBytesPerRow(surface) != pitch ||
+        IOSurfaceGetAllocSize(surface) != size) return 43;
+    if (memcmp(base, pixels, size)) return 44;
+    if (IOSurfaceLock(surface, 0, NULL)) return 45;
+    base[5] = 0xa5;
+    if (IOSurfaceUnlock(surface, 0, NULL) || pixels[5] != 0xa5) return 46;
+    pixels[size - 1] = 0x5a;
+    if (base[size - 1] != 0x5a) return 47;
+    // The surface keeps the pages after the creator's mapping goes away.
+    if (vm_deallocate(mach_task_self(), memory, length)) return 48;
+    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) || base[5] != 0xa5 || base[size - 1] != 0x5a ||
+        base[7] != (unsigned char)(7 * 7 + 3) || IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL)) return 49;
+    CFRelease(surface);
+    puts("IOSurface over client memory shares its pages at in-page offset 0x100 and keeps them");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "pixels")) return create_pixels();
+    if (argc == 2 && !strcmp(argv[1], "client")) return client_address();
     size_t width = IOSurfaceGetPropertyMaximum(kIOSurfaceWidth);
     size_t height = IOSurfaceGetPropertyMaximum(kIOSurfaceHeight);
     size_t pitch = IOSurfaceGetPropertyAlignment(kIOSurfaceBytesPerRow);

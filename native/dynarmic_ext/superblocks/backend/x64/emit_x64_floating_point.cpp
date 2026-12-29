@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <optional>
@@ -28,6 +29,7 @@
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/common/fp/fpsr.h"
 #include "dynarmic/common/fp/info.h"
+#include "dynarmic/common/fp/ipa_half_lanes.h"
 #include "dynarmic/common/fp/op.h"
 #include "dynarmic/common/fp/op/FPToFixed.h"
 #include "dynarmic/common/fp/process_exception.h"
@@ -716,12 +718,12 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     code.mov(code.ABI_PARAM4.cvt32(), ctx.FPCR().Value());
 #ifdef _WIN32
                     code.sub(rsp, 16 + ABI_SHADOW_SPACE);
-                    code.lea(rax, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
-                    code.mov(qword[rsp + ABI_SHADOW_SPACE], rax);
+                    code.lea(rax, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                    code.mov(qword[rsp + code.StackArguments()], rax);
                     code.CallFunction(fallback_fn);
                     code.add(rsp, 16 + ABI_SHADOW_SPACE);
 #else
-                    code.lea(code.ABI_PARAM5, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                    code.lea(code.ABI_PARAM5, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
                     code.CallFunction(fallback_fn);
 #endif
                     code.movq(result, code.ABI_RETURN);
@@ -825,12 +827,12 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     code.mov(code.ABI_PARAM4.cvt32(), ctx.FPCR().Value());
 #ifdef _WIN32
     ctx.reg_alloc.AllocStackSpace(16 + ABI_SHADOW_SPACE);
-    code.lea(rax, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
-    code.mov(qword[rsp + ABI_SHADOW_SPACE], rax);
+    code.lea(rax, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.mov(qword[rsp + code.StackArguments()], rax);
     code.CallFunction(fallback_fn);
     ctx.reg_alloc.ReleaseStackSpace(16 + ABI_SHADOW_SPACE);
 #else
-    code.lea(code.ABI_PARAM5, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM5, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(fallback_fn);
 #endif
 }
@@ -949,7 +951,7 @@ static void EmitFPRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.HostCall(inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM3, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM3, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPRecipEstimate<FPT>);
 }
 
@@ -972,7 +974,7 @@ static void EmitFPRecipExponent(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.HostCall(inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM3, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM3, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPRecipExponent<FPT>);
 }
 
@@ -1030,7 +1032,7 @@ static void EmitFPRecipStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
                 code.movq(code.ABI_PARAM1, operand1);
                 code.movq(code.ABI_PARAM2, operand2);
                 code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-                code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
                 code.CallFunction(&FP::FPRecipStepFused<FPT>);
                 code.movq(result, code.ABI_RETURN);
                 ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
@@ -1059,7 +1061,7 @@ static void EmitFPRecipStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
 
     ctx.reg_alloc.HostCall(inst, args[0], args[1]);
     code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPRecipStepFused<FPT>);
 }
 
@@ -1075,19 +1077,68 @@ void EmitX64::EmitFPRecipStepFused64(EmitContext& ctx, IR::Inst* inst) {
     EmitFPRecipStepFused<64>(code, ctx, inst);
 }
 
+// Rounds value to the nearest integer, halves away from zero. Every step is exact, so neither the rounding mode nor the
+// exception flags matter; only a signalling NaN raises Invalid. Uses xmm0.
+template<size_t fsize>
+static void EmitRoundTieAway(BlockOfCode& code, Xbyak::Xmm value, Xbyak::Xmm tmp) {
+    static_assert(fsize == 32 || fsize == 64);
+    constexpr int truncate = 0b1011;
+    const auto constant = [&](u64 f64, u64 f32) { return code.Const(xword, fsize == 64 ? f64 : f32); };
+
+    // tmp: the magnitude, or zero if it has no fraction bits (2^52 or 2^23 and more, infinity, NaN).
+    code.movaps(xmm0, value);
+    code.andps(xmm0, constant(0x7FFF'FFFF'FFFF'FFFF, 0x7FFF'FFFF));
+    code.movdqa(tmp, xmm0);
+    if constexpr (fsize == 64) {
+        code.pcmpgtq(tmp, constant(0x4330'0000'0000'0000, 0));
+    } else {
+        code.pcmpgtd(tmp, constant(0, 0x4B00'0000));
+    }
+    code.pandn(tmp, xmm0);
+
+    // tmp: one with the sign of value if the fraction is a half or more, else zero with that sign.
+    FCODE(rounds)(xmm0, tmp, truncate);
+    FCODE(subs)(tmp, xmm0);
+    FCODE(cmpnlts)(tmp, constant(0x3FE0'0000'0000'0000, 0x3F00'0000));
+    code.andps(tmp, constant(0x3FF0'0000'0000'0000, 0x3F80'0000));
+    code.movaps(xmm0, value);
+    code.andps(xmm0, constant(0x8000'0000'0000'0000, 0x8000'0000));
+    code.orps(tmp, xmm0);
+
+    FCODE(rounds)(value, value, truncate);
+    FCODE(adds)(value, tmp);
+}
+
 static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t fsize) {
     const auto rounding_mode = static_cast<FP::RoundingMode>(inst->GetArg(1).GetU8());
     const bool exact = inst->GetArg(2).GetU1();
     const auto round_imm = ConvertRoundingModeToX64Immediate(rounding_mode);
 
-    if (fsize != 16 && code.HasHostFeature(HostFeature::SSE41) && round_imm && !exact) {
+    if (fsize != 16 && !exact && rounding_mode == FP::RoundingMode::ToNearest_TieAwayFromZero && code.HasHostFeature(HostFeature::SSE42)) {
+        const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
         if (fsize == 64) {
             FPTwoOp<64>(code, ctx, inst, [&](Xbyak::Xmm result) {
-                code.roundsd(result, result, *round_imm);
+                EmitRoundTieAway<64>(code, result, tmp);
             });
         } else {
             FPTwoOp<32>(code, ctx, inst, [&](Xbyak::Xmm result) {
-                code.roundss(result, result, *round_imm);
+                EmitRoundTieAway<32>(code, result, tmp);
+            });
+        }
+
+        return;
+    }
+
+    if (fsize != 16 && code.HasHostFeature(HostFeature::SSE41) && round_imm) {
+        // Bit 3: no precision exception. Arm FPRoundInt reports Inexact only if exact (FRINTX).
+        const int imm = *round_imm | (exact ? 0 : 0b1000);
+        if (fsize == 64) {
+            FPTwoOp<64>(code, ctx, inst, [&](Xbyak::Xmm result) {
+                code.roundsd(result, result, imm);
+            });
+        } else {
+            FPTwoOp<32>(code, ctx, inst, [&](Xbyak::Xmm result) {
+                code.roundss(result, result, imm);
             });
         }
 
@@ -1123,7 +1174,7 @@ static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, siz
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.HostCall(inst, args[0]);
-    code.lea(code.ABI_PARAM2, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM2, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
     code.CallFunction(lut.at(std::make_tuple(fsize, rounding_mode, exact)));
 }
@@ -1288,7 +1339,7 @@ static void EmitFPRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
                 ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
                 code.movq(code.ABI_PARAM1, operand);
                 code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-                code.lea(code.ABI_PARAM3, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                code.lea(code.ABI_PARAM3, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
                 code.CallFunction(&FP::FPRSqrtEstimate<FPT>);
                 code.movq(result, rax);
                 ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
@@ -1302,7 +1353,7 @@ static void EmitFPRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         ctx.reg_alloc.HostCall(inst, args[0]);
         code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-        code.lea(code.ABI_PARAM3, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+        code.lea(code.ABI_PARAM3, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
         code.CallFunction(&FP::FPRSqrtEstimate<FPT>);
     }
 }
@@ -1372,7 +1423,7 @@ static void EmitFPRSqrtStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
                 code.movq(code.ABI_PARAM1, operand1);
                 code.movq(code.ABI_PARAM2, operand2);
                 code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-                code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
                 code.CallFunction(&FP::FPRSqrtStepFused<FPT>);
                 code.movq(result, code.ABI_RETURN);
                 ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
@@ -1402,7 +1453,7 @@ static void EmitFPRSqrtStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
 
     ctx.reg_alloc.HostCall(inst, args[0], args[1]);
     code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPRSqrtStepFused<FPT>);
 }
 
@@ -1515,7 +1566,7 @@ void EmitX64::EmitFPHalfToDouble(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.HostCall(inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
     code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPConvert<u64, u16>);
 }
 
@@ -1539,7 +1590,7 @@ void EmitX64::EmitFPHalfToSingle(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.HostCall(inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
     code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPConvert<u32, u16>);
 }
 
@@ -1560,7 +1611,7 @@ void EmitX64::EmitFPSingleToDouble(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.HostCall(inst, args[0]);
         code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
         code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-        code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+        code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
         code.CallFunction(&FP::FPConvert<u64, u32>);
     }
 }
@@ -1585,7 +1636,7 @@ void EmitX64::EmitFPSingleToHalf(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.HostCall(inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
     code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPConvert<u16, u32>);
 }
 
@@ -1599,7 +1650,7 @@ void EmitX64::EmitFPDoubleToHalf(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.HostCall(inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
     code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPConvert<u16, u64>);
 }
 
@@ -1620,7 +1671,7 @@ void EmitX64::EmitFPDoubleToSingle(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.HostCall(inst, args[0]);
         code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
         code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-        code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+        code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
         code.CallFunction(&FP::FPConvert<u32, u64>);
     }
 }
@@ -1634,6 +1685,68 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
 
     if constexpr (fsize != 16) {
         const auto round_imm = ConvertRoundingModeToX64Immediate(rounding_mode);
+
+        if constexpr (isize == 32 || isize == 64) {
+            if (fbits == 0 && rounding_mode == FP::RoundingMode::ToNearest_TieAwayFromZero && code.HasHostFeature(HostFeature::SSE42)) {
+                // Arm FPToFixed: Invalid alone for a NaN or a result out of range, else Inexact if there was a fraction.
+                const Xbyak::Xmm src = ctx.reg_alloc.UseScratchXmm(args[0]);
+                const Xbyak::Xmm rounded = ctx.reg_alloc.ScratchXmm();
+                const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
+                const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr().cvt64();
+                SharedLabel out_of_range = GenSharedLabel(), upper_half = GenSharedLabel(), end = GenSharedLabel();
+
+                constexpr u64 two_to_31 = 0x41E0'0000'0000'0000, two_to_32 = 0x41F0'0000'0000'0000;
+                constexpr u64 two_to_63 = 0x43E0'0000'0000'0000, two_to_64 = 0x43F0'0000'0000'0000;
+                constexpr u64 limit = isize == 32 ? (unsigned_ ? two_to_32 : two_to_31) : (unsigned_ ? two_to_64 : two_to_63);
+                constexpr u64 lowest = unsigned_ ? 0 : limit | 0x8000'0000'0000'0000;
+
+                if constexpr (fsize == 32) {
+                    code.cvtss2sd(src, src);
+                }
+                code.movaps(rounded, src);
+                EmitRoundTieAway<64>(code, rounded, tmp);
+
+                code.comisd(rounded, code.Const(xword, lowest));
+                code.jb(*out_of_range, code.T_NEAR);  // or a NaN
+                code.comisd(rounded, code.Const(xword, limit));
+                code.jae(*out_of_range, code.T_NEAR);
+                code.roundsd(xmm0, src, 0b0011);  // for its precision exception
+                if constexpr (isize == 64 && unsigned_) {
+                    code.comisd(rounded, code.Const(xword, two_to_63));
+                    code.jae(*upper_half, code.T_NEAR);
+                    code.cvttsd2si(result, rounded);
+                } else if constexpr (isize == 64 || unsigned_) {
+                    code.cvttsd2si(result, rounded);
+                } else {
+                    code.cvttsd2si(result.cvt32(), rounded);
+                }
+                code.L(*end);
+
+                ctx.deferred_emits.emplace_back([=, &code] {
+                    if constexpr (isize == 64 && unsigned_) {
+                        code.L(*upper_half);
+                        code.subsd(rounded, code.Const(xword, two_to_63));
+                        code.cvttsd2si(result, rounded);
+                        code.btc(result, 63);
+                        code.jmp(*end, code.T_NEAR);
+                    }
+                    code.L(*out_of_range);
+                    code.or_(code.dword[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc], 1);  // IOC
+                    code.xor_(result.cvt32(), result.cvt32());
+                    code.ucomisd(src, src);
+                    code.jp(*end, code.T_NEAR);
+                    code.mov(result, unsigned_ ? (isize == 32 ? 0xFFFF'FFFF : 0xFFFF'FFFF'FFFF'FFFF) : (isize == 32 ? 0x7FFF'FFFF : 0x7FFF'FFFF'FFFF'FFFF));
+                    code.xorps(xmm0, xmm0);
+                    code.comisd(src, xmm0);
+                    code.ja(*end, code.T_NEAR);
+                    code.mov(result, unsigned_ ? 0 : (isize == 32 ? 0x8000'0000 : 0x8000'0000'0000'0000));
+                    code.jmp(*end, code.T_NEAR);
+                });
+
+                ctx.reg_alloc.DefineValue(inst, result);
+                return;
+            }
+        }
 
         // cvttsd2si truncates during operation so rounding (and thus SSE4.1) not required
         const bool truncating = rounding_mode == FP::RoundingMode::TowardsZero;
@@ -1761,7 +1874,7 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
         mp::cartesian_product<fbits_list, rounding_list>{});
 
     ctx.reg_alloc.HostCall(inst, args[0]);
-    code.lea(code.ABI_PARAM2, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM2, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
     code.CallFunction(lut.at(std::make_tuple(fbits, rounding_mode)));
 }
@@ -1825,10 +1938,52 @@ static u64 IpaFPDoubleToJSInt32(u64 op, FP::FPCR fpcr, FP::FPSR& fpsr) {
 
 void EmitX64::EmitIpaFPDoubleToJSInt32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    ctx.reg_alloc.HostCall(inst, args[0]);
-    code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM3, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
-    code.CallFunction(&IpaFPDoubleToJSInt32);
+    const auto value = ctx.reg_alloc.UseXmm(args[0]);
+    const auto result = ctx.reg_alloc.ScratchGpr();
+    const auto tmp = ctx.reg_alloc.ScratchGpr();
+    const auto back = ctx.reg_alloc.ScratchXmm();
+    const auto slow = GenSharedLabel(), end = GenSharedLabel();
+    Xbyak::Label convert;
+
+    // Test the exponent before CVTT: an out-of-range fractional conversion
+    // must raise only IOC, and DAZ cannot distinguish -0 from a subnormal.
+    code.movq(tmp, value);
+    code.test(tmp, tmp);
+    code.jnz(convert);
+    code.LoadImmediate64(result, u64{1} << 32);  // +0 is exact
+    code.jmp(*end, code.T_NEAR);
+    code.L(convert);
+    code.shl(tmp, 1);
+    code.shr(tmp, 53);
+    code.sub(tmp.cvt32(), 1);
+    code.cmp(tmp.cvt32(), 1023 + 31 - 2);
+    code.ja(*slow, code.T_NEAR);
+
+    // |x| < 2^31 and normal: truncation sets MXCSR.PE exactly for IXC.
+    // Every int32 converts back exactly, regardless of the rounding mode.
+    code.cvttsd2si(result.cvt32(), value);
+    code.cvtsi2sd(back, result.cvt32());
+    code.ucomisd(back, value);
+    code.sete(tmp.cvt8());
+    code.movzx(tmp.cvt32(), tmp.cvt8());
+    code.shl(tmp, 32);
+    code.or_(result, tmp);
+    code.L(*end);
+    const u32 fpcr = ctx.FPCR().Value();
+    ctx.deferred_emits.emplace_back([=, &code = this->code] {
+        code.L(*slow);
+        code.sub(rsp, 8);
+        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()));
+        code.movq(code.ABI_PARAM1, value);
+        code.mov(code.ABI_PARAM2.cvt32(), fpcr);
+        code.lea(code.ABI_PARAM3, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
+        code.CallFunction(&IpaFPDoubleToJSInt32);
+        code.mov(result, code.ABI_RETURN);
+        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()));
+        code.add(rsp, 8);
+        code.jmp(*end, code.T_NEAR);
+    });
+    ctx.reg_alloc.DefineValue(inst, result);
 }
 
 // ipa-runner: FEAT_FP16 data processing (ARMv8.2), which arm64e code uses
@@ -2145,6 +2300,19 @@ u16 IpaBFloatConvert(u32 x, FP::FPCR fpcr, FP::FPSR& fpsr) {
     return static_cast<u16>(kept);
 }
 
+// FMLA, FADD, FSUB and FMUL of eight lanes at once. False: the modes or the host need the lanes one by one.
+const bool ipa_host_has_half_lanes = [] {
+    const Xbyak::util::Cpu cpu;
+    return cpu.has(Xbyak::util::Cpu::tAVX2) && cpu.has(Xbyak::util::Cpu::tF16C);
+}();
+
+bool IpaHalfLanes(std::array<u16, 8>& out, const std::array<u16, 8>& addend, const std::array<u16, 8>& a,
+                  const std::array<u16, 8>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    if (!ipa_host_has_half_lanes || !FP::HalfLanesSupport(fpcr)) return false;
+    FP::HalfMulAddLanes(out, addend, a, b, fpcr, fpsr);
+    return true;
+}
+
 // result[0] holds the operation on entry: bits 4..0 the operation, 0x20
 // pairwise over a:b (Vn then Vm), 0x40 a reduction of a, 0x80 eight lanes
 // (four otherwise). Lanes past the count are zero. FMLAL/FMLSL: four single
@@ -2176,6 +2344,16 @@ void IpaHalfVector(std::array<u16, 8>& result, const std::array<u16, 8>& a, cons
         }
         for (size_t i = 0; i < lanes; ++i) out[i] = IpaHalfOperation(op, pairs[2 * i], pairs[2 * i + 1], fpcr, fpsr);
     } else {
+        std::array<u16, 8> addend = a, factor;
+        const bool product = op == kIpaHalfMul;
+        // As IpaHalfOperation: a + b * 1, a + b * -1, and -0 + a * b (rounding to nearest).
+        if (product) addend.fill(0x8000);
+        else factor.fill(op == kIpaHalfSub ? 0xbc00 : 0x3c00);
+        if (lanes == 8 && (product || op == kIpaHalfAdd || op == kIpaHalfSub) &&
+            IpaHalfLanes(out, addend, product ? a : b, product ? b : factor, fpcr, fpsr)) {
+            result = out;
+            return;
+        }
         for (size_t i = 0; i < lanes; ++i) out[i] = IpaHalfOperation(op, a[i], b[i], fpcr, fpsr);
     }
     result = out;
@@ -2195,19 +2373,18 @@ void EmitX64::EmitIpaFPHalf(EmitContext& ctx, IR::Inst* inst) {
     code.movzx(code.ABI_PARAM1.cvt32(), code.ABI_PARAM1.cvt16());
     code.or_(code.ABI_PARAM1.cvt32(), static_cast<u32>(op) << 16);
     code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&IpaHalfScalar);
 }
 
-void EmitX64::EmitIpaFPVectorHalf(EmitContext& ctx, IR::Inst* inst) {
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const u8 op = args[2].GetImmediateU8();
-    const Xbyak::Xmm arg1 = ctx.reg_alloc.UseXmm(args[0]);
-    const Xbyak::Xmm arg2 = ctx.reg_alloc.UseXmm(args[1]);
-    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
-    ctx.reg_alloc.EndOfAllocScope();
-    ctx.reg_alloc.HostCall(nullptr);
-    const u32 fpcr = ctx.FPCR().Value();
+static void IpaHalfFMA(std::array<u16, 8>& acc, const std::array<u16, 8>& a, const std::array<u16, 8>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    if (IpaHalfLanes(acc, acc, a, b, fpcr, fpsr)) return;
+    for (size_t i = 0; i < acc.size(); ++i)
+        acc[i] = FP::FPMulAdd<u16>(acc[i], a[i], b[i], fpcr, fpsr);
+}
+
+static void EmitHalfCall(BlockOfCode& code, u32 fpcr, u8 op, Xbyak::Xmm result, Xbyak::Xmm arg1,
+                         Xbyak::Xmm arg2, std::optional<Xbyak::Xmm> acc) {
 #ifdef _WIN32
     constexpr u32 stack_space = 4 * 16;
     code.sub(rsp, stack_space + ABI_SHADOW_SPACE);
@@ -2215,8 +2392,8 @@ void EmitX64::EmitIpaFPVectorHalf(EmitContext& ctx, IR::Inst* inst) {
     code.lea(code.ABI_PARAM2, ptr[rsp + ABI_SHADOW_SPACE + 2 * 16]);
     code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE + 3 * 16]);
     code.mov(code.ABI_PARAM4.cvt32(), fpcr);
-    code.lea(rax, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
-    code.mov(qword[rsp + ABI_SHADOW_SPACE + 0], rax);
+    code.lea(rax, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.mov(qword[rsp + code.StackArguments() + 0], rax);
 #else
     constexpr u32 stack_space = 3 * 16;
     code.sub(rsp, stack_space + ABI_SHADOW_SPACE);
@@ -2224,18 +2401,285 @@ void EmitX64::EmitIpaFPVectorHalf(EmitContext& ctx, IR::Inst* inst) {
     code.lea(code.ABI_PARAM2, ptr[rsp + ABI_SHADOW_SPACE + 1 * 16]);
     code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE + 2 * 16]);
     code.mov(code.ABI_PARAM4.cvt32(), fpcr);
-    code.lea(code.ABI_PARAM5, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM5, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
 #endif
     code.movaps(xword[code.ABI_PARAM2], arg1);
     code.movaps(xword[code.ABI_PARAM3], arg2);
-    code.mov(word[code.ABI_PARAM1], static_cast<u16>(op));
-    code.CallFunction(&IpaHalfVector);
+    if (acc) {
+        code.movaps(xword[code.ABI_PARAM1], *acc);
+        code.CallFunction(&IpaHalfFMA);
+    } else {
+        code.mov(word[code.ABI_PARAM1], static_cast<u16>(op));
+        code.CallFunction(&IpaHalfVector);
+    }
 #ifdef _WIN32
     code.movaps(result, xword[rsp + ABI_SHADOW_SPACE + 1 * 16]);
 #else
     code.movaps(result, xword[rsp + ABI_SHADOW_SPACE + 0 * 16]);
 #endif
     code.add(rsp, stack_space + ABI_SHADOW_SPACE);
+}
+
+// Stored code finds its host functions by the order in which a block first calls them. An inline form registers its
+// helper where the call was, so that code stored by a build without the form keeps its table (RepeatHostCalls).
+static void RegisterHalfVector(BlockOfCode& code) {
+    const u64 address = reinterpret_cast<u64>(&IpaHalfVector);
+    const auto& calls = code.HostCalls();
+    if (std::find(calls.begin(), calls.end(), address) == calls.end()) code.AddHostCall(address);
+}
+
+static bool InlineHalf(BlockOfCode& code, FP::FPCR fpcr) {
+    return code.HasHostFeature(HostFeature::AVX2 | HostFeature::F16C) && !fpcr.AHP() && !fpcr.FZ16() &&
+           fpcr.RMode() == FP::RoundingMode::ToNearest_TieEven;
+}
+
+static void EmitHalfSlow(BlockOfCode& code, u32 fpcr, u8 op, Xbyak::Xmm result, Xbyak::Xmm a, Xbyak::Xmm b,
+                         std::optional<Xbyak::Xmm> acc) {
+    code.sub(rsp, 8);
+    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+    EmitHalfCall(code, fpcr, op, result, a, b, acc);
+    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+    code.add(rsp, 8);
+}
+
+// AArch64 only. Half products have at most 22 significant bits. Widening
+// is exact, including half subnormals. MXCSR contributes sticky flags to
+// GetFpsr, so never speculatively narrow a tiny or ambiguous result.
+bool TryEmitIpaHalfArithmetic(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bool fused) {
+    const auto fpcr = ctx.FPCR();
+    if (!InlineHalf(code, fpcr)) return false;
+    const u8 op = fused ? 0x80 : inst->GetArg(2).GetU8();
+    const bool wide = op == (0x80 | kIpaHalfMlal) || op == (0x80 | kIpaHalfMlsl);
+    const u8 operation = op & 0x7f;  // of eight lanes or, without 0x80, four
+    if (!wide && !fused && operation != kIpaHalfAdd && operation != kIpaHalfSub && operation != kIpaHalfMul)
+        return false;
+    if ((wide || fused) && !code.HasHostFeature(HostFeature::FMA))
+        return false;
+
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    std::optional<Xbyak::Xmm> acc;
+    if (fused) acc = ctx.reg_alloc.UseXmm(args[0]);
+    const auto a = ctx.reg_alloc.UseXmm(args[fused ? 1 : 0]);
+    const auto b = ctx.reg_alloc.UseXmm(args[fused ? 2 : 1]);
+    const auto result = ctx.reg_alloc.ScratchXmm();
+    const auto t = ctx.reg_alloc.ScratchXmm();
+    const auto u = ctx.reg_alloc.ScratchXmm();
+    const auto slow = GenSharedLabel(), end = GenSharedLabel(), special = GenSharedLabel(), narrow = GenSharedLabel();
+    const bool eight = !wide && (op & 0x80) != 0;
+    const auto kind = eight ? Xbyak::Operand::YMM : Xbyak::Operand::XMM;
+    const Xbyak::Xmm value(kind, result.getIdx()), y(kind, t.getIdx()), z(kind, u.getIdx());
+    if (wide) {
+        // Reject FP32 subnormals under FZ: DAZ cannot set ARM's IDC.
+        if (fpcr.FZ()) {
+            code.vpslld(t, a, 1);
+            code.vpsrld(t, t, 1);
+            code.vpcmpgtd(u, t, code.BConst<32>(xword, 0x007fffff));
+            code.vpandn(u, u, t);
+            code.vptest(u, u);
+            code.jnz(*slow, code.T_NEAR);
+        }
+        code.vpsrldq(t, b, 8);
+        code.vcvtph2ps(result, b);
+        code.vcvtph2ps(t, t);
+        if (op == (0x80 | kIpaHalfMlal)) code.vfmadd213ps(result, t, a);
+        else code.vfnmadd213ps(result, t, a);
+        code.vcmpunordps(t, result, result);
+        code.vptest(t, t);
+        code.jnz(*slow, code.T_NEAR);
+    } else {
+        if (!eight) RegisterHalfVector(code);
+        code.vcvtph2ps(value, a);
+        code.vcvtph2ps(y, b);
+        if (fused) {
+            code.vcvtph2ps(z, *acc);
+            code.vfmadd213ps(value, y, z);
+        } else if (operation == kIpaHalfMul) code.vmulps(value, value, y);
+        else if (operation == kIpaHalfSub) code.vsubps(value, value, y);
+        else code.vaddps(value, value, y);
+
+        // One test for all lanes that VCVTPS2PH alone might get wrong. 2 * bits + 0xffffff drops the sign and is up to
+        // 0x71ffffff for a NaN (it wraps), a magnitude up to 2^-14 and zero, told apart out of line.
+        code.vpbroadcastd(z, code.Const(dword, 0x00ffffff));
+        code.vpaddd(y, value, z);
+        code.vpaddd(y, y, value);
+        code.vpbroadcastd(z, code.Const(dword, 0x71ffffff));
+        code.vpminud(z, z, y);
+        code.vpcmpeqd(y, y, z);
+        if (fused) {
+            // RNE twice can differ only if the first rounding lands on
+            // a half midpoint (13 discarded bits exactly 0x1000). This
+            // includes the overflow threshold.
+            // Only of INT32_MIN VPABSD leaves the sign.
+            code.vpslld(z, value, 19);
+            code.vpabsd(z, z);
+            code.vorps(y, y, z);
+        }
+        code.vtestps(y, y);
+        code.jnz(*special, code.T_NEAR);
+        code.L(*narrow);
+        code.vcvtps2ph(result, value, 0);
+        if (eight) code.vzeroupper();
+    }
+    code.L(*end);
+    ctx.deferred_emits.emplace_back([=, &code] {
+        if (!wide) {
+            code.L(*special);
+            // Any NaN (including invalid operations) needs ARM payload selection.
+            // VCVTPH2PS quiets sNaNs but sets precisely the required IOC.
+            code.vcmpunordps(y, value, value);
+            code.vtestps(y, y);
+            code.jnz(*slow, code.T_NEAR);
+            // z: the magnitudes up to 2^-14, zero in other lanes. Subnormal halves have fewer bits, and ARM decides
+            // tininess before rounding. From 2^-14 - 2^-25 on a lane may round up to 2^-14: x86, which looks after
+            // rounding, may not call that an underflow.
+            code.vpslld(y, value, 1);
+            code.vpsrld(y, y, 1);
+            code.vpbroadcastd(z, code.Const(dword, 0x38800000));
+            code.vpcmpgtd(z, y, z);
+            code.vpandn(z, z, y);
+            code.vpbroadcastd(y, code.Const(dword, 0x387fdfff));
+            code.vpcmpgtd(y, z, y);
+            code.vtestps(y, y);
+            code.jnz(*slow, code.T_NEAR);
+            if (fused) {
+                // Two more registers. Only the low halves hold values of the guest.
+                std::array<Xbyak::Xmm, 2> spare;
+                for (int i = 0, found = 0; found < 2; ++i)
+                    if (i != result.getIdx() && i != t.getIdx() && i != u.getIdx() && i != a.getIdx() && i != b.getIdx() && i != acc->getIdx())
+                        spare[found++] = Xbyak::Xmm(i);
+                const Xbyak::Ymm m(spare[0].getIdx()), w(spare[1].getIdx());
+                code.lea(rsp, ptr[rsp - 32]);
+                code.vmovups(xword[rsp], spare[0]);
+                code.vmovups(xword[rsp + 16], spare[1]);
+                // m: the midpoints. Of a tiny lane they are odd multiples of 2^-25; the even ones are halves, and if
+                // FP32 already rounded, VCVTPS2PH is exact there and misses the underflow.
+                code.vpbroadcastd(w, code.Const(dword, 0x4c000000));
+                code.vmulps(y, z, w);
+                code.vroundps(w, y, 0xb);
+                code.vcmpeqps(w, w, y);
+                code.vxorps(y, y, y);
+                code.vpcmpgtd(z, z, y);
+                code.vandps(w, w, z);
+                code.vpslld(m, value, 19);
+                code.vpabsd(m, m);
+                code.vpsrad(m, m, 31);
+                code.vorps(m, m, w);
+                // They are right as they are if the sum was exact, as it often is with weights of few bits. The error
+                // of value = acc + a * b (Knuth's TwoSum), in those lanes only: an infinity would raise a flag.
+                code.vcvtph2ps(y, a);
+                code.vcvtph2ps(z, b);
+                code.vmulps(y, y, z);
+                code.vandps(y, y, m);
+                code.vcvtph2ps(z, *acc);
+                code.vandps(z, z, m);
+                code.vandps(w, value, m);
+                code.vsubps(m, w, z);
+                code.vsubps(y, y, m);
+                code.vsubps(w, w, m);
+                code.vsubps(z, z, w);
+                code.vaddps(y, y, z);
+                code.vpaddd(y, y, y);
+                code.vptest(y, y);
+                code.vmovups(spare[0], xword[rsp]);
+                code.vmovups(spare[1], xword[rsp + 16]);
+                code.lea(rsp, ptr[rsp + 32]);
+                code.jnz(*slow, code.T_NEAR);
+            }
+            code.jmp(*narrow, code.T_NEAR);
+        }
+        code.L(*slow);
+        if (eight) code.vzeroupper();
+        EmitHalfSlow(code, fpcr.Value(), op, result, a, b, acc);
+        code.jmp(*end, code.T_NEAR);
+    });
+    ctx.reg_alloc.DefineValue(inst, result);
+    return true;
+}
+
+// FMAX, FMIN, FCMEQ, FCMGE, FCMGT, SCVTF and FCVTZS (8H).
+static bool TryEmitIpaHalfLanewise(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    const auto fpcr = ctx.FPCR();
+    if (!InlineHalf(code, fpcr)) return false;
+    const u8 op = inst->GetArg(2).GetU8();
+    int predicate = -1;
+    switch (op) {
+    case 0x80 | kIpaHalfCmEq: predicate = 0x00; break;  // EQ_OQ
+    case 0x80 | kIpaHalfCmGe: predicate = 0x0d; break;  // GE_OS: invalid for any NaN, as for ARM
+    case 0x80 | kIpaHalfCmGt: predicate = 0x0e; break;  // GT_OS
+    case 0x80 | kIpaHalfMax: case 0x80 | kIpaHalfMin: case 0x80 | kIpaHalfFromS16: case 0x80 | kIpaHalfToS16Z: break;
+    default: return false;
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto a = ctx.reg_alloc.UseXmm(args[0]);
+    const auto b = ctx.reg_alloc.UseXmm(args[1]);
+    const auto result = ctx.reg_alloc.ScratchXmm();
+    const auto t = ctx.reg_alloc.ScratchXmm();
+    const auto u = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Ymm value(result.getIdx()), y(t.getIdx()), z(u.getIdx());
+    const auto slow = GenSharedLabel(), end = GenSharedLabel();
+    bool may_be_slow = true;
+    RegisterHalfVector(code);
+    if (predicate >= 0) {
+        code.vcvtph2ps(y, a);
+        code.vcvtph2ps(z, b);
+        code.vcmpps(y, y, z, u8(predicate));
+        code.vextracti128(result, y, 1);
+        code.vpackssdw(result, t, result);
+        may_be_slow = false;
+    } else if (op == (0x80 | kIpaHalfFromS16)) {
+        code.vpmovsxwd(value, a);
+        code.vcvtdq2ps(value, value);
+        code.vcvtps2ph(result, value, 0);
+        may_be_slow = false;
+    } else if (op == (0x80 | kIpaHalfToS16Z)) {
+        // Saturation needs ARM's invalid operation. For NaN and infinity x86 raises it too.
+        code.vcvtph2ps(value, a);
+        code.vcvttps2dq(y, value);
+        code.vextracti128(result, y, 1);
+        code.vpackssdw(result, t, result);
+        code.vpmovsxwd(z, result);
+        code.vpxor(z, z, y);
+        code.vptest(z, z);
+        code.jnz(*slow, code.T_NEAR);
+    } else {
+        // VMAXPS and VMINPS raise an invalid operation for a quiet NaN and return the second of two zeros.
+        const bool max = op == (0x80 | kIpaHalfMax);
+        code.vcvtph2ps(value, a);
+        code.vcvtph2ps(y, b);
+        code.vcmpunordps(z, value, y);
+        code.vtestps(z, z);
+        code.jnz(*slow, code.T_NEAR);
+        if (max) code.vmaxps(z, value, y);
+        else code.vminps(z, value, y);
+        if (max) code.vmaxps(value, y, value);
+        else code.vminps(value, y, value);
+        if (max) code.vandps(value, value, z);
+        else code.vorps(value, value, z);
+        code.vcvtps2ph(result, value, 0);
+    }
+    code.vzeroupper();
+    code.L(*end);
+    if (may_be_slow)
+        ctx.deferred_emits.emplace_back([=, &code] {
+            code.L(*slow);
+            code.vzeroupper();
+            EmitHalfSlow(code, fpcr.Value(), op, result, a, b, std::nullopt);
+            code.jmp(*end, code.T_NEAR);
+        });
+    ctx.reg_alloc.DefineValue(inst, result);
+    return true;
+}
+
+void EmitX64::EmitIpaFPVectorHalf(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitIpaHalfArithmetic(code, ctx, inst, false) || TryEmitIpaHalfLanewise(code, ctx, inst)) return;
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const u8 op = args[2].GetImmediateU8();
+    const auto arg1 = ctx.reg_alloc.UseXmm(args[0]);
+    const auto arg2 = ctx.reg_alloc.UseXmm(args[1]);
+    const auto result = ctx.reg_alloc.ScratchXmm();
+    ctx.reg_alloc.EndOfAllocScope();
+    ctx.reg_alloc.HostCall(nullptr);
+    EmitHalfCall(code, ctx.FPCR().Value(), op, result, arg1, arg2, std::nullopt);
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
@@ -2245,7 +2689,7 @@ void EmitX64::EmitIpaFPFixedToHalf(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.HostCall(inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), packed);
     code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.State() + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&IpaFixedToHalf);
 }
 
@@ -2596,6 +3040,11 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
         code.vcvtusi2ss(result, result, from);
     } else {
         const Xbyak::Reg64 from = ctx.reg_alloc.UseScratchGpr(args[0]);
+        // ipa-runner: taken before the branch. With every register in use the
+        // allocator emits a move to free this one, and after the label that
+        // move ran only for operands with the top bit set: for all others the
+        // value it had moved was read from where it never arrived.
+        const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
 
         Xbyak::Label negative;
         Xbyak::Label end;
@@ -2607,7 +3056,6 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
         code.jmp(end);
 
         code.L(negative);
-        const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
         code.mov(tmp, from);
         code.shr(tmp, 1);
         code.and_(from.cvt32(), 1);

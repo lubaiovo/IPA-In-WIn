@@ -8,6 +8,7 @@
 @property(nonatomic,strong) id inputColorMatrix;
 @property(nonatomic,strong) id inputPremultipliedValues;
 @property(nonatomic,strong) id inputRadius;
+@property(nonatomic,strong) id inputAmount;
 @property(nonatomic,strong) id inputNormalizeEdges;
 @property(nonatomic) BOOL enabled;
 @property(nonatomic) BOOL throwOnRead;
@@ -66,12 +67,32 @@ int main(void) {
         require(describe(@[m,m],&d)==-1,"repeated matrix");
         for (NSString *type in @[@"colorSaturate",@"colorBrightness",@"luminanceCurveMap",@"unknown"]) {
             MatrixDescriptorFixture *other=fixture(type);
-            require(describe(@[other,m],&d)==-1,"mixed before");
+            require(describe(@[other,m],&d)==([type isEqual:@"colorSaturate"] ? 1 : -1),"only saturation before");
             require(describe(@[m,other],&d)==-1,"mixed after");
             other.enabled=NO;
             require(describe(@[other,m],&d)==1,"disabled ignored");
         }
-        for (NSNumber *index in @[@3,@8,@13,@15,@16,@17,@18,@19]) {
+        // The dark keyboard: blur, saturation, then a matrix that changes alpha.
+        MatrixDescriptorFixture *s=fixture(@"colorSaturate");
+        s.inputAmount=@2;
+        require(describe(@[b,s,m],&d)==1 && d.radius==4,"blur, saturation, matrix");
+        const float weight[3]={.2126f,.7152f,.0722f};
+        for (unsigned r=0;r<3;++r) {
+            const float *in=values+r*5;
+            for (unsigned c=0;c<3;++c)
+                require(fabsf(d.rows[r*4+c]-(2*in[c]-weight[c]*(in[0]+in[1]+in[2])))<1e-6f,"saturation in the rows");
+            require(d.rows[r*4+3]==in[4],"saturation leaves the bias");
+        }
+        require(describe(@[s,b,m],&d)==-1,"saturation before blur");
+        s.inputAmount=@"2"; require(describe(@[s,m],&d)==-1,"invalid saturation");
+        s.inputAmount=@(NAN); require(describe(@[s,m],&d)==-1,"nonfinite saturation");
+        values[18]=.25f; values[19]=.75f; m.inputColorMatrix=box(values);
+        require(describe(@[m],&d)==2 && d.alpha[0]==.25f && d.alpha[1]==.75f,"alpha scale and bias");
+        m.inputPremultipliedValues=@YES;
+        require(describe(@[m],&d)==-1,"premultiplied alpha form");
+        m.inputPremultipliedValues=nil;
+        values[18]=1; values[19]=0; m.inputColorMatrix=box(values);
+        for (NSNumber *index in @[@3,@8,@13,@15,@16,@17]) {
             unsigned i=index.unsignedIntValue;
             float old=values[i]; values[i]=old+.125f; m.inputColorMatrix=box(values);
             require(describe(@[m],&d)==-1,"all alpha conditions"); values[i]=old;

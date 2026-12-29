@@ -1,5 +1,7 @@
 #include "guest_process.h"
 #include "ulock_trace.h"
+#include "host_schedule.h"
+#include "main_svc_trace.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -7,6 +9,9 @@
 #include <cstdlib>
 #include <iterator>
 #include <memory>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace ipa {
 namespace {
@@ -15,13 +20,13 @@ enum class UlockTraceReason : uint8_t {
     unfinished, presyscall_cancel, invalid_flags, invalid_opcode, unaligned,
     invalid_key, invalid_wake_flags, invalid_target, no_queue, opcode_mismatch,
     not_owner, no_target_waiter, wake_none, wake_selected, wake_all, unreadable, value_changed, owner_dead,
-    woken, timeout, interrupted, count
+    woken, timeout, interrupted, spin_changed, count
 };
 constexpr const char* ulock_reason_names[] = {
     "unfinished", "presyscall_cancel", "invalid_flags", "invalid_opcode", "unaligned",
     "invalid_key", "invalid_wake_flags", "invalid_target", "no_queue", "opcode_mismatch",
     "not_owner", "no_target_waiter", "wake_none", "wake_selected", "wake_all", "unreadable", "value_changed", "owner_dead",
-    "woken", "timeout", "interrupted"
+    "woken", "timeout", "interrupted", "spin_changed"
 };
 static_assert(std::size(ulock_reason_names) == size_t(UlockTraceReason::count));
 constexpr size_t kUlockTraceCapacity = 2048, kUlockTraceWindow = 256, kUlockTraceAggregates = 1024;
@@ -112,8 +117,13 @@ struct UlockCallTrace {
         record.wall_ns = ulock_elapsed(begin, UlockClock::now());
         record_ulock(record);
     }
-    void mutex_start() { if (enabled) mutex_begin = UlockClock::now(); }
-    void mutex_acquired() { if (enabled) record.mutex_ns = ulock_elapsed(mutex_begin, UlockClock::now()); }
+    void mutex_start() { if (enabled || main_svc_timing) mutex_begin = UlockClock::now(); }
+    void mutex_acquired() {
+        if (!enabled && !main_svc_timing) return;
+        const auto elapsed = ulock_elapsed(mutex_begin, UlockClock::now());
+        if (enabled) record.mutex_ns += elapsed;
+        if (main_svc_timing) main_svc_timing->mutex_ns += elapsed;
+    }
     void queue(bool present, uint64_t owner, size_t count) {
         if (!enabled) return;
         record.queue_present = present; record.owner = owner; record.waiters = uint32_t(count);
@@ -128,7 +138,11 @@ struct UlockCallTrace {
         event(UlockTraceKind::queued);
         cv_begin = UlockClock::now();
     }
-    void wait_end() { if (enabled) record.cv_ns = ulock_elapsed(cv_begin, UlockClock::now()); }
+    void wait_end() {
+        // Main SVC tracing counts each sleep in WaitSet::block, separating
+        // the Windows lock reacquisition. This trace keeps the full interval.
+        if (enabled) record.cv_ns = ulock_elapsed(cv_begin, UlockClock::now());
+    }
     void result(UlockTraceReason reason, int error, uint64_t value, bool carry) {
         if (!enabled) return;
         record.reason = reason; record.error = error; record.result = value; record.carry = carry;
@@ -203,15 +217,23 @@ void dump_ulock_trace() {
 
 // xnu-10002.81.5 bsd/pthread/pthread_shims.c psynch_mutexwait/drop forward
 // to libpthread-519 kern/kern_synch.c _psynch_mutexwait/_psynch_mutexdrop_internal.
+void Kernel::MutexQueue::transfer(const std::shared_ptr<HostSchedule>& next) {
+    if (owner == next) return;
+    owner = next;
+    for (auto* w : waiters) w->loan->pass(owner);
+}
+
 // Sequence arithmetic and the K/E bits are defined in kern/synch_internal.h.
 void Kernel::drop_mutex_locked(uint64_t address, uint32_t next, bool firstfit) {
     auto& q = mutex_queues_[address];
+    q.last_unlock = next - 0x100u;
     auto it = std::find_if(q.waiters.begin(), q.waiters.end(),
                            [&](auto* w) { return firstfit || w->sequence == next; });
     if (it == q.waiters.end()) {
         if (firstfit || !q.preposts) {
             ++q.preposts;
             q.expected = next;
+            q.transfer(nullptr); // _kwq_clear_owner: whoever comes for the prepost
         }
         return;
     }
@@ -219,8 +241,11 @@ void Kernel::drop_mutex_locked(uint64_t address, uint32_t next, bool firstfit) {
     for (auto* w : q.waiters)
         if (int32_t(w->sequence - high) > 0) high = w->sequence;
     (*it)->result = high | 3;
+    auto* granted = *it;
+    granted->loan->end();
+    granted->grant.give();
     q.waiters.erase(it);
-    cv_.notify_all();
+    q.transfer(granted->schedule); // ksyn_mtxsignal
     if (!q.preposts && q.waiters.empty()) mutex_queues_.erase(address);
 }
 
@@ -237,6 +262,15 @@ bool Kernel::sync_key(Cpu& c, uint64_t addr, uint64_t& key) {
     return true;
 }
 
+std::shared_ptr<HostSchedule> Kernel::schedule_of(Process& process, uint64_t thread_id) {
+    // task.c task_findtid
+    const auto threads = process.threads();
+    std::lock_guard lock(bsd_mutex);
+    for (const auto& thread : threads)
+        if (thread->thread_id == thread_id && !thread->finished.load()) return thread->host_schedule;
+    return {};
+}
+
 bool Kernel::psynch_mutex(Cpu& c, bool drop) {
     const auto sequence = uint32_t(c.x(1)) & 0xffffff00u;
     const auto next = uint32_t(c.x(2)) + 0x100u;
@@ -247,6 +281,9 @@ bool Kernel::psynch_mutex(Cpu& c, bool drop) {
         c.set_pstate(error ? c.pstate() | (1u << 29) : c.pstate() & ~(1u << 29));
         return true;
     };
+    // The owner that user space saw, 0 or PTHREAD_MTX_TID_SWITCHING if it saw none.
+    const uint64_t tid = c.x(3);
+    const auto hint = !drop && tid && tid != UINT64_MAX ? schedule_of(c.proc, tid) : nullptr;
     std::unique_lock lock(mutex_);
     // synch_internal.h PTHREAD_PROCESS_SHARED within PTHREAD_PSHARED_FLAGS_MASK.
     uint64_t address = c.x(0);
@@ -263,17 +300,29 @@ bool Kernel::psynch_mutex(Cpu& c, bool drop) {
     }
     if (q.preposts && (firstfit || sequence == q.expected)) {
         --q.preposts;
+        q.transfer(c.thread.host_schedule);
         if (!q.preposts && q.waiters.empty()) mutex_queues_.erase(address);
         return reply(high | 3);
     }
     if (!firstfit && std::any_of(q.waiters.begin(), q.waiters.end(),
                                  [&](auto* w) { return w->sequence == sequence; })) return reply(16, true);
-    MutexWaiter waiter{sequence};
+    HostLoan loan(c.thread.host_schedule);
+    MutexWaiter waiter{sequence, 0, {}, c.thread.host_schedule, &loan};
+    WaitCleanup cleanup{[&] {
+        if (waiter.grant) return; // drop_mutex_locked may have erased q
+        std::erase(q.waiters, &waiter);
+        if (!q.preposts && q.waiters.empty()) mutex_queues_.erase(address);
+    }};
+    // _psynch_mutexwait trusts the hint unless somebody has unlocked the mutex since.
+    if (hint && hint != waiter.schedule && !q.preposts &&
+        !(q.last_unlock && int32_t((uint32_t(c.x(2)) & 0xffffff00u) - *q.last_unlock) < 0) &&
+        std::none_of(q.waiters.begin(), q.waiters.end(), [&](auto* w) { return w->schedule == hint; }))
+        q.transfer(hint);
     q.waiters.push_back(&waiter);
-    cv_.wait(lock, [&] { return waiter.result || c.proc.exiting.load(); });
+    loan.pass(q.owner);
+    // bsd/pthread/pthread_shims.c psynch_wait_prepare: THREAD_ABORTSAFE.
+    cv_.wait_grant(lock, waiter.grant, [&] { return c.proc.exiting.load() || c.thread.safe_abort_pending(); });
     if (waiter.result) return reply(waiter.result);
-    std::erase(q.waiters, &waiter);
-    if (!q.preposts && q.waiters.empty()) mutex_queues_.erase(address);
     return reply(4, true);
 }
 
@@ -310,28 +359,139 @@ bool Kernel::ulock(Cpu& c, int64_t syscall) {
     const bool unfair = op == 2;
     const size_t width = op == 5 || op == 6 ? 8 : 4;
     if (!wake && (addr & (width - 1))) return reply(22, UlockTraceReason::unaligned);
-    trace.mutex_start();
-    std::unique_lock lock(mutex_);
-    trace.mutex_acquired();
+    if (wake && (((flags & wake_thread) && (unfair || (flags & wake_all))) ||
+                 ((flags & non_owner) && !unfair))) return reply(22, UlockTraceReason::invalid_wake_flags);
+    if (!shared && trace.enabled) { trace.record.key = addr; trace.record.key_valid = true; }
+    const uint64_t self = c.thread.pthread_self();
+    // sys_ulock.c ulock_resolve_owner and ULF_WAKE_THREAD both request
+    // PORT_INTRANS_THREAD_IN_CURRENT_TASK | PORT_INTRANS_THREAD_NOT_CURRENT_THREAD.
+    // Inspect the actual thread identity: pthread addresses can agree across tasks.
+    auto resolve_thread = [&](uint32_t name) -> std::shared_ptr<GuestThread> {
+        auto* right = entry(name); // mutex_ held
+        if (!right || !right->send_refs || !right->port || !right->port->active ||
+            right->port->kind != PortKind::Thread) return {};
+        auto t = right->port->thread_object.lock();
+        if (!t || &t->proc != &c.proc || t.get() == &c.thread || t->finished) return {};
+        return t;
+    };
+    // XNU 10002.81.5 sys_ulock_wait2, ULF_WAIT_ADAPTIVE_SPIN. The
+    // speculative copyin precedes ull_get, including its opcode check.
+    // A mismatch returns zero even when other threads are queued. The
+    // host has no exact machine_thread_on_core. Only try the bounded
+    // spin while the owner is outside the kernel and still executing.
+    std::unique_lock domain(mutex_, std::defer_lock);
+    auto acquire = [&](auto& lock) {
+        trace.mutex_start();
+        lock.lock();
+        trace.mutex_acquired();
+    };
+    auto bucket = [](uint64_t key) { return ((key >> 2) ^ (key >> 10) ^ (key >> 18)) & 255; };
+    auto activity = [&](uint64_t key) -> std::atomic<uint32_t>& {
+        return ulock_activity_[bucket(key)];
+    };
+    if (!wake && unfair && (flags & 0x40000)) {
+        auto access = c.proc.mem.lock_access(addr, sizeof(uint32_t), kProtRead);
+        if (!access) return reply(14, UlockTraceReason::unreadable);
+        auto load_word = [&] {
+            return std::atomic_ref(*reinterpret_cast<uint32_t*>(access->data)).load();
+        };
+        const auto current = load_word();
+        if (current != value) {
+            if (trace.enabled) { trace.record.current = current; trace.record.current_valid = true; }
+            return reply(0, UlockTraceReason::value_changed);
+        }
+        // XNU's adaptive loop is optional (ulock_adaptive_spin_usecs
+        // is tunable). The host has no WFE tied to a guest exclusive
+        // monitor. Limit active polling to one caller per bucket, and
+        // only before waiters start queueing. The speculative comparison
+        // above and the locked recheck below apply regardless of budget.
+        auto try_spin = [&] {
+            auto& busy = ulock_spinning_[bucket(addr)];
+            if (activity(addr).load(std::memory_order_relaxed) ||
+                busy.test(std::memory_order_relaxed) || busy.test_and_set(std::memory_order_relaxed)) return false;
+            struct Release {
+                std::atomic_flag& flag;
+                ~Release() { flag.clear(std::memory_order_relaxed); }
+            } release{busy};
+            const uint32_t name = uint32_t(value) | 3;
+            auto owner = c.thread.cached_owner(name);
+            if (!owner) {
+                // Never acquire the domain lock under a VM read lock.
+                access.reset();
+                acquire(domain);
+                owner = resolve_thread(name);
+                if (owner) c.thread.cache_owner(name, owner);
+            }
+            if (owner && !owner->in_kernel && !owner->finished) {
+                // Hold a checked read view only for this bounded spin. No
+                // guest callbacks or IPC lock acquisition can occur inside it.
+                // Release before the ordinary path rechecks the mapped word.
+                if (domain.owns_lock()) {
+                    domain.unlock();
+                    access = c.proc.mem.lock_access(addr, sizeof(uint32_t), kProtRead);
+                }
+                // XNU sys_ulock.c ulock_adaptive_spin_usecs = 20.
+                const auto end = UlockClock::now() + std::chrono::microseconds(20);
+                do {
+                    const auto observed = access ? load_word() : 0;
+                    if (!access || observed != current) {
+                        if (trace.enabled) {
+                            trace.record.owner_name = name;
+                            trace.record.resolved_owner = owner->pthread_self();
+                            trace.record.current = observed;
+                            trace.record.current_valid = access.has_value();
+                        }
+                        // copyin_atomic32_wait_if_equals returns nonzero on
+                        // mismatch or fault. XNU then takes munge_retval with ret=0.
+                        return true;
+                    }
+#if defined(_M_X64) || defined(__x86_64__)
+                    _mm_pause();
+#endif
+                } while (!owner->in_kernel && !owner->finished && UlockClock::now() < end);
+            }
+            return false;
+        };
+        if (try_spin()) return reply(0, UlockTraceReason::spin_changed);
+    }
+    // sys_ulock.c ulock_wake calls ull_get(ULL_MUST_EXIST) after target
+    // and VM-object resolution. Only direct keys can skip these lookups.
+    // Seq_cst pairs the wake-side check after the guest store with the
+    // registration before the atomic word load. Never skip a queued waiter.
+    if (wake && !shared && !(flags & wake_thread)) {
+        // The guest may use a plain store before this syscall. A seq_cst
+        // load alone does not flush the x86 store buffer.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!activity(addr).load()) return reply(2, UlockTraceReason::no_queue);
+    }
+    // sys_ulock.c ull_get, sys_ulock_wait2, ulock_wake. Name translation
+    // and the shared-object key table require the domain. Ordinary direct
+    // compare/wait and single-waiter wake need only the queue lock.
+    if (!domain.owns_lock() && (shared || (wake && (flags & wake_thread))))
+        acquire(domain);
     uint64_t key = addr;
     if (shared && !sync_key(c, addr, key)) return reply(22, UlockTraceReason::invalid_key);
     if (trace.enabled) { trace.record.key = key; trace.record.key_valid = true; }
-    auto& queues = user_locks_;
+    auto& group = user_locks_[bucket(key) % user_locks_.size()];
+    std::unique_lock lock(group.mutex, std::defer_lock);
+    acquire(lock);
+    auto& queues = group.queues;
     auto found = queues.find(key);
     if (trace.enabled && found != queues.end()) {
         trace.record.owner_before = found->second.owner;
         trace.queue(true, found->second.owner, found->second.waiters.size());
     }
-    const uint64_t self = c.thread.pthread_self();
     auto resolve = [&](uint32_t name) -> uint64_t {
-        auto* right = entry(name);
-        if (!right || !right->send_refs || !right->port || !right->port->active ||
-            right->port->kind != PortKind::Thread || right->port->object == self) return 0;
-        return right->port->object;
+        auto thread = resolve_thread(name);
+        return thread ? thread->pthread_self() : 0;
+    };
+    // xnu-10002.81.5 bsd/kern/sys_ulock.c sys_ulock_wait2 and ulock_wake:
+    // turnstile_update_inheritor, WAITQ_UPDATE_INHERITOR.
+    // Keep no GuestThread alive under the bucket (teardown can enter IPC).
+    auto transfer = [](UserLock& queue, const std::shared_ptr<HostSchedule>& next) {
+        for (auto* w : queue.waiters) w->loan->pass(w->ready ? nullptr : next);
     };
     if (wake) {
-        if (((flags & wake_thread) && (unfair || (flags & wake_all))) ||
-            ((flags & non_owner) && !unfair)) return reply(22, UlockTraceReason::invalid_wake_flags);
         const auto target = (flags & wake_thread) ? resolve(uint32_t(value)) : 0;
         if (trace.enabled) trace.record.resolved_owner = target;
         if ((flags & wake_thread) && !target) return reply(3, UlockTraceReason::invalid_target); // ESRCH
@@ -340,42 +500,128 @@ bool Kernel::ulock(Cpu& c, int64_t syscall) {
         if (queue.opcode != op) return reply(33, UlockTraceReason::opcode_mismatch); // EDOM
         if (unfair && !(flags & non_owner) && queue.owner != self) return reply(0, UlockTraceReason::not_owner);
         LockWaiter* selected = nullptr;
+        // xnu-10002.81.5 sys_ulock.c ulock_wake: the turnstile waitq
+        // selects by current priority. A queued thread cannot register,
+        // change its own policy or take another work item before removing
+        // its waiter under this bucket. Serialize only remote changes and
+        // only if two eligible waiters actually need comparing.
+        std::unique_lock priorities(c.proc.waiter_priority_mutex, std::defer_lock);
+        uint32_t best = 0;
         for (auto* w : queue.waiters) {
-            if (w->ready || (target && target != w->thread.pthread_self())) continue;
+            if (w->ready || w->thread.safe_abort_pending() || (target && target != w->thread.pthread_self())) continue;
             if (flags & wake_all) {
                 w->ready = true;
                 if (trace.enabled) ++trace.record.selected_count;
+            } else if (!selected) {
+                selected = w;
+            } else {
+                if (!priorities.owns_lock()) {
+                    acquire(priorities);
+                    best = selected->thread.effective_priority();
+                }
+                if (const auto priority = w->thread.effective_priority(); priority > best) {
+                    best = priority;
+                    selected = w;
+                }
             }
-            else if (!selected || w->thread.effective_priority() > selected->thread.effective_priority()) selected = w;
         }
         if (target && !selected) return reply(37, UlockTraceReason::no_target_waiter); // EALREADY
         if (selected) selected->ready = true;
         if (unfair) queue.owner = selected ? selected->thread.pthread_self() : 0;
+        if (priorities.owns_lock()) priorities.unlock();
+        if (unfair) transfer(queue, selected ? selected->thread.host_schedule : nullptr);
         if (trace.enabled) {
             trace.record.selected = selected ? selected->thread.pthread_self() : 0;
             if (selected) trace.record.selected_count = 1;
             trace.queue(true, queue.owner, queue.waiters.size());
         }
-        cv_.notify_all();
+        // sys_ulock.c ulock_wake: wake on this turnstile's waitq. A
+        // different lock, kqueue scan or IPC receiver cannot become ready
+        // because of this operation. Predicate checks select the grantees.
+        if (selected || (flags & wake_all)) queue.changed.notify_all();
         return reply(0, (flags & wake_all) ? UlockTraceReason::wake_all :
                      selected ? UlockTraceReason::wake_selected : UlockTraceReason::wake_none);
     }
     if (found != queues.end() && found->second.opcode != op) return reply(33, UlockTraceReason::opcode_mismatch);
-    const auto current = c.proc.mem.read_atomic(addr, width);
-    if (trace.enabled && current) { trace.record.current = *current; trace.record.current_valid = true; }
-    if (!current) return reply(14, UlockTraceReason::unreadable);
-    if (*current != value) return reply(0, UlockTraceReason::value_changed, found == queues.end() ? 0 : uint32_t(found->second.waiters.size()));
+    // Register shared waits as well: sync_key can resolve a private VM
+    // object to its address. Remove only after the waiter leaves the queue.
+    struct Registration {
+        std::atomic<uint32_t>& count;
+        explicit Registration(std::atomic<uint32_t>& bucket) : count(bucket) { ++count; }
+        ~Registration() { --count; }
+    } registered(activity(key));
     const uint32_t owner_name = uint32_t(value) | 3;
-    const auto owner = unfair ? resolve(owner_name) : 0;
+    uint64_t owner = 0;
+    std::shared_ptr<HostSchedule> schedule;
+    for (;;) {
+        // sys_ulock_wait2 compares under ull_lock before translating the
+        // owner. A stale word never needs a thread right, even for unfair
+        // waits without ULF_WAIT_ADAPTIVE_SPIN.
+        const auto current = c.proc.mem.read_atomic(addr, width);
+        if (trace.enabled) {
+            trace.record.current_valid = current.has_value();
+            trace.record.current = current.value_or(0);
+        }
+        if (!current) return reply(14, UlockTraceReason::unreadable);
+        if (*current != value) return reply(0, UlockTraceReason::value_changed,
+                                           found == queues.end() ? 0 : uint32_t(found->second.waiters.size()));
+        if (!unfair || owner_name == UINT32_MAX) break;
+        if (domain.owns_lock()) {
+            if (auto t = resolve_thread(owner_name)) {
+                c.thread.cache_owner(owner_name, t);
+                owner = t->pthread_self();
+                schedule = t->host_schedule;
+            }
+            break;
+        }
+        // A successful translation can be reused only within the same
+        // task and right lifetime. Test the epoch AFTER the word and
+        // thread identity. set_named_sends invalidates before the last
+        // uref is dropped; bsdthread_terminate does so before port death.
+        if (auto t = c.thread.cached_owner(owner_name)) {
+            owner = t->pthread_self();
+            schedule = t->host_schedule;
+            break;
+        }
+        // Re-enter in domain -> bucket order. Revalidate both the
+        // queue and the word: a wake or a different opcode may have
+        // arrived in the gap. Registration stays visible throughout.
+        lock.unlock();
+        acquire(domain);
+        acquire(lock);
+        found = queues.find(key);
+        if (trace.enabled) {
+            trace.record.owner_before = found == queues.end() ? 0 : found->second.owner;
+            trace.queue(found != queues.end(), trace.record.owner_before,
+                        found == queues.end() ? 0 : found->second.waiters.size());
+        }
+        if (found != queues.end() && found->second.opcode != op)
+            return reply(33, UlockTraceReason::opcode_mismatch);
+    }
     if (trace.enabled) { trace.record.owner_name = owner_name; trace.record.resolved_owner = owner; }
     if (unfair && !owner && owner_name != UINT32_MAX) return reply(105, UlockTraceReason::owner_dead); // EOWNERDEAD
 
     auto& queue = queues[key];
-    queue.opcode = op;
-    queue.owner = owner;
-    LockWaiter waiter{c.thread, false};
+    std::optional<HostLoan> loan;
+    if (unfair) loan.emplace(c.thread.host_schedule);
+    LockWaiter waiter{c.thread, false, unfair ? &*loan : nullptr};
+    // sys_ulock.c ulock_wait_cleanup. The bucket still protects both the
+    // waiter and its loan. A wake may have transferred the latter already.
+    WaitCleanup cleanup{[&] {
+        std::erase(queue.waiters, &waiter);
+        if (queue.waiters.empty()) queues.erase(key);
+    }};
     queue.waiters.push_back(&waiter);
-    auto interrupted = [&] { return cancel_point && c.thread.cancellation_requested(); };
+    queue.opcode = op;
+    const bool changed_owner = queue.owner != owner;
+    queue.owner = owner;
+    // Enqueue, predicate checks and sleep registration remain atomic
+    // with respect to wake and interrupt, even after releasing IPC.
+    if (domain.owns_lock()) domain.unlock();
+    if (unfair && changed_owner) transfer(queue, schedule);
+    else if (unfair && schedule) loan->pass(schedule);
+    // sys_ulock.c: THREAD_ABORTSAFE regardless of ULF_WAIT_CANCEL_POINT.
+    auto interrupted = [&] { return c.thread.safe_abort_pending() || (cancel_point && c.thread.cancellation_requested()); };
     auto ready = [&] { return waiter.ready || c.proc.exiting.load() || interrupted(); };
     uint64_t ns = syscall == 515 ? uint64_t(uint32_t(c.x(3))) * 1000 : c.x(3);
     int error = 0;
@@ -385,9 +631,9 @@ bool Kernel::ulock(Cpu& c, int64_t syscall) {
         using namespace std::chrono;
         const auto now = steady_clock::now();
         const auto limit = duration_cast<nanoseconds>(steady_clock::time_point::max() - now).count();
-        if (!cv_.wait_until(lock, now + nanoseconds(std::min<uint64_t>(ns, limit)), ready)) error = 60;
+        if (!queue.changed.wait_until(lock, now + nanoseconds(std::min<uint64_t>(ns, limit)), ready)) error = 60;
     } else {
-        cv_.wait(lock, ready);
+        queue.changed.wait(lock, ready);
     }
     trace.wait_end();
     if (c.proc.exiting || (!waiter.ready && interrupted())) error = 4; // EINTR
@@ -397,10 +643,17 @@ bool Kernel::ulock(Cpu& c, int64_t syscall) {
         trace.record.error = error;
         trace.event(UlockTraceKind::cv_return);
     }
-    std::erase(queue.waiters, &waiter);
-    const auto remaining = uint32_t(queue.waiters.size());
+    const auto remaining = uint32_t(queue.waiters.size() - 1); // cleanup removes this waiter
     if (trace.enabled) trace.queue(remaining != 0, remaining ? queue.owner : 0, remaining);
-    if (!remaining) queues.erase(key);
     return reply(error, error == 4 ? UlockTraceReason::interrupted : error == 60 ? UlockTraceReason::timeout : UlockTraceReason::woken, remaining);
+}
+
+void Kernel::interrupt_ulocks() {
+    // Exit, cancellation and thread_abort_safely do not carry a user-lock
+    // address. Only waiters with an applicable interrupt predicate wake.
+    for (auto& group : user_locks_) {
+        std::lock_guard lock(group.mutex);
+        for (auto& [_, queue] : group.queues) queue.changed.notify_all();
+    }
 }
 }

@@ -71,7 +71,8 @@ void Studio::checkUninstall(const QString &source) {
         sqlite3_finalize(q);
         return ids;
     };
-    auto clickUninstall = [&](bool accept) {
+    // `erase`: 1 switches on the removal of the saves, 0 leaves it off, -1 expects that it is not offered.
+    auto clickUninstall = [&](bool accept, int erase) {
         bool redLast = false, promptOK = false;
         QTimer::singleShot(0, &studio, [&] {
             auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
@@ -97,6 +98,15 @@ void Studio::checkUninstall(const QString &source) {
                     return;
                 promptOK = box->text().contains(entry.title) && box->text().contains("钥匙串") &&
                            box->defaultButton() && box->defaultButton()->text() == "取消";
+                Toggle *data = nullptr;
+                for (auto *child : box->findChildren<QAbstractButton *>())
+                    if (auto *found = dynamic_cast<Toggle *>(child))
+                        data = found;
+                promptOK &= (data != nullptr) == (erase >= 0) && (!data || !data->isChecked());
+                if (data && erase > 0) {
+                    data->click();
+                    promptOK &= data->isChecked() && box->text().contains("找不回来") && box->text().contains("钥匙串");
+                }
                 for (auto *button : box->buttons()) {
                     if (button->text() == (accept ? "卸载" : "取消")) {
                         button->click();
@@ -112,7 +122,35 @@ void Studio::checkUninstall(const QString &source) {
         studio.contextMenu(studio.grid->visualItemRect(studio.grid->currentItem()).center());
         require(redLast && promptOK, "red uninstall action or confirmation failed");
     };
-    clickUninstall(false);
+    // Waits for the removal, and captures unexpected errors without hanging the offscreen test on a dialog.
+    auto finish = [&] {
+        QString error;
+        QTimer dismiss;
+        QObject::connect(&dismiss, &QTimer::timeout, &studio, [&] {
+            if (auto *box = dynamic_cast<Dialog *>(QApplication::activeModalWidget())) {
+                error = box->text();
+                box->reject();
+            }
+        });
+        dismiss.start(50);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (studio.loading && elapsed.elapsed() < 12000) {
+            QApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+        if (!error.isEmpty())
+            throw std::runtime_error(error.toStdString());
+        require(!studio.loading, "uninstall did not end");
+    };
+    const auto record = lib.removalRecord(QFileInfo(entry.path).absolutePath());
+    const auto reinstall = [&](const char *message) {
+        require(lib.importFiles({archive}).isEmpty() && lib.scan().size() == 1, message);
+        studio.load(true);
+        QApplication::processEvents();
+        require(studio.current() && studio.current()->path == entry.path, message);
+    };
+    clickUninstall(false, 0);
     require(QFileInfo::exists(entry.path) && QFileInfo::exists(volume + "/files/save") && items().size() == 6,
             "cancel changed the installation");
     auto running = lib.appLease(entry.id, false);
@@ -122,30 +160,56 @@ void Studio::checkUninstall(const QString &source) {
     } catch (const std::exception &) {
         rejected = true;
     }
-    require(rejected && !QFileInfo::exists(lib.removalRecord(QFileInfo(entry.path).absolutePath())) &&
-                items().size() == 6,
-            "uninstall did not protect a running game");
+    require(rejected && !QFileInfo::exists(record) && items().size() == 6, "uninstall did not protect a running game");
     running.reset();
-    clickUninstall(true);
-    // Capture unexpected errors without hanging the offscreen test on a dialog.
-    QString error;
-    QTimer dismiss;
-    QObject::connect(&dismiss, &QTimer::timeout, &studio, [&] {
-        if (auto *box = dynamic_cast<Dialog *>(QApplication::activeModalWidget())) {
-            error = box->text();
-            box->reject();
-        }
-    });
-    dismiss.start(50);
-    QElapsedTimer elapsed;
-    elapsed.start();
-    while (studio.loading && elapsed.elapsed() < 12000) {
-        QApplication::processEvents(QEventLoop::AllEvents, 20);
-        QThread::msleep(5);
+
+    // The saves stay unless the user asks otherwise, and a new installation finds them again.
+    const auto kept = [&] {
+        return QFileInfo::exists(volume + "/files/save") && QFileInfo::exists(volume + "/volume.sqlite3") &&
+               QFileInfo::exists(previous + "/volumes/" + hash + "/files/save") && items().size() == 6;
+    };
+    clickUninstall(true, 0);
+    finish();
+    require(studio.entries.isEmpty() && lib.scan().isEmpty() && !QFileInfo::exists(entry.path), "removed IPA reinstalled itself");
+    require(kept() && lib.leftovers().size() == 1 && lib.leftovers().first().folders.size() == 2, "uninstall lost the saves");
+    reinstall("explicit reinstall failed");
+    require(kept() && lib.leftovers().isEmpty(), "reinstall did not find its saves");
+
+    // Another version shares the saves, so removing one of them does not offer to erase them.
+    const auto second = tmp.filePath("Fixture-2.ipa");
+    require(QFile::copy(source, second) && lib.importFiles({second}).isEmpty(), "cannot install the second version");
+    studio.load(true);
+    QApplication::processEvents();
+    require(studio.entries.size() == 2, "the second version is missing");
+    clickUninstall(true, -1);
+    finish();
+    require(studio.entries.size() == 1 && kept(), "removing one version touched the shared saves");
+    studio.load(true);
+    if (studio.current()->path != entry.path) {
+        lib.uninstall(*studio.current(), readObject(lib.statePath()), false);
+        reinstall("cannot go back to the first version");
     }
-    if (!error.isEmpty())
-        throw std::runtime_error(error.toStdString());
-    require(!studio.loading && studio.entries.isEmpty() && lib.scan().isEmpty(), "removed IPA reinstalled itself");
+
+    // An uninstall from before saves could stay had begun to erase them: it ends that way.
+    saveObject(record, {{"id", entry.id}, {"title", entry.title}, {"app", QFileInfo(entry.path).fileName()},
+                        {"devices", QJsonArray{device, previous}}});
+    require(QFile::remove(previous + "/volumes/" + hash + "/files/save"), "cannot prepare a half erased save");
+    studio.load(true);
+    QApplication::processEvents();
+    require(studio.current() && !studio.current()->error.isEmpty(), "an unfinished uninstall is not shown");
+    clickUninstall(true, -1);
+    finish();
+    require(!QFileInfo::exists(volume + "/files") && items() == QList<int>({4, 5, 6}), "an old uninstall left half a save");
+    reinstall("reinstall after an old uninstall failed");
+
+    lib.rememberDevice(entry.id, previous); // as a launch does; the uninstall above forgot it with the saves
+    writeFixture(previous + "/volumes/" + hash + "/files/save");
+    writeFixture(volume + "/files/save");
+    writeFixture(volume + "/volume.sqlite3");
+    clickUninstall(true, 1);
+    finish();
+    require(studio.entries.isEmpty() && lib.scan().isEmpty(), "erased IPA reinstalled itself");
+    require(lib.leftovers().isEmpty(), "the uninstall of another version still promises the erased saves");
     require(!QFileInfo::exists(entry.path) && !QFileInfo::exists(volume + "/files") &&
                 !QFileInfo::exists(volume + "/volume.sqlite3") &&
                 !QFileInfo::exists(previous + "/volumes/" + hash) &&

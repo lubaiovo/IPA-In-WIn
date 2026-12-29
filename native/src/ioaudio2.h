@@ -1,12 +1,17 @@
 #pragma once
 
+#include "audio_clock.h"
+#include "audio_input.h"
 #include "audio_output.h"
+#include "audio_ring.h"
 #include "cf_plist.h"
 #include "surface_memory.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -25,10 +30,9 @@ class GuestMemory;
 // On an iPhone the devices are IOAudio2Devices that AppleEmbeddedAudio makes
 // for the "audio-data" nodes of the device tree. The ones here are this
 // virtual machine's own, so their property values (float samples, buffer
-// size, no controls) describe what is implemented here, not the parts of a
-// phone. An output device plays on the host's sound card. An input device has
-// no source on the host: it can be opened, described and mapped, and starting
-// its IO stops the guest.
+// size, fixed input sources) describe what is implemented here, not the parts of a
+// phone. Only the optional codec input has a host source. Hawking can
+// be opened, described and mapped but its IO reports kIOReturnOffline.
 //
 // What 21D61 CoreAudio uses, by its code:
 //   properties       HALS_IOA2UCDevice (0x1b8d2f9bc..), HALS_IOA2Device::
@@ -53,24 +57,34 @@ class GuestMemory;
 //   selector 6       SetStreamActive(stream ID, active) (0x1b8d2fe80).
 //   set properties   "exclusive access owner" = pid or -1 on the service
 //                    (hog mode; VirtualAudio takes it on every device).
-//   trap 0           DoIO (0x1b8d30d34) after each output cycle when the
-//                    device "wants output trap": is input, frame count, and
+//   trap 0           DoIO (0x1b8d30d34) before an input read or after an
+//                    output write if requested: is input, frame count, and
 //                    the cycle's sample time and host time as two words each.
 class IOAudio2Device {
 public:
-    // The output format that goes to the host, the ring size of every stream
-    // and the ID of a device's one stream.
+    // The output format that goes to the host and the ID of a device's one stream.
     static constexpr uint32_t kRate = 48000, kChannels = 2, kRingFrames = 16384, kStream = 1;
+    // HALS_IOEngine2 (21D61 CoreAudio 0x1b900e1f8, 0x1b900e254) wires
+    // several full rings per device. Keep the four-channel recording
+    // device's scratch buffers small. The host capture queue is separate.
+    static constexpr uint32_t kInputFrames = 2048;
+    static constexpr uint32_t kQueueMs = 320, kPrimeMs = 80;
 
     struct Shape {
         std::string uid, name;
         bool input = false;
         uint32_t rate = kRate, channels = kChannels;
+        // The device that records: opens the microphone of the PC without waiting for it, or returns none, when the
+        // user has not allowed it. Its cycles are then silent, as those of a phone are for an App that may not listen.
+        std::function<std::shared_ptr<AudioInput>()> record;
+        uint32_t clock_domain = 0;
     };
     explicit IOAudio2Device(Shape shape);
     ~IOAudio2Device();
 
     const std::string& uid() const { return shape_.uid; }
+    bool microphone() const { return shape_.record != nullptr; }
+    uint32_t ring_frames() const { return microphone() ? kInputFrames : kRingFrames; }
     // The registry property table, as IORegistryEntryCreateCFProperties
     // returns it.
     CfValue properties() const;
@@ -107,14 +121,17 @@ public:
     // negative to not negative (a tone's frequency, with the frame count),
     // the cycles that did not begin where the one before ended, and the
     // largest magnitude in millionths of full scale.
+    // The first cycle of the last start: its sample time, and how long after the clock began it came (24 MHz ticks).
+    std::atomic<uint64_t> first_cycle_sample_time{0}, first_cycle_delay_ticks{0};
     std::atomic<uint64_t> delivered_frames{0}, non_silent_frames{0}, rising_crossings{0}, discontinuities{0},
-        peak_millionths{0};
+        peak_millionths{0}, late_frames{0}; // of the input: silence for packets that came late
     std::string report() const; // a JSON object
     AudioOutput output;
 
 private:
     void run_clock();
-    void stop_locked(std::unique_lock<std::mutex>&);
+    enum class StopMode { Drain, Cancel };
+    void stop_locked(std::unique_lock<std::mutex>&,StopMode);
 
     uint32_t bytes_per_frame() const { return shape_.channels * uint32_t(sizeof(float)); }
 
@@ -125,8 +142,11 @@ private:
     uint32_t owner_ = 0; // pid of the task that holds the user client
     bool mute_ = false, trace_ = false, running_ = false, stream_active_ = true;
     SharedRegion status_, buffer_;
+    std::shared_ptr<AudioInput> capture_; // while the IO runs
+    AudioRingScratch<kRingFrames,kChannels> cycle_samples_;
     uint64_t output_stream_ = 0; // AudioOutput stream
-    uint64_t next_sample_time_ = 0; // where the next cycle begins if it follows the last; 0 before the first
+    std::optional<uint64_t> next_sample_time_; // diagnostic expected sample; an expected zero is valid
+    audio_clock_detail::Epoch clock_epoch_; // published synchronously when IO starts
     float last_left_ = 0;
     std::thread clock_;
 };

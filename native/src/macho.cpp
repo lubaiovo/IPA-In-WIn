@@ -79,7 +79,7 @@ std::vector<Symbol> Image::symbols() const {
     return out;
 }
 
-ParseResult parse(std::span<const uint8_t> f, bool allow_arm64e, std::optional<uint64_t> slice) {
+ParseResult parse(std::span<const uint8_t> f, bool allow_arm64e, std::optional<uint64_t> slice, bool prefer_arm64e) {
     ParseResult res;
     uint32_t magic = 0;
     if (!rd(f, 0, magic)) return {std::nullopt, "file too small"};
@@ -99,24 +99,25 @@ ParseResult parse(std::span<const uint8_t> f, bool allow_arm64e, std::optional<u
             sub = be32(sub) & 0x00ffffff;
             if (fat64) {
                 uint64_t o, s;
-                rd(f, at + 8, o);
-                rd(f, at + 16, s);
+                if (!rd(f, at + 8, o) || !rd(f, at + 16, s)) break;
                 off = be64(o);
                 size = be64(s);
             } else {
                 uint32_t o, s;
-                rd(f, at + 8, o);
-                rd(f, at + 12, s);
+                if (!rd(f, at + 8, o) || !rd(f, at + 12, s)) break;
                 off = be32(o);
                 size = be32(s);
             }
             if (cpu != kCpuArm64) continue;
             if (slice && off != *slice) continue;
             if (sub == kSubArm64E && !allow_arm64e) { saw_arm64e = true; continue; }
+            // dyld-1122.1.2 GradedArchs::arm64e_keysoff ranks
+            // arm64e above arm64. Kernel exec keeps its original order.
+            if (found && sub != kSubArm64E) continue;
             slice_off = off;
             slice_size = size;
             found = true;
-            break;
+            if (!prefer_arm64e || sub == kSubArm64E) break;
         }
         if (!found) return {std::nullopt, slice ? "no arm64 slice at the requested offset"
                                      : saw_arm64e ? "only arm64e slice present (PAC not supported yet)" : "no arm64 slice"};
@@ -186,6 +187,7 @@ ParseResult parse(std::span<const uint8_t> f, bool allow_arm64e, std::optional<u
             break;
         }
         case LC_SEGMENT_64: {
+            if (cmdsize < 72) return {std::nullopt, "truncated LC_SEGMENT_64"};
             Segment s;
             s.name = fixed_name(reinterpret_cast<const char*>(f.data() + at + 8), 16);
             s.vmaddr = u64(24);
@@ -233,6 +235,14 @@ ParseResult parse(std::span<const uint8_t> f, bool allow_arm64e, std::optional<u
             img.nsyms = u32(12);
             img.symtab_syms = {u32(8), u32(12) * 16};
             img.symtab_strs = {u32(16), u32(20)};
+            break;
+        case LC_DATA_IN_CODE:
+            if (cmdsize == 16 && !(u32(12) % 8) && uint64_t(u32(8)) + u32(12) <= slice_size)
+                img.data_in_code = {u32(8), u32(12)};
+            break;
+        case LC_FUNCTION_STARTS:
+            if (cmdsize == 16 && uint64_t(u32(8)) + u32(12) <= slice_size)
+                img.function_starts = {u32(8), u32(12)};
             break;
         case LC_CODE_SIGNATURE:
             if (cmdsize != 16 || img.code_signature.present() || !u32(12))

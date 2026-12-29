@@ -5,12 +5,46 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent)
 set(ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 set(MINIZ "${ROOT}/.build/native-deps/miniz")
-add_executable(IPAStudio WIN32 main.cpp library.cpp installation.cpp debug_plugins.cpp uninstall.cpp run_feedback.cpp artwork.cpp theme.cpp widgets.cpp settings.cpp window.cpp
-    "${ROOT}/tests/studio_uninstall_selftest.cpp" "${ROOT}/tests/studio_debug_selftest.cpp" "${ROOT}/native/src/bundle.cpp" "${ROOT}/native/src/macho.cpp" "${MINIZ}/miniz.c")
+option(IPA_STUDIO_LAUNCH_PROBE "Build the offscreen end-to-end test instead of the player" OFF)
+set(studio_main main.cpp)
+if(IPA_STUDIO_LAUNCH_PROBE)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    set(studio_main "${ROOT}/tests/studio_launch_probe.cpp")
+endif()
+qt6_add_resources(key_examples key_examples.qrc)
+set(studio_sources library.cpp key_editor.cpp key_scheme.cpp installation.cpp debug_plugins.cpp uninstall.cpp run_feedback.cpp artwork.cpp theme.cpp widgets.cpp settings.cpp settings_pages.cpp places.cpp window.cpp
+    environment.cpp setup_job.cpp trial.cpp environment_page.cpp storage_page.cpp)
+add_executable(IPAStudio WIN32 ${studio_main} ${studio_sources} ${key_examples}
+    "${ROOT}/tests/studio_uninstall_selftest.cpp" "${ROOT}/tests/studio_debug_selftest.cpp" "${ROOT}/native/src/bundle.cpp" "${ROOT}/native/src/inflate.cpp" "${ROOT}/native/src/macho.cpp" "${MINIZ}/miniz.c")
 target_include_directories(IPAStudio PRIVATE "${CMAKE_CURRENT_LIST_DIR}" "${MINIZ}" "${ROOT}/native/src")
+set_property(SOURCE "${ROOT}/native/src/bundle.cpp" APPEND PROPERTY OBJECT_DEPENDS "${ROOT}/native/src/host_path.h")
 target_compile_definitions(IPAStudio PRIVATE MINIZ_NO_ZLIB_COMPATIBLE_NAMES NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_compile_options(IPAStudio PRIVATE /utf-8)
-set_property(SOURCE main.cpp window.cpp library.cpp installation.cpp debug_plugins.cpp uninstall.cpp run_feedback.cpp artwork.cpp theme.cpp widgets.cpp settings.cpp "${ROOT}/tests/studio_uninstall_selftest.cpp" "${ROOT}/tests/studio_debug_selftest.cpp" APPEND PROPERTY OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/library.h;${CMAKE_CURRENT_SOURCE_DIR}/window.h;${CMAKE_CURRENT_SOURCE_DIR}/theme.h;${CMAKE_CURRENT_SOURCE_DIR}/widgets.h;${CMAKE_CURRENT_SOURCE_DIR}/hero.h;${CMAKE_CURRENT_SOURCE_DIR}/shelf.h;${ROOT}/native/src/bundle.h")
+set(studio_headers key_scheme.h environment.h hero.h job_bar.h library.h pages.h places.h run_feedback.h settings_widgets.h setup_job.h shelf.h theme.h trial.h widgets.h window.h)
+list(TRANSFORM studio_headers PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+set_property(SOURCE main.cpp ${studio_sources} "${ROOT}/tests/studio_uninstall_selftest.cpp" "${ROOT}/tests/studio_debug_selftest.cpp" APPEND PROPERTY OBJECT_DEPENDS
+    "${studio_headers};${ROOT}/native/src/bundle.h;${ROOT}/native/src/scene_orientation.h")
 target_link_libraries(IPAStudio PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::EntryPointPrivate winsqlite3)
+# The pages and jobs around the applications, with programs that only pretend; see tests/verify_studio_environment.py.
+add_executable(StudioEnvironmentProbe EXCLUDE_FROM_ALL "${ROOT}/tests/studio_environment_win.cpp" ${studio_sources} ${key_examples}
+    "${ROOT}/native/src/bundle.cpp" "${ROOT}/native/src/inflate.cpp" "${ROOT}/native/src/macho.cpp" "${MINIZ}/miniz.c")
+set_property(SOURCE "${ROOT}/tests/studio_environment_win.cpp" APPEND PROPERTY OBJECT_DEPENDS "${studio_headers}")
+foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+    get_target_property(value IPAStudio ${property})
+    set_target_properties(StudioEnvironmentProbe PROPERTIES ${property} "${value}")
+endforeach()
+if(IPA_STUDIO_LAUNCH_PROBE)
+    set_target_properties(IPAStudio PROPERTIES OUTPUT_NAME StudioLaunchProbe AUTOMOC ON)
+    target_sources(IPAStudio PRIVATE "${ROOT}/tests/studio_owned_save_reveal.h")
+    target_compile_definitions(IPAStudio PRIVATE IPA_STUDIO_LAUNCH_PROBE)
+    target_link_libraries(IPAStudio PRIVATE Qt6::Test)
+    add_executable(StudioOwnedRunnerStub EXCLUDE_FROM_ALL "${ROOT}/tests/studio_owned_runner_stub.cpp")
+    add_executable(StudioPreparationProbe EXCLUDE_FROM_ALL preparation_probe.cpp "${ROOT}/tests/studio_inputs.cpp" ${studio_sources} ${key_examples}
+        "${ROOT}/tests/studio_uninstall_selftest.cpp" "${ROOT}/tests/studio_debug_selftest.cpp"
+        "${ROOT}/native/src/bundle.cpp" "${ROOT}/native/src/inflate.cpp" "${ROOT}/native/src/macho.cpp" "${MINIZ}/miniz.c")
+    foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+        get_target_property(value IPAStudio ${property})
+        set_target_properties(StudioPreparationProbe PROPERTIES ${property} "${value}")
+    endforeach()
+endif()
 

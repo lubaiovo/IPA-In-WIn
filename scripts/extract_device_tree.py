@@ -200,9 +200,11 @@ def decode_v2_block(data: bytes, at: int, out: bytearray) -> int:
     return payload + n_literal_payload + n_lmd_payload
 
 
-def lzfse_decode(data: bytes) -> bytes:
+def lzfse_decode(data: bytes, check=None) -> bytes:
     out, at = bytearray(), 0
     while True:
+        if check:
+            check()
         if at + 4 > len(data): raise LzfseError("stream ends without bvx$")
         magic = data[at:at + 4]
         if magic == b"bvx$":
@@ -241,7 +243,7 @@ def der_items(data: bytes, at: int, length: int) -> list[tuple[int, int, int]]:
     return items
 
 
-def im4p_payload(data: bytes) -> bytes:
+def im4p_payload(data: bytes, expected: bytes = b"dtre", check=None) -> bytes:
     tag, at, n = der(data, 0)
     items = der_items(data, at, n)
     if tag == 0x30 and items and data[items[0][1]:items[0][1] + items[0][2]] == b"IMG4":
@@ -251,10 +253,10 @@ def im4p_payload(data: bytes) -> bytes:
     if len(items) < 4 or data[items[0][1]:items[0][1] + items[0][2]] != b"IM4P":
         raise ValueError("not an IM4P")
     kind = data[items[1][1]:items[1][1] + items[1][2]]
-    if kind != b"dtre": raise ValueError(f"IM4P type {kind!r}, expected dtre")
+    if kind != expected: raise ValueError(f"IM4P type {kind!r}, expected {expected!r}")
     _, at, n = items[3]
     payload = data[at:at + n]
-    return lzfse_decode(payload) if payload[:3] == b"bvx" else payload
+    return lzfse_decode(payload, check) if payload[:3] == b"bvx" else payload
 
 
 def tree_member(archive: zipfile.ZipFile) -> str:

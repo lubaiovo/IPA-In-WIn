@@ -38,7 +38,7 @@ struct TranslationOptions {
 
     /// Number of conditional branches that a block can continue after. Zero ends it at the first.
     size_t side_exits = 0;
-    /// No more than this number of instructions when a block continues after a branch.
+    /// Split at this many instructions, finishing any inlined leaf first.
     size_t instructions = 64;
     // Optional dependency range for one directly called leaf.
     struct LeafRange { u64 begin = 0, end = 0; };

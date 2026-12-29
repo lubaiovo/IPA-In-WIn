@@ -16,7 +16,7 @@ class CompilationError(ValueError):
     pass
 
 
-SCALARS = {"float":(3,"f"), "half":(16,"e"), "int":(29,"i"), "uint":(33,"I"),
+SCALARS = {"float":(3,"f"), "half":(16,"e"), "int":(29,"i"), "uint":(33,"I"), "long":(81,"q"), "ulong":(85,"Q"),
            "short":(37,"h"), "ushort":(41,"H"), "char":(45,"b"), "uchar":(49,"B"), "bool":(53,"?")}
 CONSTANT = re.compile(r"\bconstant\s+(\w+)\s+(\w+)\s*\[\[\s*function_constant\s*\(\s*(\d+)\s*\)\s*\]\]\s*;")
 
@@ -41,6 +41,8 @@ def specialize(source, values, template):
             raise Unsupported("nonfinite function constant " + name)
         token = ("true" if value else "false") if typ == "bool" else repr(value)
         if typ == "uint": token += "u"
+        if typ == "ulong": token += "ULL"
+        if typ == "long": token = "(-9223372036854775807LL-1LL)" if value == -(1 << 63) else token + "LL"
         return f"static const {typ} {name} = {token};"
     result = CONSTANT.sub(replace,source)
     if "function_constant" in result:
@@ -165,7 +167,7 @@ def stage_sources(source):
     # only its own parameter/resource declarations in HLSL global scope.
     masked = re.sub(r"/\*.*?\*/|//[^\n]*", lambda m: re.sub(r"[^\n]", " ", m[0]), source, flags=re.S)
     functions = []
-    for m in re.finditer(r"\b(vertex|fragment|kernel)\s+\w+\s+(\w+)\s*\(", masked):
+    for m in re.finditer(r"(?:\[\[\s*patch\s*\([^)]*\)\s*\]\]\s*)?\b(vertex|fragment|kernel)\s+\w+\s+(\w+)\s*\(", masked):
         param_end = closing(masked, m.end()-1)
         brace = masked.find("{", param_end+1)
         if brace < 0: raise CompilationError("missing Metal function body")
@@ -275,6 +277,14 @@ def link_stage_interface(hlsl, meta, outputs):
 def compile_library(request_dir, shader_model=0x68, wave_size=0):
     source = (request_dir/"source.metal").read_text(encoding="utf8")
     options = json.loads((request_dir/"options.json").read_text(encoding="utf8"))
+    if not source and "patchStages" in options:
+        # IPA_AIR_PATCH_STAGES_V1 (metal_library.cpp). Internal request only.
+        from metal_tessellation import compile_prefix
+        compile_prefix(request_dir, *options["patchStages"])
+        compiler = find_dxc()
+        for i, stage in enumerate(("vs", "hs")):
+            (request_dir / (stage + ".dxil")).replace(request_dir / f"{i}.dxil")
+        return {"functions": [{}, {}], "compiler": [str(compiler), str(compiler.with_name("dxcompiler.dll"))]}
     source = system_headers(source, options.get("metalConfig"))
     defines = options.get("macros", {})
     for key, value in defines.items():
@@ -288,6 +298,8 @@ def compile_library(request_dir, shader_model=0x68, wave_size=0):
     dll_id = hashlib.sha256(compiler.with_name("dxcompiler.dll").read_bytes()).hexdigest().encode()
     offline_cache = Path(__file__).resolve().parents[1]/".build/native-dxil/programs"
     functions = []
+    if "patch" in source:
+        source = re.sub(r"\[\[\s*(vertex|fragment|kernel)\s*\]\]", r"\1", source)
     for name, metal in stage_sources(source):
         if "specialize" in options and name != options["specialize"]: continue
         if "linkEntry" in options and name != options["linkEntry"]: continue
@@ -295,6 +307,14 @@ def compile_library(request_dir, shader_model=0x68, wave_size=0):
         i = len(functions)
         prefix = "\n".join(f"#define {k} {int(v) if isinstance(v,bool) else v}" for k,v in defines.items())
         metal = specialize(metal, options.get("values",{}), template) if "function_constant" in metal else metal
+        if "patch" in metal:
+            from metal_tessellation import patch_entry
+            patch = patch_entry(metal, name, options, request_dir, i, shader_model, template)
+            if patch is not None:
+                functions.append(patch)
+                continue
+            # Shared declarations of a patch stage are not HLSL types.
+            metal = re.sub(r"\bstruct\s+\w+\s*\{[^{}]*\bpatch_control_point\s*<[^{}]*\}\s*;", "", metal)
         # Metal chooses this shape on dispatch. A 1x1x1 variant type-checks
         # the library and is executable only for that exact group shape.
         group = options.get("threadsPerThreadgroup", [1, 1, 1])

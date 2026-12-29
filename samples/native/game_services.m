@@ -54,7 +54,7 @@ static BOOL await(BOOL* done) {
     self.window.rootViewController = [UIViewController new];
     self.window.backgroundColor = UIColor.blackColor;
     [self.window makeKeyAndVisible];
-    dispatch_async(dispatch_get_main_queue(), ^{ [self run]; });
+    [self performSelector:@selector(run) withObject:nil afterDelay:0]; // not a block of the main queue: the callbacks arrive there
     return YES;
 }
 

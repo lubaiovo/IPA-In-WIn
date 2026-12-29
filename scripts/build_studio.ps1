@@ -1,6 +1,10 @@
 ﻿# Build and deploy the C++ application library inside this workspace.
-param([string]$QtRoot, [string]$InitialDevice, [string]$InitialDisplay)
+param([string]$QtRoot, [string]$InitialDevice, [string]$InitialDisplay,
+      [switch]$LaunchProbe, [ValidatePattern('^s[0-9]+[a-z]?$')][string]$StageName)
 $ErrorActionPreference = 'Stop'
+if ($StageName -and ($LaunchProbe -or $InitialDevice -or $InitialDisplay)) {
+    throw '-StageName stages only the standard application, without changing device or display preferences'
+}
 $root = Split-Path $PSScriptRoot -Parent
 if (!$QtRoot) { $QtRoot = Join-Path $root '.build/native-deps/qt' }
 if (!(Test-Path "$QtRoot/lib/cmake/Qt6/Qt6Config.cmake")) {
@@ -28,12 +32,26 @@ $ninja = "$vs/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe"
 $py = "$root/.venv/Scripts/python.exe"
 $cpu = "$PSScriptRoot/build_cpu.py"
 $build = "$root/.build/studio"
-& $py $cpu $cmake -S "$root/src/studio" -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_PREFIX_PATH=$QtRoot" '-DCMAKE_CXX_COMPILER=cl' '-DCMAKE_C_COMPILER=cl' '-DCMAKE_BUILD_TYPE=Release'
+$env:VSLANG = '1033'
+if ($LaunchProbe) { $build += '-launch-probe' }
+if ($StageName) {
+    $build += '-staged'
+    $stage = "$root/.build/studio-candidates/$StageName"
+    if (Test-Path -LiteralPath $stage) { throw "Stage already exists: $stage" }
+}
+& $py $cpu $cmake -S "$root/src/studio" -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_PREFIX_PATH=$QtRoot" '-DCMAKE_CXX_COMPILER=cl' '-DCMAKE_C_COMPILER=cl' '-DCMAKE_BUILD_TYPE=Release' "-DIPA_STUDIO_LAUNCH_PROBE=$($LaunchProbe.IsPresent)"
 if ($LASTEXITCODE -ne 0) {throw 'GUI 配置失败'}
 & $py $cpu $cmake --build $build --parallel 6
 if ($LASTEXITCODE -ne 0) {throw 'GUI 编译失败'}
+if ($LaunchProbe) {
+    Write-Host "Built $build/StudioLaunchProbe.exe"
+    return
+}
 $out = "$root/app/IPAStudio"
+if ($StageName) { $out = $stage }
 New-Item -ItemType Directory -Force $out, "$out/platforms" | Out-Null
+# 程序靠 app/apps 认出工作区；新取的源码里还没有这个目录。
+if (!$StageName) { New-Item -ItemType Directory -Force "$root/app/apps" | Out-Null }
 # Windows can keep the old executable mapped while the application is open.
 # Stage the new image before changing its name; existing users can exit normally.
 $published = Join-Path $out 'IPAStudio.exe'
@@ -65,3 +83,4 @@ if ($InitialDisplay -and !(Test-Path "$out/settings.json") -and !(Test-Path "$ro
     Copy-Item -LiteralPath $InitialDisplay -Destination "$out/settings.json"
 }
 "已生成 $out/IPAStudio.exe"
+

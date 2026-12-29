@@ -9,6 +9,7 @@
 //   0xfffffff029cef89c  a surface without IOSurfacePlaneInfo takes the arrays
 //     from the creation dictionary itself.
 #include <IOSurface/IOSurfaceRef.h>
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -62,6 +63,9 @@ static IOSurfaceRef create_planar(const struct plane *planes, int count) {
         set_number(plane, kIOSurfacePlaneBytesPerRow, p->bytes_per_row);
         set_number(plane, kIOSurfacePlaneOffset, p->offset);
         set_number(plane, kIOSurfacePlaneSize, p->size);
+        // The kernel keeps the low byte of an OSNumber and ignores other types.
+        if (i == 0) set_number(plane, CFSTR("IOSurfaceAddressFormat"), 0x101);
+        else CFDictionarySetValue(plane, CFSTR("IOSurfaceAddressFormat"), CFSTR("2"));
         if (p->base != NoBase) set_number(plane, kIOSurfacePlaneBase, p->base);
         if (p->components) {
             set_numbers(plane, kIOSurfacePlaneComponentBitDepths, p->depths, p->components);
@@ -88,6 +92,8 @@ static int check_planar(void) {
     IOSurfaceRef surface = create_planar(planes, 2);
     CHECK(surface != NULL);
     CHECK(IOSurfaceGetPlaneCount(surface) == 2);
+    uint32_t (*address_format)(IOSurfaceRef, size_t) = dlsym(RTLD_DEFAULT, "IOSurfaceGetAddressFormatOfPlane");
+    CHECK(address_format && address_format(surface, 0) == 1 && address_format(surface, 1) == 0);
     CHECK(IOSurfaceLock(surface, 0, NULL) == KERN_SUCCESS);
     uint8_t *base = IOSurfaceGetBaseAddress(surface);
     CHECK(base != NULL);

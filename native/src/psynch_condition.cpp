@@ -1,6 +1,8 @@
 #include "guest_process.h"
+#include "host_schedule.h"
 #include <algorithm>
 #include <chrono>
+#include <thread>
 
 namespace ipa {
 namespace {
@@ -12,6 +14,36 @@ bool before(uint32_t a, uint32_t b) {
     b &= mask;
     return a < b ? b - a < mask / 2 : a - b > mask / 2;
 }
+
+// A signal that finds nobody waiting is lost, and code that signals without a
+// predicate counts on the time that a wakeup takes. AudioQueueObject::
+// PlaySliceComplete (AudioToolbox) runs on the I/O thread: it queues the buffer
+// that was played and signals the converter thread, which returns all that are
+// queued and waits again. When the last buffer is a few frames long, both it and
+// the one before it end in one I/O cycle, a microsecond apart, long before the
+// converter thread runs. Here the end of the last slice is code that may run for
+// the first time, and loading or translating it takes longer than a wakeup: the
+// second signal found the converter thread at work, the last buffer never came
+// back, and a speech never ended. So a thread that a realtime one wakes (sched_prim.c
+// TH_MODE_REALTIME) goes on when that one has reached its next kernel call, where it
+// would wait, or after half a millisecond. Realtime threads do not wait for each other.
+void after_signaller(const HostSchedule& signaller, uint32_t signalled) {
+    using namespace std::chrono;
+    const auto start = steady_clock::now();
+    while (signaller.realtime_calls.load(std::memory_order_relaxed) == signalled) {
+        const auto waited = steady_clock::now() - start;
+        if (waited >= microseconds(500)) return;
+        if (waited >= microseconds(50)) std::this_thread::yield();
+#if defined(_M_X64) || defined(__x86_64__)
+        else _mm_pause();
+#endif
+    }
+}
+}
+
+void Kernel::ConditionQueue::wake(Entry& e) {
+    if (e.realtime) *e.realtime = signaller;
+    e.awakened->give();
 }
 
 auto Kernel::ConditionQueue::position(uint32_t sequence) -> std::list<Entry>::iterator {
@@ -42,7 +74,7 @@ uint32_t Kernel::ConditionQueue::broadcast(uint32_t upto) {
     auto it = entries.begin();
     while (it != entries.end() && !before(upto, it->sequence)) {
         if (it->awakened) {
-            *it->awakened = true;
+            wake(*it);
             count += step;
         }
         it = entries.erase(it);
@@ -61,7 +93,7 @@ uint32_t Kernel::ConditionQueue::signal(uint32_t first, uint32_t upto, uint64_t 
         auto match = std::find_if(entries.begin(), entries.end(), [&](const Entry& e) { return e.thread == thread; });
         if (match == entries.end()) return broadcast(upto);
         const auto seq = match->sequence;
-        *match->awakened = true;
+        wake(*match);
         entries.erase(match);
         if (before(seq, first) || before(upto, seq)) return broadcast(upto);
         return step;
@@ -79,7 +111,7 @@ uint32_t Kernel::ConditionQueue::signal(uint32_t first, uint32_t upto, uint64_t 
         }
         if (before(upto, it->sequence)) break;
         if (before(it->sequence, first)) { older = true; continue; }
-        *it->awakened = true;
+        wake(*it);
         entries.erase(it);
         return step;
     }
@@ -132,19 +164,24 @@ bool Kernel::psynch_condition(Cpu& c, int64_t number) {
         if (!t || !t->send_refs || !t->port || !t->port->active || t->port->kind != PortKind::Thread) return reply(3, true);
         target_thread = t->port->object;
     }
-    auto [it, fresh] = conditions_.try_emplace(addr);
-    if (fresh) it->second = std::make_shared<ConditionQueue>();
+    // Do not publish a null queue if allocation fails.
+    auto it = conditions_.lower_bound(addr);
+    const bool fresh = it == conditions_.end() || it->first != addr;
+    if (fresh) it = conditions_.emplace_hint(it, addr, std::make_shared<ConditionQueue>());
     auto q = it->second;
     q->update(l, s, fresh);
-    auto finish = [&](uint32_t increment, uint32_t error = 0) {
+    auto advance = [&](uint32_t increment) {
         const auto result = q->finish(increment);
         if ((result & cleared) && q->entries.empty()) conditions_.erase(addr);
-        cv_.notify_all();
-        // psynch_cvcontinue reports timeout/interruption plus ECVCLEARED or
-        // ECVPREPOST (libpthread-519 kern/kern_internal.h) in errno.
-        return error ? reply(error | ((result & (cleared | preposted)) << 8), true) : reply(result);
+        return result;
     };
-    if (!wait) return finish(broad ? q->broadcast(l) : q->signal(first, l, target_thread));
+    auto finish = [&](uint32_t increment) { return reply(advance(increment)); };
+    if (!wait) {
+        if (c.thread.time_constraint) q->signaller = {c.thread.host_schedule, c.thread.host_schedule->realtime_calls.load(std::memory_order_relaxed)};
+        const auto woken = broad ? q->broadcast(l) : q->signal(first, l, target_thread);
+        q->signaller = {};
+        return finish(woken);
+    }
     if (c.x(3)) {
         const auto next = uint32_t(c.x(4) >> 32) + step;
         uint64_t mutex = c.x(3);
@@ -161,22 +198,40 @@ bool Kernel::psynch_condition(Cpu& c, int64_t number) {
         return finish(granted);
     }
     if (pos != q->entries.end() && pos->sequence == l) return reply(16, true);
-    bool awakened = false;
-    const auto token = q->entries.insert(pos, ConditionQueue::Entry{l, &awakened, 0, c.thread.pthread_self()});
+    WaitSet::Grant awakened;
+    ConditionQueue::Signaller realtime;
+    const auto token = q->entries.insert(pos, ConditionQueue::Entry{l, &awakened, 0, c.thread.pthread_self(),
+                                                                    c.thread.time_constraint ? nullptr : &realtime});
     // _psynch_cvwait calls __pthread_testcancel(0). An interrupted wait goes
     // through psynch_cvcontinue, which advances S before returning EINTR.
-    auto interrupted = [&] { return c.thread.cancellation_requested() || c.proc.exiting.load(); };
-    auto ready = [&] { return awakened || interrupted(); };
-    const uint64_t seconds = c.x(6), nanos = uint32_t(c.x(7)) & 0x3fffffff;
-    if (seconds || nanos) {
-        using namespace std::chrono;
-        const auto now = steady_clock::now();
-        const uint64_t max = duration_cast<nanoseconds>(steady_clock::time_point::max() - now).count();
-        const auto interval = seconds > (max - nanos) / 1000000000 ? max : seconds * 1000000000 + nanos;
-        cv_.wait_until(lock, now + nanoseconds(interval), ready);
-    } else cv_.wait(lock, ready);
-    if (awakened) return reply(0); // signal/broadcast owns the S-word increment
-    q->entries.erase(token);
-    return finish(step, interrupted() ? 4 : 60); // EINTR / ETIMEDOUT, bsd/sys/errno.h
+    // bsd/pthread/pthread_shims.c psynch_wait_prepare: THREAD_ABORTSAFE.
+    auto interrupted = [&] { return c.thread.safe_abort_pending() || c.thread.cancellation_requested() || c.proc.exiting.load(); };
+    uint32_t result = 0;
+    {
+        WaitCleanup cleanup{[&] {
+            if (awakened) return; // signal/broadcast owns the S-word increment
+            q->entries.erase(token);
+            result = advance(step);
+        }};
+        const uint64_t seconds = c.x(6), nanos = uint32_t(c.x(7)) & 0x3fffffff;
+        if (seconds || nanos) {
+            using namespace std::chrono;
+            const auto now = steady_clock::now();
+            const uint64_t max = duration_cast<nanoseconds>(steady_clock::time_point::max() - now).count();
+            const auto interval = seconds > (max - nanos) / 1000000000 ? max : seconds * 1000000000 + nanos;
+            const auto deadline = now + nanoseconds(interval);
+            cv_.wait_grant(lock, awakened, interrupted, &deadline);
+        } else cv_.wait_grant(lock, awakened, interrupted);
+    }
+    if (awakened) {
+        if (realtime.thread) {
+            lock.unlock();
+            after_signaller(*realtime.thread, realtime.calls);
+        }
+        return reply(0);
+    }
+    // psynch_cvcontinue reports EINTR or ETIMEDOUT plus ECVCLEARED or
+    // ECVPREPOST (libpthread-519 kern/kern_internal.h).
+    return reply((interrupted() ? 4 : 60) | ((result & (cleared | preposted)) << 8), true);
 }
 }

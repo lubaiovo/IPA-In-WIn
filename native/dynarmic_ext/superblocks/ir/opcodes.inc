@@ -640,6 +640,7 @@ OPCODE(FPDoubleToFixedS16,                                  U16,            U64,
 OPCODE(FPDoubleToFixedS32,                                  U32,            U64,            U8,             U8                              )
 OPCODE(IpaFPDoubleToJSInt32,                                U64,            U64                                                             )
 OPCODE(IpaFPHalf,                                           U16,            U16,            U16,            U8                              )
+OPCODE(IpaDotProduct,                                       U128,           U128,           U128,           U128,           U8              )
 OPCODE(IpaFPVectorHalf,                                     U128,           U128,           U128,           U8                              )
 OPCODE(IpaFPFixedToHalf,                                    U16,            U64,            U8,             U1                              )
 OPCODE(FPDoubleToFixedS64,                                  U64,            U64,            U8,             U8                              )
@@ -760,6 +761,15 @@ A32OPC(ExclusiveWriteMemory32,                              U32,            U64,
 A32OPC(ExclusiveWriteMemory64,                              U32,            U64,            U32,            U64,            AccType         )
 
 // A64 Memory access
+// The address of a fastmem access as a base that several accesses share and a
+// constant: A64EmitX64::FoldAddresses. MaskAddress keeps the bits of the
+// fastmem window; Displace is that value with the distance to add.
+A64OPC(MaskAddress, U64, U64)
+A64OPC(Displace, U64, U64, U64)
+A64OPC(SetXFromPair, Void, A64Reg, U128, U8)
+A64OPC(GetXPair, U128, A64Reg, A64Reg)
+A64OPC(GetMaskedX, U64, A64Reg)
+A64OPC(GetMaskedSP, U64)
 A64OPC(AtomicRMW8, U8, U64, U64, U8, U8)
 A64OPC(AtomicCAS8, U8, U64, U64, U8, U8)
 A64OPC(AtomicRMW16, U16, U64, U64, U16, U8)

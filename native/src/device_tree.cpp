@@ -163,6 +163,14 @@ std::shared_ptr<const DeviceTree> DeviceTree::load(const std::filesystem::path& 
         error = "the device tree is malformed";
         return {};
     }
+    // What this device does not have: no assistantd runs here, so neither Siri nor dictation. A phone without them has
+    // a tree without these (MobileGestalt "assistant", "dictation"). With them the first keyboard asks for the missing
+    // service again after every refusal, for a minute.
+    for (auto& child : tree->root_->children)
+        if (child->name == "product")
+            std::erase_if(child->properties, [](const auto& property) {
+                return property.key == "assistant" || property.key == "dictation" || property.key == "offline-dictation";
+            });
     auto& root = *tree->root_;
     // "make root name first compatible entry": the plane keeps the old name.
     if (const auto* compatible = root.property("compatible")) root.global_name = c_string(compatible->value);

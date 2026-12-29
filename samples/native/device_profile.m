@@ -67,6 +67,13 @@ static int report_profile(void) {
                w.width, w.height, v.width, v.height, (long)traits.userInterfaceIdiom,
                (long)traits.horizontalSizeClass, (long)traits.verticalSizeClass,
                (long)window.windowScene.interfaceOrientation, window.isKeyWindow);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" // Apps still ask -statusBarFrame
+        const UIEdgeInsets safe = view.safeAreaInsets;
+        printf("edges statusbar=%.0f scene=%.0f safe=%.0f,%.0f,%.0f,%.0f\n",
+               app.statusBarFrame.size.height, window.windowScene.statusBarManager.statusBarFrame.size.height,
+               safe.top, safe.left, safe.bottom, safe.right);
+#pragma clang diagnostic pop
         int status = report_profile();
         fflush(stdout);
         exit(status);

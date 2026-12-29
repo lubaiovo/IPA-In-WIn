@@ -94,7 +94,7 @@ u8 EmitContext::UseCondition(BlockOfCode& code, IR::Cond cond, IR::Inst* nzcv, A
         reg_alloc.Use(arg, HostLoc::RAX);
     } else {
         reg_alloc.ScratchGpr(HostLoc::RAX);
-        code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+        code.mov(eax, dword[code.State() + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
     }
     return LoadCondition(code, cond);
 }
@@ -123,7 +123,10 @@ void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.HostCall(nullptr, args[1], args[2], args[3]);
     code.mov(rax, args[0].GetImmediateU64());
+    const bool below = code.returns_on_stack && ABI_SHADOW_SPACE != 0;  // as BlockOfCode::CallFunction
+    if (below) code.lea(rsp, ptr[rsp - ABI_SHADOW_SPACE]);
     code.call(rax);
+    if (below) code.lea(rsp, ptr[rsp + ABI_SHADOW_SPACE]);
 }
 
 void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target) {
@@ -134,19 +137,19 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
                                 ? iter->second.entrypoint
                                 : code.GetReturnFromRunCodeAddress();
 
-    code.mov(index_reg.cvt32(), dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr]);
+    code.mov(index_reg.cvt32(), dword[code.State() + code.GetJitStateInfo().offsetof_rsb_ptr]);
 
     code.mov(loc_desc_reg, target.Value());
 
     patch_information[target].mov_rcx.push_back(code.getCurr());
     EmitPatchMovRcx(target_code_ptr);
 
-    code.mov(qword[r15 + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
-    code.mov(qword[r15 + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_codeptrs], rcx);
+    code.mov(qword[code.State() + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
+    code.mov(qword[code.State() + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_codeptrs], rcx);
 
     code.add(index_reg.cvt32(), 1);
     code.and_(index_reg.cvt32(), u32(code.GetJitStateInfo().rsb_ptr_mask));
-    code.mov(dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr], index_reg.cvt32());
+    code.mov(dword[code.State() + code.GetJitStateInfo().offsetof_rsb_ptr], index_reg.cvt32());
 }
 
 void EmitX64::EmitVerboseDebuggingOutput(RegAlloc& reg_alloc) {
@@ -161,8 +164,9 @@ void EmitX64::EmitVerboseDebuggingOutput(RegAlloc& reg_alloc) {
     for (int i = 0; i < 16; i++) {
         code.movaps(xword[rsp + offsetof(RegisterData, xmms) + 2 * sizeof(u64) * i], Xbyak::Xmm{i});
     }
-    code.lea(rax, ptr[rsp + sizeof(RegisterData) + offsetof(StackLayout, spill)]);
-    code.mov(xword[rsp + offsetof(RegisterData, spill)], rax);
+    const size_t saved = code.returns_on_stack ? 0 : sizeof(RegisterData);
+    code.lea(rax, ptr[code.Frame() + saved + ABI_SHADOW_SPACE + offsetof(StackLayout, spill)]);
+    code.mov(qword[rsp + offsetof(RegisterData, spill)], rax);
 
     reg_alloc.EmitVerboseDebuggingOutput();
 
@@ -341,7 +345,7 @@ void EmitX64::EmitAddCycles(size_t cycles) {
 Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
     Xbyak::Label pass;
 
-    code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+    code.mov(eax, dword[code.State() + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
 
     code.LoadRequiredFlagsForCondFromRax(cond);
 

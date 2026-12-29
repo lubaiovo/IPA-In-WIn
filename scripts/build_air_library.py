@@ -97,6 +97,9 @@ FUNCTIONS = {
     "constexpr_samplers": ("stages", "kernel", None, [
         (GLOBAL, texture(0, "depth2d<float, sample>")), (GLOBAL, texture(1, "texture2d<uint, sample>")),
         (GLOBAL, buffer(0, "read_write", "float")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
+    "sampler_choice": ("stages", "kernel", None, [
+        (GLOBAL, texture(0, "texture2d<float, sample>")), (GLOBAL, buffer(0, "read_write", "float")),
+        ("i32", value("thread_position_in_grid", "uint"))], [], 0),
     "pointer_walk": ("stages", "kernel", None, [
         (GLOBAL, buffer(0, "read_write", "uint")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
     "quad_lanes": ("stages", "kernel", None, [
@@ -120,6 +123,14 @@ FUNCTIONS = {
         (GLOBAL, texture(0, "texture2d<float, sample>")), (GLOBAL, buffer(0, "read_write", "float")),
         ("i32", value("thread_position_in_grid", "uint"))], [], 0),
     "offset_pixels": ("stages", "kernel", None, [
+        (GLOBAL, texture(0, "texture2d<float, sample>")), (CONST, sampler(0)),
+        (GLOBAL, buffer(0, "read_write", "float")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
+    "fill_texels": ("stages", "kernel", None, [
+        (GLOBAL, texture(0, "texture2d<float, write>")), ("<2 x i32>", value("thread_position_in_grid", "uint2"))], [], 0),
+    "read_texels": ("stages", "kernel", None, [
+        (GLOBAL, texture(0, "texture2d<float, read>")), (GLOBAL, buffer(0, "read_write", "float")),
+        ("<2 x i32>", value("thread_position_in_grid", "uint2"))], [], 0),
+    "texel_pixels": ("stages", "kernel", None, [
         (GLOBAL, texture(0, "texture2d<float, sample>")), (CONST, sampler(0)),
         (GLOBAL, buffer(0, "read_write", "float")), ("i32", value("thread_position_in_grid", "uint"))], [], 0),
     "gradient_pixels": ("stages", "kernel", None, [
@@ -152,7 +163,8 @@ FUNCTIONS = {
 # Threadgroup variables declared in a kernel.
 SHARED = {"groups": ["[8 x i32]", "i32"]}
 # constexpr sampler states a function uses: constant globals of the OpenCL source.
-SAMPLER_STATES = {"constexpr_samplers": ["shadow_state", "point_state"]}
+SAMPLER_STATES = {"constexpr_samplers": ["shadow_state", "point_state"],
+                  "sampler_choice": ["linear_state", "nearest_state"]}
 TYPES = {"vertex": 0, "fragment": 1, "kernel": 2}
 
 

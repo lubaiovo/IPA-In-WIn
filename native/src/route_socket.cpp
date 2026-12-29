@@ -96,9 +96,9 @@ int route_output(Process& process, Header& h, Bytes& message, bool privileged, b
 }
 }
 
-bool KernelFiles::route_socket_call(Cpu& c, int64_t call, std::unique_lock<std::mutex>& lock) {
+bool KernelFiles::route_socket_call(Cpu& c, int64_t call, std::unique_lock<std::mutex>& lock, const SocketWrite* input) {
     const bool send = call == 133 || call == 413, recv = call == 29 || call == 403;
-    const bool writing = send || call == 4 || call == 397;
+    const bool writing = send || input;
     const bool recvmsg = call == 27 || call == 401;
     if (!writing && !recv && !recvmsg && call != 3 && call != 396 && call != 54) return false;
     const auto it = descriptors_.find(int(c.x(0)));
@@ -124,7 +124,7 @@ bool KernelFiles::route_socket_call(Cpu& c, int64_t call, std::unique_lock<std::
     struct Vector { uint64_t base, length; };
     std::optional<Message> msg;
     std::vector<Vector> vectors;
-    size_t count = c.x(2);
+    size_t count = input ? input->size : c.x(2);
     if (recvmsg) {
         msg = mem.load<Message>(c.x(1));
         if (!msg) return fail(14);
@@ -141,11 +141,10 @@ bool KernelFiles::route_socket_call(Cpu& c, int64_t call, std::unique_lock<std::
     const int flags = recvmsg ? int(c.x(2)) : send || recv ? int(c.x(3)) : 0;
     if (flags & ~(writing ? 0x80 : 0xc2)) return missing("send/receive flags " + std::to_string(flags));
     if (writing) {
-        if (it->second.guard_flags & 16) return missing("EXC_GUARD FD WRITE");
         if (send && c.x(4)) return missing("addressed sendto");
         if (count > size_t(socket.buffer_bytes[0])) return fail(40); // sosendcheck PR_ATOMIC: EMSGSIZE
         Bytes message(count);
-        if (count && !mem.read(c.x(1), message.data(), count)) return fail(14);
+        if (count && !(input ? input->copy(c, message.data()) : mem.read(c.x(1), message.data(), count))) return fail(14);
         if (count < 8) return fail(55); // route_output m_pullup(sizeof(intptr_t))
         const bool loop = (socket.options & 0x40) != 0;
         bool silent = false, posted = false;
@@ -198,7 +197,7 @@ bool KernelFiles::route_socket_call(Cpu& c, int64_t call, std::unique_lock<std::
         if ((file->flags & 4) || (flags & 0x80)) return fail(35);
         const auto [sec, us] = socket.timeouts[1];
         int error = 0;
-        if (!wait_ready([&] { return !queue.empty(); }, sec || us ? sec*1000000000 + us*1000 : -1, lock, error))
+        if (!wait_ready(c, [&] { return !queue.empty(); }, sec || us ? sec*1000000000 + us*1000 : -1, lock, error))
             return fail(error ? error : 35);
     }
     const auto& data = queue.front();

@@ -72,6 +72,23 @@ int main(int argc, char **argv) {
     size_t proper = sizeof(msg) + sizeof(mach_msg_trailer_t);
     if (delivered.fflags || delivered.ext[1] != proper || delivered.ext[3] != sizeof(payload) ||
         out.words[proper/4] != sizeof(payload) || out.words[proper/4+1] || out.words[proper/4+2] != payload[2]) return 13;
+    // ipc_pset.c filt_machportprocess: without LARGE a short explicit
+    // buffer consumes the kmsg. Only a complete minimal vector can fit.
+    e.fflags = MACH_RCV_MSG | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_SEQNO);
+    for (int i = 0; i < 2; ++i) {
+        memset(&out, 0xa5, sizeof out);
+        e.ext[1] = sizeof(out.header) + sizeof(mach_msg_seqno_trailer_t) + 8 - i;
+        if (send_message(v, 2) || kevent_qos(fd, &e, 1, &delivered, 1, NULL, NULL, KEVENT_FLAG_IMMEDIATE) != 1 ||
+            delivered.fflags != (i ? MACH_RCV_INVALID_DATA : MACH_RCV_TOO_LARGE) ||
+            delivered.data || delivered.ext[1] || delivered.ext[3]) return 16;
+        if (i) {
+            for (unsigned j = 0; j < sizeof(out.words)/4; ++j) if (out.words[j] != 0xa5a5a5a5) return 17;
+        } else if (out.header.msgh_size != sizeof(out.header) || out.header.msgh_local_port != port ||
+                   out.header.msgh_id != 501 || out.words[7] != sizeof(mach_msg_seqno_trailer_t) ||
+                   out.words[8] != 5 || out.words[9] != 8 || out.words[10] || out.words[11] != 0xa5a5a5a5) return 18;
+    }
+    if (send_message(v, 1) || receive(v, 1, MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_SEQNO)) ||
+        out.words[9] != 7) return 19;
     puts("vector body=1234 aux=12345678 retry=12 EOF=0 kevent=36+12");
     return close(fd) != 0;
 }

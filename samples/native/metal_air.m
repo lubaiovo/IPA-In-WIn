@@ -1,10 +1,12 @@
 // Precompiled Metal library: every kernel result is compared with the same
 // algorithms compiled for the CPU, every pixel with a value known beforehand.
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -185,6 +187,43 @@ static int legacy_sampling(void) {
                 return printf("legacy sampler thread %u value %u: %g, expected %g\n", i, k, got[i*7 + k], expect[k]), 1;
     }
     puts("constexpr samplers of older libraries: 21 values equal to the CPU");
+    return 0;
+}
+
+// sampler_choice: a linear or a nearest constexpr sampler picked at run time,
+// by a select (odd threads linear) and by a phi (threads 2 and 3 linear), at
+// u 0.3125 of a 4x1 R32Float texture of 0, 4, 8, 12: linear 3, nearest 4.
+// Also the SPI -[MTLFunction returnType] of a kernel and of the fragment and
+// vertex functions, which build_air_library.py makes return structures.
+static int sampler_choice(void) {
+    const float texels[4] = {0, 4, 8, 12};
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:4 height:1 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> input = [dev newTextureWithDescriptor:desc];
+    [input replaceRegion:MTLRegionMake2D(0,0,4,1) mipmapLevel:0 withBytes:texels bytesPerRow:16];
+    id<MTLBuffer> output = [dev newBufferWithLength:12 * sizeof(float) options:MTLResourceStorageModeShared];
+    memset(output.contents, 0, 12 * sizeof(float));
+    NSError *error = nil;
+    id<MTLFunction> function = [lib newFunctionWithName:@"sampler_choice"];
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:function error:&error];
+    if (!pipeline) return fail("sampler choice pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline]; [enc setTexture:input atIndex:0]; [enc setBuffer:output offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    const float *got = output.contents;
+    const float expect[12] = {4, 4, 3, 4, 4, 3, 3, 3, 0, 0, 1, 1};
+    for (unsigned k = 0; k < 12; ++k)
+        if (fabsf(got[k] - expect[k]) > 1.0f / 64)
+            return printf("sampler choice value %u: %g, expected %g\n", k, got[k], expect[k]), 1;
+    SEL returnType = sel_registerName("returnType");
+    const MTLDataType kernel = [((id (*)(id, SEL))objc_msgSend)(function, returnType) dataType];
+    const MTLDataType fragment = [((id (*)(id, SEL))objc_msgSend)([lib newFunctionWithName:@"textured"], returnType) dataType];
+    const MTLDataType vertex = [((id (*)(id, SEL))objc_msgSend)([lib newFunctionWithName:@"vertex_main"], returnType) dataType];
+    if (kernel != MTLDataTypeNone || fragment != MTLDataTypeStruct || vertex != MTLDataTypeStruct)
+        return printf("return types %lu %lu %lu\n", (unsigned long)kernel, (unsigned long)fragment, (unsigned long)vertex), 1;
+    puts("run-time choice of constexpr samplers by select and phi: 12 values; return types none, struct, struct");
     return 0;
 }
 
@@ -444,6 +483,81 @@ static int offset_sampling(void) {
         return printf("offset sampling %g %g %g %g\n", got[0], got[1], got[2], got[3]), 1;
     }
     puts("four texels sampled through offsets computed in the shader");
+    return 0;
+}
+
+// A sampler made with normalizedCoordinates NO takes texel coordinates; the
+// same pipeline then samples the same coordinates through a normalized one.
+static int texel_sampling(void) {
+    const float texels[] = {10, 20, 30, 40}, clamped[] = {30, 40, 40, 40};
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:4 height:1 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> input = [dev newTextureWithDescriptor:desc];
+    [input replaceRegion:MTLRegionMake2D(0,0,4,1) mipmapLevel:0 withBytes:texels bytesPerRow:sizeof(texels)];
+    id<MTLBuffer> pixels = [dev newBufferWithLength:sizeof(texels) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> normalized = [dev newBufferWithLength:sizeof(texels) options:MTLResourceStorageModeShared];
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.normalizedCoordinates = NO;
+    id<MTLSamplerState> texel = [dev newSamplerStateWithDescriptor:sd];
+    id<MTLSamplerState> unit = [dev newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"texel_pixels"] error:&error];
+    if (!pipeline) return fail("texel sampling pipeline", error);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipeline]; [enc setTexture:input atIndex:0];
+    [enc setSamplerState:texel atIndex:0]; [enc setBuffer:pixels offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [enc setSamplerState:unit atIndex:0]; [enc setBuffer:normalized offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+    const float *a = pixels.contents, *b = normalized.contents;
+    if (memcmp(a, texels, sizeof(texels)) || memcmp(b, clamped, sizeof(clamped)))
+        return printf("texel sampling %g %g %g %g / %g %g %g %g\n", a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]), 1;
+    puts("a sampler without normalized coordinates samples texel centres, a normalized one the same kernel's clamped coordinates");
+    return 0;
+}
+
+// Textures over the rows of a buffer: what a kernel writes through one is in
+// the buffer's bytes (rows 64 apart from offset 64), for the CPU too when the
+// buffer is shared, and in another texture over the same rows.
+static int buffer_textures(MTLStorageMode mode) {
+    id<MTLBuffer> storage = [dev newBufferWithLength:256 options:(MTLResourceOptions)mode << MTLResourceStorageModeShift];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:4 height:2 mipmapped:NO];
+    desc.storageMode = mode;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    const NSUInteger align = [dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatR32Float];
+    id<MTLTexture> written = [storage newTextureWithDescriptor:desc offset:64 bytesPerRow:64];
+    id<MTLTexture> again = [storage newTextureWithDescriptor:desc offset:64 bytesPerRow:64];
+    if (align != 64 || !written || !again || written.buffer != storage || written.bufferOffset != 64 || written.bufferBytesPerRow != 64)
+        return printf("buffer texture: alignment %lu or texture\n", (unsigned long)align), 1;
+    NSError *error = nil;
+    id<MTLComputePipelineState> fill = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill_texels"] error:&error];
+    id<MTLComputePipelineState> read = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"read_texels"] error:&error];
+    if (!fill || !read) return fail("buffer texture pipelines", error);
+    id<MTLBuffer> out = [dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bytes = [dev newBufferWithLength:128 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:fill]; [enc setTexture:written atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(4,2,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [enc setComputePipelineState:read]; [enc setTexture:again atIndex:0]; [enc setBuffer:out offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(4,2,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [enc endEncoding];
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    [blit copyFromBuffer:storage sourceOffset:64 toBuffer:bytes destinationOffset:0 size:128];
+    [blit endEncoding];
+    [cmd commit]; [cmd waitUntilCompleted];
+    const float *got = out.contents, *raw = bytes.contents;
+    for (unsigned i = 0; i < 8; ++i) {
+        const float want = (float)(i % 4 + 10 * (i / 4));
+        if (got[i] != want || raw[(i / 4) * 16 + i % 4] != want)
+            return printf("buffer texture %u: read %g, bytes %g, want %g\n", i, got[i], raw[(i / 4) * 16 + i % 4], want), 1;
+    }
+    if (mode == MTLStorageModeShared && memcmp((const char *)storage.contents + 64, raw, 128)) return puts("buffer texture: the shared bytes"), 1;
+    if (mode == MTLStorageModePrivate)
+        puts("a kernel's writes to a texture over a private buffer are in the buffer's rows and in a second texture over them");
+    else puts("the same over a shared buffer, whose bytes the CPU sees");
     return 0;
 }
 
@@ -848,9 +962,10 @@ static id<MTLLibrary> largeLibrary(NSData *bytes, NSError **error) {
     memcpy((uint8_t *)directory.mutableBytes + 72, &far, 8);
     NSString *path = @"/private/var/tmp/test-large.metallib";
     int fd = open(path.fileSystemRepresentation, O_CREAT | O_RDWR | O_EXCL, 0600);
-    if (fd < 0) return nil;
+    if (fd < 0) return printf("large file: open errno %d\n", errno), nil;
     BOOL ok = pwrite(fd, directory.bytes, code, 0) == code &&
               pwrite(fd, src + code, length, far) == length;
+    if (!ok) printf("large file: write errno %d\n", errno);
     if (close(fd)) ok = NO;
     id<MTLLibrary> library = ok ? [dev newLibraryWithFile:path error:error] : nil;
     if (unlink(path.fileSystemRepresentation)) return nil;
@@ -867,12 +982,12 @@ int main(int argc, char **argv) {
         if (!lib || ![dev newLibraryWithFile:path error:&error]) return fail("library", error);
         NSData *bytes = [NSData dataWithContentsOfFile:path];
         dispatch_data_t data = dispatch_data_create(bytes.bytes, bytes.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        if ([dev newLibraryWithData:data error:&error].functionNames.count != 23) return fail("library data", error);
+        if ([dev newLibraryWithData:data error:&error].functionNames.count != 27) return fail("library data", error);
         if ([dev newLibraryWithData:dispatch_data_create("MTLBx", 5, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&error] || !error)
             return puts("damaged library accepted"), 1;
         if (argc == 2 && !strcmp(argv[1], "large")) {
             lib = largeLibrary(bytes, &error);
-            if (!lib || lib.functionNames.count != 23) return fail("large file", error);
+            if (!lib || lib.functionNames.count != 27) return printf("large file: %lu functions, %s\n", (unsigned long)lib.functionNames.count, error.localizedDescription.UTF8String), 1;
         }
         if ([lib newFunctionWithName:@"none"] || [lib newFunctionWithName:@"textured"].functionType != MTLFunctionTypeFragment ||
             [lib newFunctionWithName:@"probe"].functionType != MTLFunctionTypeKernel) return puts("function lookup"), 1;
@@ -884,9 +999,10 @@ int main(int argc, char **argv) {
         if (argc == 2 && !strcmp(argv[1], "quads")) return quad_lanes();
         if (argc == 2 && !strcmp(argv[1], "walk")) return pointer_walk();
         if (argc == 2 && !strcmp(argv[1], "samplers")) return constexpr_samplers();
+        if (argc == 2 && !strcmp(argv[1], "choice")) return sampler_choice();
         if (argc == 2 && !strcmp(argv[1], "retain")) return released_target();
         if (argc == 2 && !strcmp(argv[1], "msaa-fetch")) return multisample_blend();
-        if (integer_sampling() || offset_sampling() || argument_buffers() || resource_arrays() || mip_writes() || quad_lanes() || pointer_walk() || constexpr_samplers() || released_target() || legacy_sampling() || packs_and_copies() || simd_groups() || gradient_sampling() || compute() || render() || multisample_blend()) return 1;
+        if (integer_sampling() || offset_sampling() || texel_sampling() || buffer_textures(MTLStorageModePrivate) || buffer_textures(MTLStorageModeShared) || argument_buffers() || resource_arrays() || mip_writes() || quad_lanes() || pointer_walk() || constexpr_samplers() || sampler_choice() || released_target() || legacy_sampling() || packs_and_copies() || simd_groups() || gradient_sampling() || compute() || render() || multisample_blend()) return 1;
         puts("precompiled library: 5632 kernel words equal to the CPU, 48 threadgroup argument words, 576 pixels verified");
         return 0;
     }

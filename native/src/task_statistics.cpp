@@ -5,7 +5,10 @@
 #include "iosurface.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 #define WIN32_LEAN_AND_MEAN
@@ -24,6 +27,8 @@ void push_time(MigCall& m, uint64_t t) { // time_value_t
     m.push<int32_t>(int32_t(t / 10000000));
     m.push<int32_t>(int32_t(t % 10000000 / 10));
 }
+// The rate of the time stamp counter is measured from here.
+const struct Start { uint64_t stamp = __rdtsc(), ticks = Cpu::counter_ticks(); } first_reading;
 } // namespace
 
 void GuestThread::attach_host() {
@@ -39,6 +44,8 @@ void GuestThread::attach_host() {
     }
     started_ = {ticks(user), ticks(kernel)};
     sampled_at_ = GetTickCount64();
+    ULONG64 cycles = 0;
+    if (QueryThreadCycleTime(host_handle_, &cycles)) started_cycles_ = cycles;
 }
 void GuestThread::detach_host() {
     std::lock_guard lock(usage_mutex_);
@@ -65,6 +72,61 @@ std::optional<GuestThread::Usage> GuestThread::usage(bool require_running) {
     }
     result.load = load_;
     return result;
+}
+
+// GetThreadTimes stays at zero until a tick of the scheduler finds the thread running. To clock_gettime of Libc (21D61
+// 0x18fdf20f4) a CPU time of zero is an error, on which WTF::CPUTime::forCurrentThread ends the App: a watchdog that
+// JavaScriptCore sets on a new thread did that. The time stamp counter is what XNU's precise accounting is too.
+uint64_t GuestThread::runtime() {
+    static std::atomic<uint64_t> cycles_per_second = 0;
+    uint64_t rate = cycles_per_second.load();
+    if (!rate) {
+        // One rate for good, so that no reading is behind the one before it.
+        uint64_t ticks = Cpu::counter_ticks() - first_reading.ticks;
+        while (ticks < 24000 * 5) ticks = Cpu::counter_ticks() - first_reading.ticks; // 5 ms, long over when a task runs
+        const uint64_t measured = uint64_t(double(__rdtsc() - first_reading.stamp) / double(ticks) * 24e6);
+        rate = cycles_per_second.compare_exchange_strong(rate, measured) ? measured : cycles_per_second.load();
+    }
+    ULONG64 cycles = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    const uint64_t used = cycles > started_cycles_ ? cycles - started_cycles_ : 0;
+    return std::max<uint64_t>(1, used / rate * 24000000 + uint64_t(double(used % rate) / double(rate) * 24e6));
+}
+
+// xnu-10002.81.5 osfmk/kern/thread.c thread_set_cpulimit(THREAD_CPULIMIT_BLOCK).
+// GetThreadTimes advances by 15.6 ms, half of the interval that UIKit asks for
+// (90% of 30 ms, UIKitCore 0x18b1cbca8). The cycles that Windows counts for a
+// thread are those of the time stamp counter, whose rate the clock gives.
+void GuestThread::limit_cpu(uint8_t percentage, uint64_t interval_ns) {
+    ULONG64 cycles = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    const uint64_t now = Cpu::counter_ticks();
+    const auto to_ticks = [](uint64_t ns) { return ns / 125 * 3 + ns % 125 * 3 / 125; };
+    cpu_limit = {to_ticks(interval_ns), to_ticks(interval_ns / 100 * percentage), now, now, 0, __rdtsc(), cycles};
+    cpu_limited.store(true);
+}
+
+// osfmk/kern/ledger.c ledger_check_new_balance, ledger_refill and
+// ledger_perform_blocking. XNU credits the time at every interrupt and blocks
+// the thread on its return to user mode; here that is the end of a kernel call.
+void GuestThread::block_over_cpu_limit() {
+    auto& l = cpu_limit;
+    const uint64_t now = Cpu::counter_ticks(), stamp = __rdtsc();
+    ULONG64 cycles = 0;
+    if (stamp <= l.began_stamp || !QueryThreadCycleTime(GetCurrentThread(), &cycles)) return;
+    const uint64_t credit = uint64_t(double(cycles - l.began_cycles) * double(now - l.began) / double(stamp - l.began_stamp));
+    if (now - l.last_refill > l.period) {
+        const uint64_t periods = (now - l.last_refill) / l.period, balance = credit - std::min(credit, l.refilled);
+        const uint64_t due = std::min(periods * l.limit, balance);
+        l.refilled += due;
+        l.last_refill = due == balance ? now : l.last_refill + periods * l.period;
+    }
+    if (credit <= l.refilled + l.limit) return;
+    while (!proc.exiting.load(std::memory_order_relaxed) && !safe_abort_pending()) { // an interval may be hours long
+        const int64_t left = int64_t(l.last_refill + l.period - Cpu::counter_ticks());
+        if (left <= 0) break;
+        std::this_thread::sleep_for(std::chrono::microseconds(std::min<int64_t>(left / 24 + 1, 10000)));
+    }
 }
 
 // xnu-10002.81.5 osfmk/kern/work_interval.c thread_set_work_interval for an
@@ -220,7 +282,7 @@ bool Kernel::task_statistics(const std::shared_ptr<Port>& port, MigCall& m) {
 void Kernel::task_threads(Cpu& cpu, MigCall& m, MachMessage& answer) {
     if (m.req.size() != 24 || (get<uint32_t>(m.req, 0) & 0x80000000u)) return m.begin(MIG_BAD_ARGUMENTS);
     auto threads = cpu.proc.threads();
-    std::erase_if(threads, [](const auto& t) { return t->finished.load(); });
+    std::erase_if(threads, [](const auto& t) { return t->finished.load() || t->control_retired; });
     {
         // task->threads is in the order of creation: the main thread is the first one.
         std::lock_guard lock(bsd_mutex);
@@ -232,7 +294,7 @@ void Kernel::task_threads(Cpu& cpu, MigCall& m, MachMessage& answer) {
     });
     MachMessage::Ool names{28, std::vector<uint8_t>(threads.size() * 4)};
     for (size_t i = 0; i < threads.size(); ++i) {
-        const uint32_t name = thread_port_for(threads[i]->pthread_self());
+        const uint32_t name = thread_port_for(threads[i]);
         std::memcpy(&names.data[i * 4], &name, 4);
     }
     m.begin_complex(1);
@@ -287,6 +349,169 @@ bool Kernel::thread_information(Cpu& cpu, uint32_t flavor) {
     std::copy_n(thread.bsd_name.begin(), std::min(thread.bsd_name.size(), sizeof info.name), info.name);
     if (!cpu.proc.mem.write(cpu.x(4), &info, sizeof info)) return fail(14);
     return done(sizeof info);
+}
+
+namespace {
+// xnu-10002.81.5 osfmk/kern/{ledger.h,task.c}, release task template.
+// CONFIG_FREEZE, CONFIG_SCHED_SFI, CONFIG_PHYS_WRITE_ACCT and CONFIG_MEMORYSTATUS.
+// sfi.c registers by class ID (mach/sfi_class.h), sharing the first occurrence
+// of each ledger name. The wire index is the template ordinal, not the entry ID.
+struct LedgerName { char key[32], group[32], units[32]; };
+constexpr LedgerName task_template[] = {
+    {"cpu_time", "sched", "ns"},
+    {"tkm_private", "physmem", "bytes"},
+    {"tkm_shared", "physmem", "bytes"},
+    {"phys_mem", "physmem", "bytes"},
+    {"wired_mem", "physmem", "bytes"},
+    {"internal", "physmem", "bytes"},
+    {"iokit_mapped", "mappings", "bytes"},
+    {"alternate_accounting", "physmem", "bytes"},
+    {"alternate_accounting_compressed", "physmem", "bytes"},
+    {"page_table", "physmem", "bytes"},
+    {"phys_footprint", "physmem", "bytes"},
+    {"internal_compressed", "physmem", "bytes"},
+    {"reusable", "physmem", "bytes"},
+    {"external", "physmem", "bytes"},
+    {"purgeable_volatile", "physmem", "bytes"},
+    {"purgeable_nonvolatile", "physmem", "bytes"},
+    {"purgeable_volatile_compress", "physmem", "bytes"},
+    {"purgeable_nonvolatile_compress", "physmem", "bytes"},
+    {"tagged_nofootprint", "physmem", "bytes"},
+    {"tagged_footprint", "physmem", "bytes"},
+    {"tagged_nofootprint_compressed", "physmem", "bytes"},
+    {"tagged_footprint_compressed", "physmem", "bytes"},
+    {"network_volatile", "physmem", "bytes"},
+    {"network_nonvolatile", "physmem", "bytes"},
+    {"network_volatile_compressed", "physmem", "bytes"},
+    {"network_nonvolatile_compressed", "physmem", "bytes"},
+    {"media_nofootprint", "physmem", "bytes"},
+    {"media_footprint", "physmem", "bytes"},
+    {"media_nofootprint_compressed", "physmem", "bytes"},
+    {"media_footprint_compressed", "physmem", "bytes"},
+    {"graphics_nofootprint", "physmem", "bytes"},
+    {"graphics_footprint", "physmem", "bytes"},
+    {"graphics_nofootprint_compressed", "physmem", "bytes"},
+    {"graphics_footprint_compressed", "physmem", "bytes"},
+    {"neural_nofootprint", "physmem", "bytes"},
+    {"neural_footprint", "physmem", "bytes"},
+    {"neural_nofootprint_compressed", "physmem", "bytes"},
+    {"neural_footprint_compressed", "physmem", "bytes"},
+    {"frozen_to_swap", "physmem", "bytes"},
+    {"platform_idle_wakeups", "power", "count"},
+    {"interrupt_wakeups", "power", "count"},
+    {"SFI_CLASS_DARWIN_BG", "sfi", "MATUs"},
+    {"SFI_CLASS_APP_NAP", "sfi", "MATUs"},
+    {"SFI_CLASS_MANAGED", "sfi", "MATUs"},
+    {"SFI_CLASS_DEFAULT", "sfi", "MATUs"},
+    {"SFI_CLASS_OPTED_OUT", "sfi", "MATUs"},
+    {"SFI_CLASS_UTILITY", "sfi", "MATUs"},
+    {"SFI_CLASS_LEGACY", "sfi", "MATUs"},
+    {"SFI_CLASS_USER_INITIATED", "sfi", "MATUs"},
+    {"SFI_CLASS_USER_INTERACTIVE", "sfi", "MATUs"},
+    {"SFI_CLASS_MAINTENANCE", "sfi", "MATUs"},
+    {"cpu_time_billed_to_me", "sched", "ns"},
+    {"cpu_time_billed_to_others", "sched", "ns"},
+    {"physical_writes", "res", "bytes"},
+    {"logical_writes", "res", "bytes"},
+    {"logical_writes_to_external", "res", "bytes"},
+    {"fs_metadata_writes", "res", "bytes"},
+    {"energy_billed_to_me", "power", "nj"},
+    {"energy_billed_to_others", "power", "nj"},
+    {"memorystatus_dirty_time", "physmem", "ns"},
+    {"swapins", "physmem", "bytes"},
+};
+constexpr int32_t ledger_count = int32_t(std::size(task_template));
+struct LedgerInfo { char name[32]; int64_t id, count; };
+struct LedgerEntry {
+    int64_t balance = 0, credit = 0, debit = 0;
+    uint64_t limit = INT64_MAX, period = 0, since = 0; // mach/mach_types.h LEDGER_LIMIT_INFINITY
+};
+static_assert(sizeof(LedgerName) == 96 && sizeof(LedgerInfo) == 48 && sizeof(LedgerEntry) == 48);
+uint64_t ledger_ns(uint64_t ticks) { return ticks / 3 * 125 + ticks % 3 * 125 / 3; } // 24 MHz
+} // namespace
+
+// bsd/kern/sys_generic.c ledger and osfmk/kern/ledger.c ledger_*_info.
+// 21D61 sysent[373] 0xfffffff02829a798..870 rejects LEDGER_LIMIT (no
+// LEDGER_DEBUG) and all higher commands. This kernel has no entry-info V2.
+int Kernel::task_ledger(Cpu& c) {
+    constexpr int info = 0, entries = 1, names = 2;
+    const int32_t op = int32_t(c.x(0));
+    if (op < info || op > names) return 22; // EINVAL before copyin
+    auto& mem = c.proc.mem;
+    const uint64_t out = c.x(op == names ? 1 : 2), len = c.x(op == names ? 2 : 3);
+    int32_t count = 0;
+    if (op != info) {
+        if (!mem.read(len, &count, sizeof count)) return 14; // EFAULT
+        if (count < 0) return 22;
+        count = std::min(count, ledger_count);
+    }
+    if (op == names) {
+        if (count && !mem.write(out, task_template, count * sizeof(LedgerName))) return 14;
+        return mem.store<int32_t>(len, count) ? 0 : 14;
+    }
+
+    LedgerInfo header{"Per-task ledger", 0, ledger_count};
+    std::array<LedgerEntry, ledger_count> values{};
+    {
+        // live_tasks pins the target under the domain lock, as in pid_rusage.
+        // No target pointers survive the unlock or the subsequent copyouts.
+        std::lock_guard lock(mutex_);
+        auto it = domain_->live_tasks.find(uint32_t(c.x(1)));
+        if (it == domain_->live_tasks.end() || it->second->exiting) return 3; // ESRCH
+        auto& task = *it->second;
+        // security/mac_process.c mac_proc_check_ledger, 21D61 Sandbox
+        // process-info-ledger. Restrict cross-task reads to trusted images
+        // with the process-info exception. An ad hoc entitlement is insufficient.
+        if (&task != &c.proc && !((c.proc.static_trust == true || c.proc.cryptex_trust == true) &&
+                c.proc.executable_signature && !c.proc.invalid_code_pages &&
+                signed_boolean_entitlement(*c.proc.executable_signature, "com.apple.security.exception.process-info") == true))
+            return 1; // EPERM
+        header.id = int64_t(task.unique_id); // one ledger per task in this domain
+        if (op == entries && count) {
+            const auto now = Cpu::counter_ticks();
+            const auto cpu_us = task.cpu_clock.microseconds();
+            const auto usage = task.mem.task_usage();
+            SurfaceLedger surfaces;
+            GuestMemory::VmPageCounts pages;
+            if (!cpu_us || !surface_ledger(*domain_, task.pid, surfaces) ||
+                !task.mem.count_purgeable_pages(pages) || !task.mem.count_vm_pages(pages, true, &task == &c.proc))
+                return 5; // host accounting failure (EIO), as for pid_rusage
+            // Same balances as TASK_VM_INFO. The VM here keeps current
+            // charges, not cumulative allocations and frees. No refill timers.
+            // Despite the template's "ns", sched_prim.c:3513 and priority.c:128
+            // credit mach absolute ticks. ledger_fill_entry_info converts only
+            // the two refill timestamps to nanoseconds.
+            values[0].credit = int64_t(mach_time(*cpu_us * 10));
+            values[3].credit = int64_t(usage.internal + usage.external);
+            values[4].credit = int64_t(pages.wired * GuestMemory::kPage);
+            values[5].credit = int64_t(usage.internal);
+            values[10].credit = int64_t(surfaces.task_footprint(usage.internal));
+            values[13].credit = int64_t(usage.external);
+            values[14].credit = int64_t(pages.ledger_volatile) + surfaces.other[0];
+            values[15].credit = int64_t(pages.ledger_nonvolatile) + surfaces.nonvolatile[0];
+            for (size_t tag = 1; tag <= 5; ++tag) {
+                const size_t index = 18 + (tag - 1) * 4;
+                values[index].credit = pages.tagged_nofootprint[tag] + surfaces.other[tag];
+                values[index + 1].credit = pages.tagged_footprint[tag] + surfaces.nonvolatile[tag];
+            }
+            const auto& state = task.kernel;
+            // kern_memorystatus.c proc_jetsam_state_is_active_locked and
+            // task.c task_ledger_settle_dirty_time. Include the open interval
+            // once, without moving its start on every read.
+            const bool active = state.activity_control & 1 ? state.activity_dirty :
+                !state.memory_limits || state.memory_limits->priority >= 100;
+            values[10].limit = uint64_t(state.memory_limit(active)) << 20;
+            values[59].credit = int64_t(ledger_ns(state.dirty_ticks +
+                (state.activity_dirty ? now - state.dirty_start : 0)));
+            for (auto& e : values) {
+                e.balance = e.credit - e.debit;
+                e.since = ledger_ns(now);
+            }
+        }
+    }
+    if (op == info) return mem.write(out, &header, sizeof header) ? 0 : 14;
+    if (count && !mem.write(out, values.data(), count * sizeof(LedgerEntry))) return 14;
+    return mem.store<int32_t>(len, count) ? 0 : 14;
 }
 
 // proc_info PROC_INFO_CALL_PIDRUSAGE (9): xnu-10002.81.5 bsd/kern/proc_info.c
@@ -434,9 +659,16 @@ void Kernel::registered_ports(Cpu& cpu, int32_t id, MigCall& m, MachMessage& ans
         const auto* e = entry(names[i]);
         if (!e || !e->send_refs || !e->port) return m.begin(20); // KERN_INVALID_CAPABILITY
         ports[i] = e->port;
-        if (m.req[38] == 17) port_deallocate(task_port_, names[i]); // MACH_MSG_TYPE_MOVE_SEND
     }
-    registered_ = std::move(ports);
+    // The array came in as send rights of this message (kernel.cpp, copyin): the registration keeps them, the
+    // names lose the reference they got for it.
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!ports[i]) continue;
+        if (ports[i]->active && ports[i]->counts_send_rights()) ++ports[i]->send_rights;
+        port_deallocate(task_port_, names[i]);
+    }
+    for (const auto& old : std::exchange(registered_, std::move(ports)))
+        if (old && old->active && old->counts_send_rights()) release_send(*old);
     m.begin(KERN_SUCCESS);
 }
 
@@ -444,6 +676,7 @@ void Kernel::release_thread_exception_ports(GuestThread& thread) {
     // ipc_tt.c ipc_thread_terminate: the exception actions belong to the
     // thread, not its send-right names or the lifetime of a host observer.
     std::lock_guard lock(mutex_);
+    retire_thread_port(thread);
     if (!thread.exception_actions) return;
     for (auto& action : *thread.exception_actions)
         if (const auto port = std::exchange(action.port, nullptr)) release_send(*port);

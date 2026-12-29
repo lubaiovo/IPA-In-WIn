@@ -3,6 +3,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+import plistlib
 import socket
 import subprocess
 import sys
@@ -19,22 +20,28 @@ def main():
     parser.add_argument("--runner", type=Path, default=ROOT / ".build/native/Release/ipa-runner.exe")
     parser.add_argument("--shim", type=Path, default=ROOT / ".build/native-guest/IPAShim.dylib")
     parser.add_argument("--network", action="store_true")
+    parser.add_argument("--transport-only", action="store_true", help="run only the IPv4/IPv6 socket transport cases")
+    parser.add_argument("--cache", type=Path, default=ROOT / ".build/dyld-cache/iPhone16,2-21D61/dyld_shared_cache_arm64e")
     parser.add_argument("--dns-name", help="also resolve this public hostname (requires --network)")
+    parser.add_argument("--alias-name", help="also time getaddrinfo for this public name, an alias of a name without IPv6 addresses")
     parser.add_argument("--https-url", help="also load this public page with NSURLSession (requires --network)")
     args = parser.parse_args()
     app = build_system_sample("NativeNetworkTransport", "network_transport.c")
     reports = ROOT / ".build/reports"
+    reports.mkdir(parents=True, exist_ok=True)
     results = []
-    def execute(version, tcp_port, udp_port, mode, failures, host_error=None, guest_args=None, expected=None, options=()):
+    def execute(version, tcp_port, udp_port, mode, failures, host_error=None, guest_args=None, expected=None, options=(), limit=12000, judged=True):
         tag = f"network-ipv{version}-{mode}"
-        command = [str(args.runner.resolve()), str(app), "--dyld-start",
-                   "--dyld-cache", str(ROOT / ".build/dyld-cache/iPhone16,2-21D61/dyld_shared_cache_arm64e"),
-                   "--exec-timeout-ms", "12000", "--report", str(reports / (tag + ".json"))]
+        command = [str(args.runner.resolve()), str(app), "--dyld-start", "--mute-audio",
+                   "--dyld-cache", str(args.cache),
+                   "--exec-timeout-ms", str(limit), "--report", str(reports / (tag + ".json"))]
+        if args.transport_only:
+            command += ["--fast-faults", "--host-cache", str(ROOT / ".build/host-cache")]
         if args.network:
             command += ["--network"]
         command += options
         command += ["--", *(guest_args if guest_args is not None else [str(version), str(tcp_port), str(udp_port), mode])]
-        result = subprocess.run(command, capture_output=True, timeout=30, cwd=ROOT,
+        result = subprocess.run(command, capture_output=True, timeout=18 + limit / 1000, cwd=ROOT,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
         (reports / (tag + ".log")).write_bytes(result.stdout + result.stderr)
         output = result.stdout.decode("utf8", errors="replace").replace("\r\n", "\n")
@@ -42,6 +49,8 @@ def main():
         record = {"name": tag, "passed": passed, "exit": result.returncode, "server_errors": failures,
                   "transport_verified": mode == "online" and passed, "host_error": host_error}
         results.append(record)
+        if not judged:  # the caller reads the log
+            return record
         print(("PASS " if passed else "FAIL ") + tag)
         if not passed:
             print((result.stdout + result.stderr).decode("utf8", errors="replace")[-3000:])
@@ -99,6 +108,8 @@ def main():
             for thread in threads:
                 thread.join()
             record["passed"] &= not failures
+    if args.transport_only:
+        return 0 if all(result["passed"] for result in results) else 1
     execute(4, 9, 9, "pipe-poll", [])
     if args.network:
         execute(4, 9, 9, "interface", [])
@@ -112,6 +123,21 @@ def main():
             execute(4, 0, 0, "dns-public", [], guest_args=[args.dns_name])
         app = build_system_sample("NativeNetworkResolver", "network_resolver.c", "-lresolv")
         execute(4, 0, 0, "resolver", [], guest_args=[args.dns_name] if args.dns_name else [])
+        if args.alias_name:
+            app = build_system_sample("NativeNetworkLookupTime", "network_lookup_time.c")
+            execute(4, 0, 0, "alias-warm-up", [], guest_args=[args.alias_name], limit=30000, judged=False)
+            results.pop()
+            execute(4, 0, 0, "alias", [], guest_args=[args.alias_name], limit=30000, judged=False)
+            answers = [dict(part.split("=") for part in line.split()[1:]) for line in
+                       (reports / "network-ipv4-alias.log").read_text(encoding="utf8", errors="replace").splitlines()
+                       if line.startswith(args.alias_name + " ")]
+            results[-1]["passed"] = passed = len(answers) == 3 and all(int(a["ms"]) < 1500 for a in answers) and all(
+                a["error"] == "0" and int(a["v4"]) for a in answers[:2])
+            print(("PASS " if passed else "FAIL ") + "network-ipv4-alias answers", answers)
+    app = build_system_sample("NativeNetworkBonjour", "network_bonjour.c")
+    info = plistlib.loads((app / "Info.plist").read_bytes()) | {"NSBonjourServices": ["_http._tcp."]}
+    (app / "Info.plist").write_bytes(plistlib.dumps(info))
+    execute(4, 0, 0, "bonjour", [], guest_args=[args.dns_name] if args.network and args.dns_name else [], limit=60000)
     app = build_system_sample("NativeLocalSockets", "local_sockets.c")
     execute(4, 0, 0, "local-sockets", [])
     app = build_system_sample("NativeIndirectCalls", "indirect_calls.c")

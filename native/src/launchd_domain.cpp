@@ -3,6 +3,8 @@
 #include "guest_process.h"
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <set>
 
 namespace ipa {
@@ -126,6 +128,32 @@ std::optional<LaunchdBootstrapRequest> LaunchdBootstrapRequest::decode(std::span
     return result;
 }
 
+void LaunchdBootstrapRequest::trace(const char* operation, uint32_t pid, uint32_t creator,
+                                    const std::string& name, const std::vector<uint8_t>* saved,
+                                    int error, bool exiting) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("IPA_TRACE_LAUNCH_BOOTSTRAP");
+        return value && !std::strcmp(value,"1");
+    }();
+    if (!enabled) return;
+    // No environment strings or arbitrary application data in the trace.
+    uint32_t type = 0, environment = 0, count = 0;
+    bool valid = true;
+    if (saved && !saved->empty()) {
+        Reader reader{*saved};
+        std::string issue;
+        valid = reader.number(type);
+        if (valid && type==0xf000)
+            valid = reader.dictionary([&](const auto& key, uint32_t tag, Reader& item) {
+                ++count;
+                if (key=="ContainerEnvironmentVariables") environment=tag;
+                return item.inline_object(tag,1,issue);
+            }) && reader.bytes.empty();
+    }
+    std::fprintf(stderr,"[launch-bootstrap] op=%s pid=%u creator=%u service=%s bytes=%zu type=%x fields=%u environment=%x valid=%d error=%d exiting=%d\n",
+                 operation,pid,creator,name.c_str(),saved ? saved->size() : 0,type,count,environment,valid,error,exiting);
+}
+
 std::optional<LaunchdProcessDomain> LaunchdProcessDomain::decode(std::span<const uint8_t> dictionary, bool initialization) {
     Reader wire{dictionary};
     LaunchdProcessDomain result;
@@ -219,6 +247,7 @@ std::optional<LaunchdSwapRequest> LaunchdSwapRequest::decode(std::span<const uin
     auto field = [&](const std::string& key, uint32_t type, Reader& reader) {
         if (!fields.insert(key).second) return false;
         if (key == "stream" && type == 0x9000) return result.has_stream = true, reader.string(result.stream, true);
+        if (key == "token" && type == 0x4000) return reader.number(result.token);
         if (key == "name" && type == 0x9000) return result.has_name = true, reader.string(result.name, true);
         if (key == "descriptor") {
             result.descriptor_type = type;
@@ -308,9 +337,9 @@ std::optional<CfValue> read_root_plist(const Process& process, const std::string
 // enabled when the phase is "FeatureComplete"; with both, or neither, or a
 // feature the domain does not list, it is disabled. DisclosureRequired
 // entries depend on the disclosures accepted on the device (0x1cf57aec4) and
-// are reported. This device has no /private/var/preferences/FeatureFlags
-// overrides (the data volume starts without them), so the sealed
-// definitions decide.
+// are reported. The only override in /private/var/preferences/FeatureFlags is
+// Sharing/remote_share_sheet (device_settings.cpp), which no launchd.plist of
+// 21D61 names, so the sealed definitions decide.
 bool feature_enabled(const Process& process, const std::string& feature, std::string& error) {
     const auto slash = feature.find('/');
     if (slash == std::string::npos || !slash || slash + 1 == feature.size()) {
@@ -376,6 +405,11 @@ bool encode_xpc(const Process& process, const CfValue& value, std::vector<uint8_
     };
     switch (value.type) {
     case CfValue::Type::Bool: word(0x2000); word(value.boolean ? 1 : 0); return true;
+    case CfValue::Type::Real:
+        // 21D61 libxpc 0x1f1f3ea24..58: inline double, no alignment gap.
+        word(0x5000);
+        padded(&value.real, sizeof value.real, false);
+        return true;
     case CfValue::Type::Integer:
         word(0x3000);
         out.resize(out.size() + 8);
@@ -417,6 +451,199 @@ bool encode_xpc(const Process& process, const CfValue& value, std::vector<uint8_
 
 } // namespace
 
+static std::string jetsam_properties(const Process& process) {
+    const std::string& model = process.opts.display.hardware_model;
+    return "/System/Library/LaunchDaemons/com.apple.jetsamproperties." +
+           (model.size() > 2 && model.ends_with("AP") ? model.substr(0, model.size() - 2) : "D84") + ".plist";
+}
+
+std::optional<bool> service_nano_zone(const Process& process, const std::string& identifier) {
+    std::string error;
+    const auto plist = read_root_plist(process, jetsam_properties(process), error);
+    const CfValue* at = plist ? &*plist : nullptr;
+    for (const char* key : {"Version4", "XPCService", "Default", identifier.c_str(), "MallocNanoZone"})
+        if (at) at = at->type == CfValue::Type::Dictionary ? at->find(key) : nullptr;
+    if (!at || at->type != CfValue::Type::Bool) return {};
+    return at->boolean;
+}
+
+std::string read_launchd_boot_task(const Process& process, const std::string& name, LaunchdBootTask& task) {
+    // 21D61 launchd keeps its configuration as an XML plist in the
+    // __TEXT,__config section (vm 0x10006c513, 0x22d4 bytes), the same one
+    // 0x10004972c reads SIGTERMTimeout from. Its "Boot" dictionary defines
+    // the boot tasks; their order is fixed in code (0x1000434fc..0x1000437b8:
+    // ... darwinos-boot-task, keybag, usermanagerd, dirs_cleaner ...).
+    const auto& root = process.rootfs;
+    auto file = root ? root->find("/sbin/launchd") : std::nullopt;
+    if (!file || file->type != RootVolume::Type::File) return "unavailable /sbin/launchd";
+    const uint8_t* image = root->data(*file);
+    const size_t size = size_t(file->size);
+    auto u32 = [&](size_t at) { uint32_t v = 0; std::memcpy(&v, image + at, 4); return v; };
+    auto u64 = [&](size_t at) { uint64_t v = 0; std::memcpy(&v, image + at, 8); return v; };
+    if (size < 32 || u32(0) != 0xfeedfacfu) return "/sbin/launchd is not a 64-bit Mach-O";
+    std::span<const uint8_t> config;
+    size_t at = 32;
+    for (uint32_t i = 0, count = u32(16); i < count && config.empty(); ++i) {
+        if (at + 8 > size) return "/sbin/launchd load commands";
+        const uint32_t command = u32(at), length = u32(at + 4);
+        if (length < 8 || at + length > size) return "/sbin/launchd load commands";
+        if (command == 0x19 /* LC_SEGMENT_64 */ && length >= 72 && std::strncmp(reinterpret_cast<const char*>(image + at + 8), "__TEXT", 16) == 0) {
+            const uint32_t sections = u32(at + 64);
+            if (72 + uint64_t(sections) * 80 > length) return "/sbin/launchd __TEXT sections";
+            for (uint32_t s = 0; s < sections; ++s) {
+                const size_t section = at + 72 + size_t(s) * 80;
+                if (std::strncmp(reinterpret_cast<const char*>(image + section), "__config", 16) != 0) continue;
+                const uint64_t bytes = u64(section + 40), offset = u32(section + 48);
+                if (offset + bytes > size) return "/sbin/launchd __config bounds";
+                config = std::span(image + offset, size_t(bytes));
+                break;
+            }
+        }
+        at += length;
+    }
+    if (config.empty()) return "/sbin/launchd without __TEXT,__config";
+    CfValue plist;
+    std::string error;
+    if (!decode_plist(config.data(), config.size(), plist, error)) return "/sbin/launchd __config: " + error;
+    const auto* boot = plist.find("Boot");
+    if (!boot || boot->type != CfValue::Type::Dictionary) return "/sbin/launchd __config without Boot";
+    const auto* entry = boot->find(name);
+    if (!entry || entry->type != CfValue::Type::Dictionary) return "launchd boot task " + name + " is not defined";
+    task = {};
+    task.name = name;
+    for (const auto& [key, value] : entry->entries) {
+        const auto& field = key.string;
+        if (field == "Program" && value.type == CfValue::Type::String) {
+            task.program = value.string;
+        } else if (field == "ProgramArguments" && value.type == CfValue::Type::Array && !value.items.empty()) {
+            std::vector<std::string> arguments;
+            for (const auto& item : value.items) {
+                if (item.type != CfValue::Type::String) return "launchd boot task " + name + " argument";
+                arguments.push_back(item.string);
+            }
+            // As for jobs: Program when present, else ProgramArguments[0].
+            // argv[0] of the task is the program path here.
+            if (task.program.empty()) task.program = arguments.front();
+            task.arguments.assign(arguments.begin() + 1, arguments.end());
+        } else if ((field == "AllowCrash" || field == "RequireSuccess" || field == "RequireRun" ||
+                    field == "PerformAfterUserspaceReboot") && value.type == CfValue::Type::Bool) {
+            // RequireRun: the boot fails if the program is missing.
+            // PerformAfterUserspaceReboot: also on a userspace reboot; this
+            // device performs a full boot each time.
+            if (field == "AllowCrash") task.allow_crash = value.boolean;
+            if (field == "RequireSuccess") task.require_success = value.boolean;
+        } else {
+            return "launchd boot task " + name + " key " + field;
+        }
+    }
+    if (task.program.empty()) return "launchd boot task " + name + " without a program";
+    return {};
+}
+
+namespace {
+// 21D61 /sbin/launchd 0x10000d750..774, d8a8..d9e8, e434..e574.
+// This is the Daemon category, including ordinary jobs with POSIXSpawnType
+// App. XPC services, DriverKit, Angel and UIKit submission have other tables.
+struct DaemonPolicy {
+    using Settings = std::map<std::string_view, const CfValue*, std::less<>>;
+    std::optional<CfValue> plist;
+    Settings defaults, overrides;
+
+    std::string load(const Process& process) {
+        std::string model = process.opts.display.hardware_model;
+        if (model.empty()) model = "D84AP"; // the same default as HW_MODEL
+        if (!model.ends_with("AP") || model.size() <= 2 ||
+            model.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
+            return "launchd jetsamproperties unsupported hardware model " + model;
+        model.resize(model.size() - 2);
+        const std::string path = "/System/Library/LaunchDaemons/com.apple.jetsamproperties." + model + ".plist";
+        std::string error;
+        plist = read_root_plist(process, path, error);
+        if (!plist) return error; // no target-specific table on this volume
+        const auto* version = plist->find("Version4");
+        const auto* group = version ? version->find("Daemon") : nullptr;
+        if (!group || group->type != CfValue::Type::Dictionary) return path + " missing Version4.Daemon";
+        for (auto key : {"Default", "Override"}) {
+            const auto* table = group->find(key);
+            if (!table) continue;
+            if (table->type != CfValue::Type::Dictionary) return path + " invalid " + key;
+            auto& target = key == std::string_view("Default") ? defaults : overrides;
+            for (const auto& [label, settings] : table->entries) {
+                if (settings.type != CfValue::Type::Dictionary) return path + " invalid " + key + "." + label.string;
+                target.emplace(label.string, &settings);
+            }
+        }
+        return {};
+    }
+
+    std::string apply(const CfValue& job, LaunchdDaemon& daemon,
+                      std::optional<bool>& transactions, std::optional<bool>& pressure) const {
+        if (!plist) return {};
+        const auto& label = daemon.label;
+        if (job.find("__Angel") || label.starts_with("UIKitApplication:") ||
+            label.starts_with("AlternateSystemApplication:") || job.find("_JetsamPropertiesIdentifier"))
+            return "launchd non-daemon policy category";
+        const auto* type = job.find("POSIXSpawnType");
+        if (!type) type = job.find("ProcessType");
+        if (type && type->string == "Driver") return "launchd driver policy category";
+        daemon.nano_allocator = type && type->string == "App";
+        // 0x10000db18..dc68, keys at 0x1000737e0. Each key is resolved
+        // independently. Only top-level job values enter the middle slot.
+        auto get = [](const Settings& table, std::string_view name) -> const CfValue* {
+            auto it = table.find(name);
+            return it == table.end() ? nullptr : it->second;
+        };
+        const CfValue* layers[]{get(overrides, label), get(overrides, "Global"),
+                                get(defaults, label), get(defaults, "Global")};
+        auto flag = [&](const char* key, std::optional<bool>& value) {
+            for (unsigned i = 0; i < 4; ++i) {
+                if (i == 2 && value.has_value()) break;
+                if (layers[i]) if (auto* setting = layers[i]->find(key)) {
+                    if (setting->type != CfValue::Type::Bool) return false;
+                    value = setting->boolean;
+                    break;
+                }
+            }
+            return true;
+        };
+        if (!flag("EnableTransactions", transactions) || !flag("EnablePressuredExit", pressure))
+            return "launchd jetsamproperties transaction flags";
+        // 0x10000e180: this one becomes a variable of the environment, which libmalloc takes before the spawn attribute.
+        std::optional<bool> nano;
+        if (!flag("MallocNanoZone", nano)) return "launchd jetsamproperties MallocNanoZone";
+        if (nano) daemon.environment.emplace_back("MallocNanoZone", *nano ? "1" : "0");
+        auto number = [&](const char* key) -> int32_t {
+            for (const auto* layer : {layers[0], layers[1], &job, layers[2], layers[3]}) {
+                if (!layer) continue;
+                const auto* setting = layer->find(key);
+                if (!setting) continue;
+                if (setting->type != CfValue::Type::Integer || setting->integer < 0 ||
+                    setting->integer > INT32_MAX) return -2;
+                return int32_t(setting->integer);
+            }
+            return -1;
+        };
+        // 0x10000d140..d170, df14..e01c: between two positive limits
+        // keep the smaller one (soft wins a tie). e31c..e380 records
+        // the slots, hard bits 4/8 and the priority. 3984..39b4 copies
+        // them to the spawn request. Only positive slot pairs are used here.
+        auto limit = [&](const char* soft, const char* hard) -> LaunchdMemoryLimits::Slot {
+            const int32_t a = number(soft), b = number(hard);
+            if (a == -2 || b == -2 || a == 0 || b == 0) return {-2, false};
+            if (b > 0 && (a < 0 || b < a)) return {b, true};
+            return {a, false};
+        };
+        LaunchdMemoryLimits result{number("JetsamPriority"),
+            limit("ActiveSoftMemoryLimit", "ActiveHardMemoryLimit"),
+            limit("InactiveSoftMemoryLimit", "InactiveHardMemoryLimit")};
+        if (result.priority < 0 || result.priority > 210 || result.active.mb <= 0 || result.inactive.mb <= 0)
+            return "launchd jetsamproperties priority or memory limits";
+        daemon.memory_limits = result;
+        return {};
+    }
+};
+}
+
 std::string read_launchd_daemons(Process& process, LaunchdDaemonIndex& index,
                                  std::vector<std::shared_ptr<const LaunchdDaemon>>& loaded) {
     std::string error;
@@ -424,6 +651,8 @@ std::string read_launchd_daemons(Process& process, LaunchdDaemonIndex& index,
     if (!plist) return error.empty() ? "unavailable launchd.plist" : error;
     const auto* daemons = plist->find("LaunchDaemons");
     if (!daemons || daemons->type != CfValue::Type::Dictionary) return "launchd.plist without LaunchDaemons";
+    DaemonPolicy policy;
+    if (auto why = policy.load(process); !why.empty()) return why;
     for (const auto& [path, job] : daemons->entries) {
         if (job.type != CfValue::Type::Dictionary) return "LaunchDaemons entry " + path.string;
         auto daemon = std::make_shared<LaunchdDaemon>();
@@ -449,6 +678,17 @@ std::string read_launchd_daemons(Process& process, LaunchdDaemonIndex& index,
             else if (name == "Program") text(daemon->program);
             else if (name == "UserName") text(daemon->user);
             else if (name == "GroupName") text(daemon->group);
+            else if (name == "WorkingDirectory") {
+                // 21D61 /sbin/launchd 0x100008dd0 -> 0x10000a010 stores
+                // the string in job+0x1b8. Only absolute guest paths here.
+                if (text(daemon->working_directory) &&
+                    (!daemon->working_directory.starts_with('/') || daemon->working_directory.find('\0') != std::string::npos))
+                    unsupported(name + " path");
+            } else if (name == "TransactionTimeLimitEnabled") {
+                // Disabled in 21D61 nanoregistryd.plist. No transaction
+                // watchdog here; reject a request to enable one.
+                if (value->type != CfValue::Type::Bool || value->boolean) unsupported(name + " value");
+            }
             else if (name == "ProgramArguments") {
                 if (value->type != CfValue::Type::Array || value->items.empty()) { unsupported(name + " value"); continue; }
                 std::vector<std::string> arguments;
@@ -472,22 +712,31 @@ std::string read_launchd_daemons(Process& process, LaunchdDaemonIndex& index,
                     if (!why.empty()) { unsupported("MachServices condition for " + service.string); break; }
                     if (!options) continue;
                     // A dictionary carries per-endpoint options. ResetAtClose
-                    // replaces the receive right when the job exits; a job
-                    // that exited is never started again here (kernel.cpp
-                    // stops at "managed service relaunch"), so the reset is
-                    // never observable. HostSpecialPort has launchd register
-                    // the endpoint with host_set_special_port; the only one in
-                    // 21D61 is 25, HOST_CONTAINERD_PORT (host_special_ports.h),
-                    // which the kernel's Sandbox upcalls use. Here no task
-                    // holds host_priv (mig.cpp 412) and no Seatbelt profile
-                    // makes upcalls, so the registration is never observable.
+                    // replaces the endpoint when the job exits, so its clients
+                    // see the old one die (Kernel::daemon_exited). HostSpecialPort has launchd register
+                    // the endpoint with host_set_special_port (host_special_ports.h).
+                    // 25, HOST_CONTAINERD_PORT, is for the kernel's Sandbox
+                    // upcalls; 30, HOST_FILECOORDINATIOND_PORT, for the fault
+                    // on a dataless file (vfs_syscalls.c vfs_materialize_file).
+                    // Here no task holds host_priv (mig.cpp 412), no Seatbelt
+                    // profile makes upcalls and every file has its contents,
+                    // so the registration is never observable.
                     // Every other option is not modelled.
                     if (options->type == CfValue::Type::Dictionary) {
-                        for (const auto& [option, setting] : options->entries)
+                        for (const auto& [option, setting] : options->entries) {
+                            // 21D61 launchd 0x100047e24 -> 0x100047f4c:
+                            // only XPC_BOOL_TRUE sets the endpoint attribute.
+                            if (option.string == "_ExperimentalNonLaunching" && setting.type == CfValue::Type::Bool) {
+                                if (setting.boolean) daemon->non_launching.insert(service.string);
+                                continue;
+                            }
+                            if (option.string == "ResetAtClose" && setting.type == CfValue::Type::Bool && setting.boolean)
+                                daemon->reset_at_close.insert(service.string);
                             if (!(option.string == "ResetAtClose" && setting.type == CfValue::Type::Bool) &&
                                 !(option.string == "HostSpecialPort" && setting.type == CfValue::Type::Integer &&
-                                  setting.integer == 25))
+                                  (setting.integer == 25 || setting.integer == 30)))
                                 unsupported("MachServices option " + option.string + " for " + service.string);
+                        }
                     } else if (options->type != CfValue::Type::Bool || !options->boolean) {
                         unsupported("MachServices options for " + service.string);
                     }
@@ -499,16 +748,32 @@ std::string read_launchd_daemons(Process& process, LaunchdDaemonIndex& index,
             } else if (name == "EnableTransactions" || name == "EnablePressuredExit") {
                 if (value->type != CfValue::Type::Bool) unsupported(name + " value");
                 else (name == "EnableTransactions" ? transactions : pressured_exit) = value->boolean;
+            } else if (name == "JetsamProperties") {
+                // 21D61 launchd 0x100009114 registers dictionary block
+                // 0x100072a20, whose invoke 0x10000ae7c is a single ret.
+                // The Version4 table is a separate input (DaemonPolicy).
+                if (value->type != CfValue::Type::Dictionary) unsupported(name + " value");
             } else if (name == "ProcessType" || name == "POSIXSpawnType") {
                 // No Jetsam scheduling bands in this domain.
+            } else if (name == "ExitTimeOut") {
+                // launchd.plist(5): seconds after SIGTERM. Zero (infinite) is unsupported.
+                if (value->type != CfValue::Type::Integer || value->integer <= 0 || value->integer > UINT32_MAX)
+                    unsupported(name + " value");
+                else daemon->exit_timeout = uint32_t(value->integer);
             } else if (name == "ThrottleInterval") {
-                // The least time between two launches of the job: a job is
-                // launched at most once here.
-                if (value->type != CfValue::Type::Integer) unsupported(name + " value");
+                // The least time between two launches of the job, in
+                // seconds. 21D61 launchd ignores zero ("ThrottleInterval set
+                // to zero. You're not that important. Ignoring.", string at
+                // 0x10005d2ee) and keeps the default.
+                if (value->type != CfValue::Type::Integer || value->integer < 0) unsupported(name + " value");
+                else if (value->integer) daemon->throttle_interval = uint32_t(std::min<int64_t>(value->integer, UINT32_MAX));
             } else if (name == "_ExponentialThrottling") {
                 // How the wait before a relaunch grows when the job keeps
-                // exiting; like ThrottleInterval, it needs a second launch.
+                // exiting (21D61 launchd: "Exponential throttling is in
+                // effect for %llu seconds."). See main.cpp relaunch_jobs
+                // for the crash window and the maximum interval.
                 if (value->type != CfValue::Type::Bool) unsupported(name + " value");
+                else daemon->exponential_throttling = value->boolean;
             } else if (name == "PublishesEvents") {
                 // Event streams the job may publish to (xpc_event_publisher),
                 // one stream name or several; the declaration starts nothing,
@@ -573,10 +838,35 @@ std::string read_launchd_daemons(Process& process, LaunchdDaemonIndex& index,
             } else if (name == "KeepAlive") {
                 // launchd.plist(5), KeepAlive: a boolean true keeps the job
                 // alive unconditionally. As for RunAtLoad we defer the first
-                // start until lookup; relaunch still stops explicitly in
-                // kernel.cpp. Conditional restart dictionaries are not modeled.
+                // start until lookup; after it exits the job is queued to
+                // start again at once (Kernel::daemon_exited).
+                // 21D61 launchd's boolean key table (0x100071380) handles it
+                // at 0x1000093e0: true sets the keep-alive bit (job+0x518 bit
+                // 2), false returns without clearing it.
+                if (value->type == CfValue::Type::Bool) keep_alive = keep_alive || value->boolean;
+                else if (value->type == CfValue::Type::Dictionary && value->entries.size() == 1 &&
+                         value->find("PathState") && value->find("PathState")->type == CfValue::Type::Dictionary) {
+                    // 21D61 launchd 0x10000ac0c..ac74 registers the
+                    // {PathState: {...}} dictionary as an FSEvents
+                    // subscription. This does not set unconditional
+                    // KeepAlive. Like LaunchEvents above, delivery requires
+                    // a publisher, which this domain does not yet run.
+                    LaunchdEvent event{"com.apple.fsevents.matching", "com.apple.launchd.PathState", {}};
+                    if (!encode_xpc(process, *value, event.descriptor, why)) unsupported("PathState: " + why);
+                    else daemon->events.push_back(std::move(event));
+                } else if (value->type == CfValue::Type::Dictionary && value->entries.size() == 1 && value->find("Crashed") &&
+                           value->find("Crashed")->type == CfValue::Type::Bool && value->find("Crashed")->boolean) {
+                    // launchd.plist(5): "If true, the job will be restarted as long as it exited due to a signal which
+                    // is typically associated with a crash". Kernel::daemon_exited does so for every job.
+                } else unsupported(name + " value");
+            } else if (name == "OnDemand") {
+                // The 10.4 key that KeepAlive replaced. 21D61 launchd
+                // (0x1000713c0 -> 0x100009428) only logs "This key does not
+                // do anything" for true; false logs "Please switch away from
+                // OnDemand to KeepAlive." and sets the same keep-alive bit as
+                // KeepAlive true.
                 if (value->type != CfValue::Type::Bool) unsupported(name + " value");
-                else keep_alive = value->boolean;
+                else keep_alive = keep_alive || !value->boolean;
             } else if (name == "RunAtLoad") {
                 // launchd starts such a job when it loads it, at boot. Jobs
                 // start here when their first endpoint is looked up (kernel.cpp
@@ -618,24 +908,32 @@ std::string read_launchd_daemons(Process& process, LaunchdDaemonIndex& index,
                     }
                     (name == "SoftResourceLimits" ? daemon->soft_nofile : daemon->hard_nofile) = uint64_t(number->integer);
                 }
+            } else if ((name == "NO_StandardErrorPath" || name == "NO_StandardOutPath") &&
+                       value->type == CfValue::Type::String) {
+                // 21D61 launchd 0x10000705c..70e8: unknown string keys are
+                // logged and ignored. These disabled paths do not redirect IO.
+                if (process.opts.trace_kernel) std::fprintf(stderr, "[launchd] ignored %s\n", name.c_str());
             } else if (name == "LimitLoadToSessionType") {
                 // LaunchDaemons load in the system domain, whose session
                 // type is "System"; a job meant for another session is not
                 // loaded there.
                 if (value->type != CfValue::Type::String) unsupported(name + " value");
                 else if (value->string != "System") disabled = true;
+                else daemon->system_session = true;
             } else {
                 unsupported("launchd key " + name);
             }
         }
         if (daemon->label.empty() || daemon->program.empty()) unsupported("job without Label or Program");
         if (disabled) continue;
+        if (auto why = policy.apply(job, *daemon, transactions, pressured_exit); !why.empty()) unsupported(why);
         // 21D61 launchd 0x100006af8 normalizes both options (KeepAlive
         // excludes pressured exit, which otherwise implies transactions).
         // 0x10000e0f0/110 -> 0x100003b28..ba4 -> 0x100012688..6f0:
         // XPC_FLAGS=%llx, job bit 0, transactions bit 3, pressure bit 4.
         // libxpc 0x1f1f415a8 enables dirty tracking before main.
         const bool pressure = !keep_alive && pressured_exit.value_or(transactions.value_or(true));
+        daemon->keep_alive = keep_alive;
         daemon->environment.emplace_back("XPC_FLAGS", pressure ? "19" : transactions.value_or(true) ? "9" : "1");
         for (const auto& service : daemon->mach_services) index.emplace(service, daemon);
         loaded.push_back(daemon);

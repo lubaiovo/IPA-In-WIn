@@ -32,7 +32,38 @@ static int cryptex_library(void) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "installed-names")) {
+            NSString *root = NSBundle.mainBundle.bundlePath;
+            NSArray *names = @[@"star*20.json", @"star?20.json", @"CON", @"aux.bin",
+                               @"__ipa_resource_1", @"目录?/末尾.", @"目录?/末尾 ", @"空*文件"];
+            for (NSString *name in names) {
+                NSString *path = [root stringByAppendingPathComponent:name];
+                NSData *expected = [name isEqualToString:@"空*文件"] ? [NSData data] :
+                                   [name dataUsingEncoding:NSUTF8StringEncoding];
+                NSData *read = [NSData dataWithContentsOfFile:path];
+                if (![read isEqualToData:expected]) return 31;
+                if (expected.length && ![[NSData dataWithContentsOfFile:path options:NSDataReadingMappedAlways
+                                                  error:NULL] isEqualToData:expected]) return 32;
+                NSArray *files = [NSFileManager.defaultManager contentsOfDirectoryAtPath:
+                                  path.stringByDeletingLastPathComponent error:NULL];
+                if (![files containsObject:path.lastPathComponent]) return 33;
+            }
+            if ([NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:@"__ipa_resource_2"]]) return 34;
+            puts("installed names: read, mapped, enumerated and aliases hidden");
+            return 0;
+        }
         if (argc == 2 && !strcmp(argv[1], "cryptex-library")) return cryptex_library();
+        if (argc == 3 && !strcmp(argv[1], "nested-resource")) {
+            NSString *name = [NSString stringWithUTF8String:argv[2]];
+            NSString *file = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:name];
+            NSData *expected = [@"nested bundle 资源" dataUsingEncoding:NSUTF8StringEncoding];
+            NSData *read = [NSData dataWithContentsOfFile:file];
+            if (![read isEqualToData:expected]) return 21;
+            NSData *mapped = [NSData dataWithContentsOfFile:file options:NSDataReadingMappedAlways error:NULL];
+            if (![mapped isEqualToData:expected]) return 22;
+            if ([NSData dataWithContentsOfFile:[file stringByAppendingString:@".missing"]]) return 23;
+            puts("nested resource read, mapped and absent sibling verified");
+        }
         const char *path = "/System/Library/PrivateFrameworks/WebCore.framework/WebCore";
         if (!dlopen(path, RTLD_LAZY | RTLD_LOCAL)) { puts(dlerror()); return 1; }
         CFBundleRef bundle = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.WebCore"));

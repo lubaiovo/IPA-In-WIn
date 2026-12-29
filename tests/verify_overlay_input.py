@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from build_native_dyld_sample import build_system_sample
 
 
-def panel_pixels(frame, width, height):
+def panel_pixels(frame, width, height, *, before_press=False):
     # Sample the blurred and sharp strips, the menu control and the front window.
     with frame.open("rb") as stream:
         header = stream.read(54)
@@ -44,6 +44,12 @@ def panel_pixels(frame, width, height):
             data = stream.read(4 * round(span * w / width))
             red, green, blue = data[2::4], data[1::4], data[0::4]
             return statistics.pstdev(red), statistics.mean(red), statistics.mean(green), statistics.mean(blue)
+
+        if before_press:
+            # overlay_input.m places a purple 40-point moving control at
+            # (30, 60). An earlier drawable may contain just its background.
+            _, red, green, blue = region(46, 80, 8)
+            return red > green + 50 and blue > green + 50
 
         inside, outside = region(80, 180), region(16, 180)
         corner, control = region(64, 111, 12), region(88, 128, 12)
@@ -171,6 +177,9 @@ def run(directory, pixels, runner=None, shim=None, offset_window=False, landscap
             user32.GetClientRect(hwnd, ctypes.byref(area))
 
             def post(msg, x, y):
+                # The picture window takes the size of the first UIKit frame,
+                # which the app commits after launch: read it at each post.
+                user32.GetClientRect(hwnd, ctypes.byref(area))
                 pos = round(y * area.bottom / height) << 16 | round(x * area.right / width)
                 if not user32.PostMessageW(hwnd, msg, int(msg != 0x202), pos):
                     raise ctypes.WinError(ctypes.get_last_error())
@@ -181,7 +190,20 @@ def run(directory, pixels, runner=None, shim=None, offset_window=False, landscap
                     time.sleep(duration)
                 post(0x202, x, y)
 
-            if not pixels:
+            if pixels and live:
+                # "overlay ready" is printed in applicationDidBecomeActive,
+                # before the committed control necessarily reaches the screen.
+                while time.monotonic() < deadline and proc.poll() is None:
+                    try:
+                        if any(panel_pixels(path, width, height, before_press=True)
+                               for path in directory.glob("frame*.bmp")):
+                            break
+                    except PermissionError:
+                        pass
+                    time.sleep(.025)
+                else:
+                    raise RuntimeError("Moving control never appeared before the first tap")
+            elif not pixels:
                 time.sleep(0.4)
             x = 50
             if not pixels:
@@ -190,7 +212,8 @@ def run(directory, pixels, runner=None, shim=None, offset_window=False, landscap
                     wait_for("drag began before main thread load")
                     # Distinct moves posted while the guest cannot drain its HID source.
                     # The later sweep never reaches this first excursion.
-                    for burst_x in (100, 150, 220, 150, 100, 50):
+                    # It rests for 12 ms at its end: the finger is sampled every 8.3 ms (native/src/drag_motion.h).
+                    for burst_x in (100, 150, 220, 220, 220, 220, 150, 100, 50):
                         post(0x200, burst_x, 80)
                         time.sleep(0.004)
                 else:

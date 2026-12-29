@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -57,6 +58,23 @@ static void logSnapshot(const char *label, UIImage *image, NSError *error, doubl
     putchar('\n');
     fflush(stdout);
 }
+
+typedef struct _xpc_object_s *xpc_object_t;
+extern xpc_object_t xpc_dictionary_create(const char *const *, const xpc_object_t *, size_t);
+extern void xpc_dictionary_set_uint64(xpc_object_t, const char *, uint64_t);
+extern void xpc_dictionary_set_int64(xpc_object_t, const char *, int64_t);
+extern void xpc_dictionary_set_string(xpc_object_t, const char *, const char *);
+// launchd routine 812 (xpc_connection_kill): SIGKILL for the job of a service.
+static int killService(const char *name) {
+    int (*call)(int, xpc_object_t, xpc_object_t *) = dlsym(RTLD_DEFAULT, "_xpc_domain_routine");
+    if (!call) return -1;
+    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0), reply = NULL;
+    xpc_dictionary_set_uint64(request, "type", 5);
+    xpc_dictionary_set_uint64(request, "handle", getpid());
+    xpc_dictionary_set_string(request, "name", name);
+    xpc_dictionary_set_int64(request, "signal", 9);
+    return call(812, request, &reply);
+}
 #endif
 
 @interface WebViewApp : UIResponder <UIApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler>
@@ -70,13 +88,27 @@ static void logSnapshot(const char *label, UIImage *image, NSError *error, doubl
     self.window.rootViewController = controller;
     [self.window makeKeyAndVisible];
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
+#ifdef WEB_VIDEO_PROBE
+    configuration.allowsInlineMediaPlayback = YES;
+#endif
     [configuration.userContentController addScriptMessageHandler:self name:@"interaction"];
     WKWebView *web = [[WKWebView alloc] initWithFrame:controller.view.bounds configuration:configuration];
     web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     web.navigationDelegate = self;
+    // The page fills the screen, so that the points checked below do not
+    // depend on the phone's safe area.
+    web.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     [controller.view addSubview:web];
     puts("requesting local web page");
     fflush(stdout);
+#ifdef WEB_SESSION_PROBE
+    // The test server listens on an ephemeral loopback port and serves the
+    // same origin for both independent launches. No transport policy changes.
+    NSInteger port = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TestPort"] integerValue];
+    if (port <= 0 || port > 65535) exit(5);
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%ld/", (long)port]];
+    [web loadRequest:[NSURLRequest requestWithURL:url]];
+#else
     [web loadHTMLString:@"<meta name='viewport' content='width=device-width,initial-scale=1'>"
          @"<style>body{margin:0}button{width:100vw;height:100vh;color:white;background:#0040c0}</style>"
          @"<button onclick=\"this.style.background='#008040';this.textContent='Opened';"
@@ -85,6 +117,14 @@ static void logSnapshot(const char *label, UIImage *image, NSError *error, doubl
          @"<div style='position:fixed;left:0;top:0;width:100vw;height:10vh;background:#c00000;pointer-events:none'></div>"
 #endif
                 baseURL:nil];
+#endif
+#ifdef WEB_RENDER_PROBE
+    // The audio service ends while the GPU process starts, which waits for it.
+    if (getenv("KILL_AUDIO_MS")) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, atoi(getenv("KILL_AUDIO_MS")) * NSEC_PER_MSEC), dispatch_get_global_queue(0, 0), ^{
+        printf("audio service killed: %d\n", killService("com.apple.audio.AudioQueueServer"));
+        fflush(stdout);
+    });
+#endif
     return YES;
 }
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
@@ -143,7 +183,7 @@ static void logSnapshot(const char *label, UIImage *image, NSError *error, doubl
             }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ poll(seconds + 2); });
         };
-        poll = step;
+        poll = [step copy]; // it is called again after this block has returned
         poll(0);
     }];
 #endif
@@ -153,10 +193,23 @@ static void logSnapshot(const char *label, UIImage *image, NSError *error, doubl
     exit(2);
 }
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+#ifdef WEB_SESSION_PROBE
+    if (!message.frameInfo.isMainFrame || ![message.body isKindOfClass:NSString.class]) exit(3);
+    printf("page state: %s\n", [message.body UTF8String]);
+    fflush(stdout);
+#ifdef WEB_VIDEO_PROBE
+    if ([message.body hasPrefix:@"failure "]) exit(6);
+    if (![message.body hasPrefix:@"ended "]) return;
+#else
+    if (![message.body isEqual:@"saved"] && ![message.body isEqual:@"restored"]) return;
+#endif
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ exit(0); });
+#else
     if (!message.frameInfo.isMainFrame || ![message.body isEqual:@"Opened"]) exit(3);
     puts("web button activated");
     fflush(stdout);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ exit(0); });
+#endif
 }
 @end
 

@@ -6,3 +6,6 @@ enum { IPAServiceDeclare = 127 };
 // interfaces with a default route. Arguments: buffer, capacity. Returns the
 // size; the state is written when it fits.
 enum { IPANetworkInformation = 128 };
+// The scene host opens a link of the App on the PC (OpenLinks.m). Arguments: ASCII text of the absolute URL, its
+// bytes. Returns 1 when the browser or the mail program is asked to open it.
+enum { IPAOpenLink = 142 };

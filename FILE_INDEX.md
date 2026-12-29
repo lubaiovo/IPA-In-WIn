@@ -13,6 +13,9 @@
 | 图形与音频 | [native/src/d3d12_metal.cpp](native/src/d3d12_metal.cpp)、[native/src/audio_output.cpp](native/src/audio_output.cpp) |
 | 客体桥接与场景宿主 | [native/guest/shim/](native/guest/shim/)、[native/guest/scenehost/](native/guest/scenehost/) |
 | Qt 应用库 | [src/studio/](src/studio/) |
+| 环境检查、准备系统文件 | [检查项](src/studio/environment.cpp)、[页面](src/studio/environment_page.cpp)、[下载和解包](scripts/setup_ios.py) |
+| 生成给别人用的发布包 | [build_release.py](scripts/build_release.py)、[包里的说明](docs/RELEASE_README.txt) |
 | 自建样例 | [samples/native/](samples/native/)、[samples/host/](samples/host/) |
 | 基础和完整回归 | [tests/verify_native.py](tests/verify_native.py)、[tests/verify_native_dyld.py](tests/verify_native_dyld.py) |
+| 回归和发布验证用到的分析、驱动脚本 | [scripts/dev/](scripts/dev/) |
 | 提交前文件检查 | [scripts/check_release.py](scripts/check_release.py) |

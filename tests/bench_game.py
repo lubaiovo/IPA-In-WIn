@@ -217,7 +217,7 @@ def main():
         command = [build / "native/Release" / options.runner, build / "native-guest/SceneHost.app", "--client-app", ipa,
                    "--dyld-cache", build / "dyld-cache/iPhone16,2-21D61/dyld_shared_cache_arm64e", "--dyld-start",
                    "--launchd-service", "com.apple.frontboard.systemappservices", "--shim", ROOT / options.shim,
-                   "--hidden-window", "--device-state", device, "--report", report.with_suffix(".json"),
+                   "--hidden-window", "--mute-audio", "--device-state", device, "--report", report.with_suffix(".json"),
                    "--display-settings", settings,
                    "--frame-timings", report.with_suffix(".csv"), "--exec-timeout-ms", str(options.seconds * 1000)]
         if options.capture:

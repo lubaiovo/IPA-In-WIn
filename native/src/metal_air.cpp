@@ -1,4 +1,5 @@
 #include "metal_library.h"
+#include "graphics_cache.h"
 #include "air_to_dxil.h"
 #include "air_constants.h"
 #include "air_stitch.h"
@@ -12,10 +13,12 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <optional>
 #include <map>
+#include <set>
 #include <unordered_map>
 
 namespace ipa {
@@ -23,9 +26,12 @@ namespace fs = std::filesystem;
 struct MetalLibrary {
     uint64_t address = 0, size = 0; // the file in guest memory
     MetalLibraryReader reader;
+    int source_fd = -1;
     std::vector<MetalLibraryFunction> functions;
     std::unordered_map<std::string, uint32_t> names;
     std::vector<air::Module> stitched;
+    // Only accessed under the Metal lock, at first vertex lookup.
+    mutable std::unordered_map<uint32_t, air::Patch> patches;
     std::vector<uint8_t> stitch_identity;
 };
 
@@ -102,12 +108,13 @@ struct Compiled {
     bool window_depth = false, viewport_flips = false, flat_inputs = false;
     unsigned clip_distances = 0;
     std::vector<uint8_t> dxil;
+    std::vector<uint8_t> ordered_dxil; // the fragment function with TranslateOptions::ordered_attachments
+    unsigned ordered_slots = 0;
+    bool ordered_late = false;
+    std::string unexecutable; // air::Translation::unexecutable
 };
-constexpr char kMagic[] = "IPAAIR10";
-std::optional<Compiled> load(const fs::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return {};
-    const std::vector<uint8_t> file{std::istreambuf_iterator<char>(in), {}};
+constexpr char kMagic[] = "IPAAIR13";
+std::optional<Compiled> decode(std::span<const uint8_t> file) {
     try {
         Reader r{file};
         if (std::memcmp(r.take(8).data(), kMagic, 8)) return {};
@@ -130,9 +137,10 @@ std::optional<Compiled> load(const fs::path& path) {
             b.comparison = r.word() != 0;
             b.dimension = r.word();
             b.srgb_uav = r.word() != 0;
-            b.integer_sampler = r.word() != 0;
+            b.integer_sampler = r.word();
             b.argument_buffer = int(r.word()) - 1;
             b.argument_offset = r.word();
+            b.element = r.word() != 0;
             b.level = int(r.word()) - 1;
             b.configuration = r.text();
             b.offset_bias = b.kind == MetalShaderBinding::Buffer && b.argument_buffer < 0;
@@ -147,10 +155,95 @@ std::optional<Compiled> load(const fs::path& path) {
         }
         const auto dxil = r.take(r.word());
         c.dxil.assign(dxil.begin(), dxil.end());
+        c.ordered_slots = r.word();
+        c.ordered_late = r.word() != 0;
+        const auto ordered = r.take(r.word());
+        c.ordered_dxil.assign(ordered.begin(), ordered.end());
+        c.unexecutable = r.text();
         return c;
     } catch (const std::exception&) { return {}; } // a damaged entry is rebuilt
 }
-void store(const fs::path& path, const Compiled& c) { // best effort
+// A bounded working set of the previous launch's ordinary AIR cache
+// entries. One read opens the index and all of its payloads. A cold miss
+// still uses the per-digest file, including for shaders from other apps.
+struct AirIndex {
+    static constexpr size_t limit = 8 << 20;
+    std::vector<uint8_t> file;
+    std::unordered_map<std::string, std::span<const uint8_t>> entries;
+    std::mutex mutex;
+    Writer next;
+    std::set<std::string> seen;
+    bool changed = false;
+
+    static fs::path path() { return graphics_cache::local() / L"air/index.bin"; }
+
+    explicit AirIndex(const fs::path& source) {
+        try {
+            std::ifstream in(source, std::ios::binary | std::ios::ate);
+            if (!in) return;
+            const std::streamoff size = in.tellg();
+            if (size < 32 || size > limit + 32) return;
+            file.resize(size_t(size));
+            if (!in.seekg(0).read(reinterpret_cast<char*>(file.data()), size)) return;
+            Reader r{file};
+            auto expected = r.take(32);
+            if (!std::ranges::equal(expected, sha256({r.bytes}))) return;
+            while (!r.bytes.empty() && entries.size() < 512) {
+                auto key = r.take(64);
+                entries.emplace(std::string(key.begin(), key.end()), r.take(r.word()));
+            }
+        } catch (...) { entries.clear(); }
+    }
+
+    void remember(const std::string& key, std::span<const uint8_t> bytes, bool hit) noexcept {
+        try {
+            std::lock_guard lock(mutex);
+            if (seen.size() >= 512 || bytes.size() + 68 + next.bytes.size() > limit ||
+                !seen.insert(key).second) return;
+            // Reserve a complete record before changing the output bytes.
+            const auto length = next.bytes.size() + 68 + bytes.size();
+            if (length > next.bytes.capacity()) next.bytes.reserve(std::min(limit, 2 * length));
+            next.add(key.data(), key.size());
+            next.word(uint32_t(bytes.size()));
+            next.add(bytes.data(), bytes.size());
+            changed |= !hit;
+        } catch (...) {} // optional cache
+    }
+
+    static const AirIndex& common() {
+        static const AirIndex index(graphics_cache::common() / L"air/index.bin");
+        return index;
+    }
+
+    std::optional<Compiled> find(const std::string& key) {
+        // Public hits don't consume the application's recording budget.
+        if (!graphics_cache::preparing) {
+            const auto& shared = common().entries;
+            if (auto it = shared.find(key); it != shared.end()) {
+                if (auto c = decode(it->second)) return c;
+            }
+        }
+        if (auto it = entries.find(key); it != entries.end()) {
+            if (auto c = decode(it->second)) {
+                remember(key, it->second, true);
+                return c;
+            }
+        }
+        std::ifstream in(shader_cache_directory() / L"air" / key.substr(0, 2) / (key + ".bin"), std::ios::binary);
+        if (!in) return {};
+        const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(in), {}};
+        auto c = decode(bytes);
+        if (c) remember(key, bytes, false);
+        return c;
+    }
+};
+
+AirIndex& air_index() {
+    static AirIndex index(AirIndex::path());
+    return index;
+}
+
+Writer encode(const Compiled& c) {
     Writer w;
     w.add(kMagic, 8);
     w.word(c.base_ids);
@@ -164,10 +257,19 @@ void store(const fs::path& path, const Compiled& c) { // best effort
     w.word(uint32_t(c.point_geometry.size()));
     w.add(c.point_geometry.data(), c.point_geometry.size());
     w.word(uint32_t(c.bindings.size()));
-    for (const auto& b : c.bindings) { w.word(b.kind); w.word(b.slot); w.word(b.writable); w.word(b.comparison); w.word(b.dimension); w.word(b.srgb_uav); w.word(b.integer_sampler); w.word(uint32_t(b.argument_buffer + 1)); w.word(b.argument_offset); w.word(uint32_t(b.level + 1)); w.text(b.configuration); }
+    for (const auto& b : c.bindings) { w.word(b.kind); w.word(b.slot); w.word(b.writable); w.word(b.comparison); w.word(b.dimension); w.word(b.srgb_uav); w.word(b.integer_sampler); w.word(uint32_t(b.argument_buffer + 1)); w.word(b.argument_offset); w.word(b.element); w.word(uint32_t(b.level + 1)); w.text(b.configuration); }
     w.varyings(c.outputs);
     w.word(uint32_t(c.dxil.size()));
     w.add(c.dxil.data(), c.dxil.size());
+    w.word(c.ordered_slots);
+    w.word(c.ordered_late);
+    w.word(uint32_t(c.ordered_dxil.size()));
+    w.add(c.ordered_dxil.data(), c.ordered_dxil.size());
+    w.text(c.unexecutable);
+    return w;
+}
+
+bool store(const fs::path& path, const Writer& w) { // best effort
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
     auto partial = path;
@@ -176,14 +278,28 @@ void store(const fs::path& path, const Compiled& c) { // best effort
     out.write(reinterpret_cast<const char*>(w.bytes.data()), std::streamsize(w.bytes.size()));
     const bool written = bool(out.flush());
     out.close();
-    if (!written || !MoveFileExW(partial.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) fs::remove(partial, ec);
+    if (written && out && MoveFileExW(partial.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    fs::remove(partial, ec);
+    return false;
 }
 
 Compiled compile(air::Module module, const air::TranslateOptions& options,
                  const std::optional<std::vector<air::ConstantValue>>& constants = std::nullopt) {
     if (constants) air::specialize(module, *constants);
-    auto translation = air::translate(module, options);
+    auto plain = options;
+    plain.ordered_attachments = false;
+    auto translation = air::translate(module, plain);
     Compiled c;
+    if (options.ordered_attachments && std::any_of(translation.resources.begin(), translation.resources.end(),
+                                                   [](const air::Resource& r) { return r.kind == air::Resource::Attachment; })) {
+        // The pipeline decides which of the two it draws with (new_pipeline).
+        const auto ordered = air::translate(module, options);
+        if (ordered.ordered_slots) {
+            c.ordered_dxil = assemble_dxil(ordered.text);
+            c.ordered_slots = ordered.ordered_slots;
+            c.ordered_late = ordered.ordered_late;
+        }
+    }
     for (const auto& resource : translation.resources) {
         constexpr MetalShaderBinding::Kind kinds[] = {MetalShaderBinding::Buffer, MetalShaderBinding::Texture,
                                                       MetalShaderBinding::Sampler, MetalShaderBinding::Attachment,
@@ -196,6 +312,7 @@ Compiled compile(air::Module module, const air::TranslateOptions& options,
         b.integer_sampler = resource.integer_sampler;
         b.argument_buffer = resource.argument_buffer;
         b.argument_offset = resource.argument_offset;
+        b.element = resource.element;
         b.level = resource.level;
         b.configuration = resource.configuration;
         b.offset_bias = b.kind == MetalShaderBinding::Buffer && b.argument_buffer < 0;
@@ -212,9 +329,33 @@ Compiled compile(air::Module module, const air::TranslateOptions& options,
     c.clip_distances = translation.clip_distances;
     if (!translation.point_geometry.empty()) c.point_geometry = assemble_dxil(translation.point_geometry);
     c.dxil = assemble_dxil(translation.text);
+    c.unexecutable = std::move(translation.unexecutable);
     return c;
 }
 } // namespace
+
+void prepare_air_index() {
+    if (!graphics_cache::preparing) (void)AirIndex::common();
+    (void)air_index();
+}
+
+void save_air_index() {
+    try {
+        auto& index = air_index();
+        std::lock_guard lock(index.mutex);
+        if (!index.changed) {
+            if (!index.entries.empty()) graphics_cache::air_ok = true;
+            return;
+        }
+        auto hash = sha256({index.next.bytes});
+        Writer w;
+        w.add(hash.data(), hash.size());
+        w.add(index.next.bytes.data(), index.next.bytes.size());
+        if (!store(index.path(), w)) return;
+        graphics_cache::air_ok = true;
+        index.changed = false;
+    } catch (...) {}
+}
 
 static uint64_t register_library(MetalGraphics& gpu, std::shared_ptr<MetalLibrary> library,
                                  const MetalLibraryReader& source) {
@@ -239,6 +380,7 @@ uint64_t open_metal_library(MetalGraphics& gpu, GuestMemory& mem, uint64_t addre
 
 uint64_t open_metal_library_file(MetalGraphics& gpu, KernelFiles& files, int fd) {
     auto library = std::make_shared<MetalLibrary>();
+    library->source_fd = fd;
     library->reader = files.file_reader(fd, library->size);
     if (!library->reader) return 0;
     return register_library(gpu, library, library->reader);
@@ -305,14 +447,6 @@ uint64_t stitch_metal_library(MetalGraphics& gpu, GuestMemory& mem, uint64_t add
     return gpu.new_library(std::move(library));
 }
 
-uint64_t find_metal_function(MetalGraphics& gpu, GuestMemory& mem, uint64_t library, uint64_t name) {
-    const auto text = mem.cstring(name);
-    if (!text) throw std::invalid_argument("Metal function name");
-    const auto object = gpu.library(library);
-    const auto it = object->names.find(*text);
-    return it == object->names.end() ? 0 : uint64_t(object->functions[it->second].type) << 32 | (it->second + 1);
-}
-
 uint64_t metal_function_name(MetalGraphics& gpu, GuestMemory& mem, uint64_t library, uint64_t index, uint64_t buffer) {
     const auto object = gpu.library(library);
     if (index >= object->functions.size()) return 0;
@@ -336,6 +470,27 @@ static std::span<const uint8_t> function_bitcode(const MetalLibrary& library, co
     });
     if (!mem.check(library.address + function.offset, size, kProtRead)) throw std::invalid_argument("Metal library is no longer mapped");
     return {mem.ptr(library.address + function.offset), size_t(size)};
+}
+
+uint64_t find_metal_function(MetalGraphics& gpu, GuestMemory& mem, uint64_t library, uint64_t name, uint64_t patch) {
+    const auto text = mem.cstring(name);
+    if (!text) throw std::invalid_argument("Metal function name");
+    const auto object = gpu.library(library);
+    const auto it = object->names.find(*text);
+    if (it == object->names.end()) return 0;
+    const auto& function = object->functions[it->second];
+    if (function.type == 1 && patch) {
+        auto known = object->patches.find(it->second);
+        if (known == object->patches.end()) {
+            std::vector<uint8_t> file;
+            const auto bytes = function_bitcode(*object, function, mem, file);
+            const auto info = air::vertex_patch(air::parse_module(bytes, true));
+            known = object->patches.emplace(it->second, info).first;
+        }
+        const std::array<uint32_t, 2> words{known->second.type, known->second.points};
+        if (!mem.store(patch, words)) throw std::invalid_argument("Metal vertex patch result");
+    }
+    return uint64_t(function.type) << 32 | (it->second + 1);
 }
 
 // MTLFunction newArgumentEncoderWithBufferIndex: the structure of one argument
@@ -365,16 +520,50 @@ uint64_t metal_argument_layout(MetalGraphics& gpu, GuestMemory& mem, uint64_t ad
     return 1;
 }
 
+static boost::json::object argument_json(const air::DeclaredArgument& a);
+
 // air.struct_type_info as JSON: name, type, offset, size of one element,
-// count (0: no array), members (a structure).
+// count (0: no array), members (a structure); in an argument buffer the id,
+// and argument (a pointer, texture or sampler).
 static boost::json::array struct_json(const std::vector<air::StructMember>& members) {
     boost::json::array out;
     for (const auto& s : members) {
         boost::json::object m{{"name", s.name}, {"type", s.type_name}, {"offset", s.offset}, {"size", s.size}, {"count", s.count}};
         if (s.structure) m["members"] = struct_json(s.members);
+        if (s.indirect) m["id"] = s.id;
+        if (!s.argument.empty()) m["argument"] = argument_json(s.argument.front());
         out.push_back(std::move(m));
     }
     return out;
+}
+static boost::json::object argument_json(const air::DeclaredArgument& a) {
+    boost::json::object item{{"name", a.name}, {"type", a.kind}, {"index", a.index}, {"access", a.access},
+                             {"active", a.active}, {"count", a.count}};
+    if (a.kind == "texture") {
+        // texture2d<float, sample>, depth2d<float, sample>, array<texture2d<half, read>, 4>
+        std::string_view name = a.type_name;
+        if (name.starts_with("array<") && name.rfind(',') != std::string_view::npos) name = name.substr(6, name.rfind(',') - 6);
+        const auto open = name.find('<');
+        const bool depth = name.starts_with("depth");
+        const auto prefix = depth ? 5 : name.starts_with("texture") ? 7 : std::string_view::npos;
+        if (prefix != std::string_view::npos && open != std::string_view::npos && open > prefix) {
+            item["texture"] = std::string(name.substr(prefix, open - prefix));
+            const auto end = name.find_first_of(",>", open);
+            if (end != std::string_view::npos) item["data"] = std::string(name.substr(open + 1, end - open - 1));
+        }
+        item["depth"] = depth;
+    }
+    if (a.kind == "buffer" || a.kind == "threadgroup") {
+        item["size"] = a.size;
+        item["alignment"] = a.alignment;
+    }
+    if (a.kind == "buffer") {
+        item["constant"] = a.constant;
+        item["type_name"] = a.type_name;
+        if (a.indirect) item["indirect"] = true;
+        if (a.structure) item["members"] = struct_json(a.members);
+    }
+    return item;
 }
 
 // MTLPipelineOptionArgumentInfo: the function's declared resources, in the
@@ -389,35 +578,45 @@ uint64_t metal_function_arguments(MetalGraphics& gpu, GuestMemory& mem, uint64_t
         ? air::declared_arguments(air::parse_module(function_bitcode(*library, function, mem, from_file)))
         : air::declared_arguments(library->stitched.at(size_t(request->index)));
     boost::json::array out;
-    for (const auto& a : declared) {
-        boost::json::object item{{"name", a.name}, {"type", a.kind}, {"index", a.index}, {"access", a.access},
-                                 {"active", a.active}, {"count", a.count}};
-        if (a.kind == "texture") {
-            // texture2d<float, sample>, depth2d<float, sample>, array<texture2d<half, read>, 4>
-            std::string_view name = a.type_name;
-            if (name.starts_with("array<") && name.rfind(',') != std::string_view::npos) name = name.substr(6, name.rfind(',') - 6);
-            const auto open = name.find('<');
-            const bool depth = name.starts_with("depth");
-            const auto prefix = depth ? 5 : name.starts_with("texture") ? 7 : std::string_view::npos;
-            if (prefix != std::string_view::npos && open != std::string_view::npos && open > prefix) {
-                item["texture"] = std::string(name.substr(prefix, open - prefix));
-                const auto end = name.find_first_of(",>", open);
-                if (end != std::string_view::npos) item["data"] = std::string(name.substr(open + 1, end - open - 1));
-            }
-            item["depth"] = depth;
-        }
-        if (a.kind == "buffer") {
-            item["size"] = a.size;
-            item["alignment"] = a.alignment;
-            item["constant"] = a.constant;
-            item["type_name"] = a.type_name;
-            if (a.structure) item["members"] = struct_json(a.members);
-        }
-        out.push_back(std::move(item));
-    }
+    for (const auto& a : declared) out.push_back(argument_json(a));
     const auto text = boost::json::serialize(out);
     if (text.size() <= request->result_capacity && !mem.write(request->result, text.data(), text.size()))
         throw std::invalid_argument("Metal function arguments result");
+    return text.size();
+}
+
+// A visible function's !air.stitching_info arguments as JSON: name and type,
+// a type being {kind: value|struct|texture|sampler|pointer|array, data: MTLDataType, size, alignment,
+// name (struct: type name; texture: access), texture: MTLTextureType, depth,
+// fields: [{name, offset, type}], pointee (array: element), count}.
+static boost::json::object stitching_type_json(const air::StitchingType& t) {
+    static constexpr const char* kinds[] = {"value", "struct", "texture", "sampler", "pointer", "array"};
+    boost::json::object out{{"kind", kinds[t.kind]}, {"data", t.data_type}, {"size", t.size}, {"alignment", t.alignment}};
+    if (!t.name.empty()) out["name"] = t.name;
+    if (t.kind == air::StitchingType::Texture) { out["texture"] = t.texture_type; out["depth"] = t.depth; }
+    if (t.kind == air::StitchingType::Struct) {
+        boost::json::array fields;
+        for (const auto& f : t.fields)
+            fields.push_back(boost::json::object{{"name", f.name}, {"offset", f.offset}, {"type", stitching_type_json(*f.type)}});
+        out["fields"] = std::move(fields);
+    }
+    if (t.pointee) out["pointee"] = stitching_type_json(*t.pointee);
+    if (t.kind == air::StitchingType::Array) out["count"] = t.count;
+    return out;
+}
+uint64_t metal_function_stitching_arguments(MetalGraphics& gpu, GuestMemory& mem, uint64_t address) {
+    auto request = mem.load<IPAMetalArgumentsRequest>(address);
+    if (!request) throw std::invalid_argument("Metal function stitching arguments request");
+    const auto library = gpu.library(request->library);
+    if (!library->stitched.empty()) throw std::invalid_argument("Metal stitching arguments of a stitched function");
+    const auto& function = library->functions.at(size_t(request->index));
+    std::vector<uint8_t> from_file;
+    boost::json::array out;
+    for (const auto& a : air::stitching_arguments(air::parse_module(function_bitcode(*library, function, mem, from_file))))
+        out.push_back(boost::json::object{{"name", a.name}, {"type", stitching_type_json(a.type)}});
+    const auto text = boost::json::serialize(out);
+    if (text.size() <= request->result_capacity && !mem.write(request->result, text.data(), text.size()))
+        throw std::invalid_argument("Metal function stitching arguments result");
     return text.size();
 }
 
@@ -440,28 +639,93 @@ uint64_t metal_function_constants(MetalGraphics& gpu, GuestMemory& mem, uint64_t
     return text.size();
 }
 
+// The function's [[stage_in]] attributes as JSON: name, index, MTLDataType, active.
+uint64_t metal_stage_attributes(MetalGraphics& gpu, GuestMemory& mem, uint64_t address) {
+    auto request = mem.load<IPAMetalArgumentsRequest>(address);
+    if (!request) throw std::invalid_argument("Metal stage attributes request");
+    const auto library = gpu.library(request->library);
+    if (!library->stitched.empty()) throw std::invalid_argument("Metal stage attributes of a stitched function");
+    std::vector<uint8_t> from_file, constants(request->constants_size);
+    if (!mem.read(request->constants, constants.data(), constants.size())) throw std::invalid_argument("Metal stage attributes constants");
+    auto module = air::parse_module(function_bitcode(*library, library->functions.at(size_t(request->index)), mem, from_file));
+    if (!constants.empty()) air::specialize(module, air::read_constant_values(constants));
+    boost::json::array out;
+    for (const auto& a : air::stage_attributes(module))
+        out.push_back(boost::json::object{{"name", a.name}, {"index", a.index}, {"type", a.data_type}, {"active", a.active},
+                                           {"patch", a.patch}, {"control", a.control}});
+    const auto text = boost::json::serialize(out);
+    if (text.size() <= request->result_capacity && !mem.write(request->result, text.data(), text.size()))
+        throw std::invalid_argument("Metal stage attributes result");
+    return text.size();
+}
+
+// The MTLDataType of the function's result (air::declared_return_type).
+uint64_t metal_function_return_type(MetalGraphics& gpu, GuestMemory& mem, uint64_t handle, uint64_t index) {
+    const auto library = gpu.library(handle);
+    if (index >= (library->stitched.empty() ? library->functions.size() : library->stitched.size()))
+        throw std::invalid_argument("Metal function index");
+    if (!library->stitched.empty()) return air::declared_return_type(library->stitched.at(size_t(index)));
+    std::vector<uint8_t> from_file;
+    return air::declared_return_type(air::parse_module(function_bitcode(*library, library->functions.at(size_t(index)), mem, from_file)));
+}
+
+uint64_t metal_compute_width(MetalGraphics& gpu, GuestMemory& mem, uint64_t handle, uint64_t index) {
+    const auto width = gpu.compute_width(), narrow = gpu.narrow_wave_size();
+    if (!narrow) return width;
+    if (!handle) return narrow; // compiled from source, see compile_metal_library
+    const auto library = gpu.library(handle);
+    if (!library->stitched.empty()) return air::reads_lanes(library->stitched.at(size_t(index))) ? narrow : width;
+    if (index >= library->functions.size()) throw std::invalid_argument("Metal function index");
+    std::vector<uint8_t> from_file;
+    const auto module = air::parse_module(function_bitcode(*library, library->functions.at(size_t(index)), mem, from_file));
+    return air::reads_lanes(module) ? narrow : width;
+}
+
 uint64_t translate_metal_function(MetalGraphics& gpu, GuestMemory& mem, uint64_t address, std::unique_lock<std::mutex>& metal_lock) {
     auto request = mem.load<IPAMetalTranslation>(address);
     if (!request) throw std::invalid_argument("Metal translation request");
     const auto library = gpu.library(request->library);
     const auto& function = library->functions.at(size_t(request->index));
+    if (function.type < 1 || function.type > 3)
+        throw std::invalid_argument("Metal function is not a standalone vertex, fragment or compute stage");
     air::TranslateOptions options;
     options.advanced_texture_ops = gpu.advanced_texture_ops();
-    const auto vertex = request->vertex ? gpu.vertex_interface(request->vertex) : MetalVertexInterface{};
+    if (request->fetched_count > (function.type == 1 ? 31u : 0u)) throw std::invalid_argument("Metal fetched vertex attributes");
+    for (uint64_t i = 0; i < request->fetched_count; ++i) {
+        const auto a = mem.load<IPAMetalFetchedAttribute>(request->fetched + i * sizeof(IPAMetalFetchedAttribute));
+        if (!a || a->location >= 31 || a->slot >= 31) throw std::invalid_argument("Metal fetched vertex attribute");
+        options.fetched.push_back({a->location, a->format, a->slot, a->offset, a->stride, a->step, a->rate});
+    }
+    std::optional<IPAMetalTessellation> tess;
+    if (function.type == 1 && request->vertex) {
+        tess = mem.load<IPAMetalTessellation>(request->vertex);
+        if (!tess || !tess->type || tess->type > 2 || tess->index_type > 2 || tess->scale_enabled > 1 || tess->format)
+            throw std::invalid_argument("Metal AIR tessellation domain, indices, scale or factor format");
+        options.patch = {tess->type, tess->points};
+        options.control_index = tess->index_type;
+    }
+    const auto vertex = function.type == 2 && request->vertex ? gpu.vertex_interface(request->vertex) : MetalVertexInterface{};
     static const std::vector<air::Varying> none;
     if (function.type == 2) {
         if (request->vertex && !vertex.outputs) throw std::invalid_argument("Metal pipeline with one function from source and one precompiled");
         options.vertex_outputs = vertex.outputs ? vertex.outputs.get() : &none;
         options.samples = std::max(1u, request->samples);
+        options.ordered_attachments = options.samples == 1 && gpu.ordered_attachments();
     }
     if (function.type == 3) {
         options.threadgroup = {request->threadgroup[0], request->threadgroup[1], request->threadgroup[2]};
         options.partial_groups = request->partial != 0;
+        options.compute_width = gpu.available_compute_width();
         options.wave_size = gpu.required_wave_size();
+        options.narrow_wave_size = gpu.narrow_wave_size();
         for (size_t i = 0; i < options.threadgroup_memory.size(); ++i)
             options.threadgroup_memory[i] = request->threadgroup_memory[i];
+        options.pixel_samplers = request->pixel_samplers & 0xffff;
+        if (request->pixel_samplers >> 16) throw std::invalid_argument("Metal sampler index");
     } else if (std::any_of(std::begin(request->threadgroup_memory), std::end(request->threadgroup_memory), [](uint32_t n) { return n; })) {
         throw std::invalid_argument("threadgroup memory lengths for a function that is not a kernel");
+    } else if (request->pixel_samplers) {
+        throw std::invalid_argument("unnormalized-coordinate samplers for a function that is not a kernel");
     }
     std::vector<uint8_t> from_file;
     const std::span<const uint8_t> bitcode = function_bitcode(*library, function, mem, from_file);
@@ -477,27 +741,71 @@ uint64_t translate_metal_function(MetalGraphics& gpu, GuestMemory& mem, uint64_t
     metal_lock.unlock();
     std::optional<Compiled> compiled;
     std::string digest, link_error;
+    uint32_t hull = 0, domain = 0;
     try {
         Writer key;
         key.word(uint32_t(request->index));
         for (auto n : options.threadgroup) key.word(n);
         key.word(options.partial_groups);
         key.word(options.wave_size);
+        key.word(options.compute_width);
+        key.word(options.narrow_wave_size);
         key.word(options.advanced_texture_ops);
         if (options.samples > 1) key.word(options.samples);
+        if (options.ordered_attachments) key.word(0x10000); // no sample count
         for (auto n : options.threadgroup_memory) key.word(n);
+        if (options.pixel_samplers) key.word(options.pixel_samplers);
+        if (tess) {
+            key.word(0x50415443);
+            key.word(tess->type);
+            key.word(tess->points);
+            key.word(tess->index_type);
+        }
+        for (const auto& a : options.fetched) for (auto n : {a.location, a.format, a.slot, a.offset, a.stride, a.step, a.rate}) key.word(n);
         if (options.vertex_outputs) key.varyings(*options.vertex_outputs);
         digest = hex(sha256({bitcode, key.bytes, constant_bytes, translator_identity()}));
-        const auto path = shader_cache_directory() / L"air" / digest.substr(0, 2) / (digest + ".bin");
-        compiled = load(path);
+        compiled = air_index().find(digest);
+        static const bool trace = std::getenv("IPA_TRACE_AIR") != nullptr;
+        if (trace) {
+            std::fprintf(stderr, "[air] function=%.160s index=%u group=%u,%u,%u cache=%s key=%.16s constants=%zu fd=%d\n",
+                         function.name.c_str(), uint32_t(request->index), options.threadgroup[0], options.threadgroup[1],
+                         options.threadgroup[2], compiled ? "hit" : "miss", digest.c_str(), constants ? constants->size() : 0, library->source_fd);
+        }
         if (!compiled) {
             compiled = compile(library->stitched.empty() ? air::parse_module(bitcode) : library->stitched.at(size_t(request->index)),
                                options, constants);
-            store(path, *compiled);
+            auto encoded = encode(*compiled);
+            air_index().remember(digest, encoded.bytes, false);
+            store(shader_cache_directory() / L"air" / digest.substr(0, 2) / (digest + ".bin"), encoded);
         }
+        if (tess) {
+            auto [vs, hs] = compile_patch_stages(*tess);
+            if (vs.size() + hs.size() > UINT32_MAX || compiled->dxil.empty() || !compiled->bindings.empty())
+                throw std::runtime_error("invalid AIR patch stages or unsupported domain resources");
+            // The domain cache is independent of partition, winding and
+            // factor layout. The PSO identity covers all three programs.
+            digest = hex(sha256({vs, hs, compiled->dxil}));
+            hull = uint32_t(vs.size());
+            domain = hull + uint32_t(hs.size());
+            vs.reserve(domain + compiled->dxil.size());
+            vs.insert(vs.end(), hs.begin(), hs.end());
+            vs.insert(vs.end(), compiled->dxil.begin(), compiled->dxil.end());
+            compiled->dxil = std::move(vs);
+        }
+        if (trace) std::fprintf(stderr, "[air-result] key=%.16s dxil=%zu bindings=%zu executable=%d\n",
+                                digest.c_str(), compiled->dxil.size(), compiled->bindings.size(),
+                                int(compiled->unexecutable.empty()));
     } catch (const air::LinkError& e) {
         link_error = e.what();
+        static const bool trace = std::getenv("IPA_TRACE_AIR") != nullptr;
+        if (trace) std::fprintf(stderr, "[air-error] function=%.160s %s\n", function.name.c_str(), link_error.c_str());
     } catch (const std::exception& e) {
+        // IPA_DUMP_AIR=folder: keeps the bitcode of a function that does not
+        // translate (of a stitched library, the bytes that identify it).
+        if (const char* folder = std::getenv("IPA_DUMP_AIR")) {
+            std::ofstream out(fs::path(folder) / (digest.substr(0, 16) + ".air"), std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bitcode.data()), std::streamsize(bitcode.size()));
+        }
         metal_lock.lock();
         throw std::runtime_error("precompiled function " + function.name + ": " + e.what());
     }
@@ -517,13 +825,20 @@ uint64_t translate_metal_function(MetalGraphics& gpu, GuestMemory& mem, uint64_t
     if (function.type == 2) {
         linkage.window_depth = compiled->window_depth;
         linkage.flat_inputs = compiled->flat_inputs;
+        linkage.ordered_dxil = std::move(compiled->ordered_dxil);
+        linkage.ordered_slots = compiled->ordered_slots;
+        linkage.ordered_late = compiled->ordered_late;
     }
     if (function.type == 1) {
         Writer w;
         w.varyings(compiled->outputs);
         const auto identity = sha256({w.bytes});
         std::memcpy(&request->linkage, identity.data(), sizeof request->linkage);
+        linkage.hull_offset = hull;
+        linkage.domain_offset = domain;
         linkage.base_ids = compiled->base_ids;
+        // Patch inputs still go through new_pipeline's slot/step validation.
+        if (!tess) for (const auto& a : options.fetched) linkage.fetched |= 1u << a.location;
         linkage.viewport_flips = compiled->viewport_flips;
         linkage.clip_distances = compiled->clip_distances;
         linkage.outputs = std::make_shared<const std::vector<air::Varying>>(std::move(compiled->outputs));
@@ -531,6 +846,6 @@ uint64_t translate_metal_function(MetalGraphics& gpu, GuestMemory& mem, uint64_t
     if (!mem.store(address, *request)) throw std::invalid_argument("Metal translation result");
     constexpr const char* stages[] = {"", "vs_6_", "ps_6_", "cs_6_"};
     return gpu.new_function(function.name, stages[function.type] + std::to_string(compiled->shader_minor), {}, std::move(digest), std::move(compiled->dxil),
-                            std::move(compiled->bindings), std::move(linkage));
+                            std::move(compiled->bindings), std::move(linkage), std::move(compiled->unexecutable));
 }
 } // namespace ipa

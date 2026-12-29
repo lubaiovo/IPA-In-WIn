@@ -27,17 +27,23 @@ typedef void (^IPAFrontendReply)(uint32_t status, const void *data, size_t lengt
 typedef void *(*IPAServiceCreate)(void);
 typedef void (*IPAServiceBuild)(void *, int, uint32_t, const void *, size_t, IPAFrontendReply);
 
+// 21D61 MTLCompileOptionsInternal 0x187aa2098 (NSString getter).
+@interface MTLCompileOptions (IPACompilerArguments)
+- (NSString *)additionalCompilerArguments;
+@end
+
 // The option string, in MTLLibraryBuilder's order (0x187aa8e18..0x187aa9378):
-// -D macros, math mode, threadgroup limit, -Os, -std, the driver mode and the
-// working directory. Options this code cannot express stop the process.
+// -D macros, math mode, threadgroup limit, invariance, -Os, -std, driver mode, extra
+// arguments and working directory. Options this code cannot express stop the process.
+// (-fimplicit-invariant-position, a workaround of the device object, is off in 21D61:
+// 0x1879ddc40 clears it and nothing sets it.)
 // The guest system is 21D61 (iOS 17.3), newer than every property used here.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
-static NSString *compilerOptions(MTLCompileOptions *options) {
+static NSString *compilerOptions(MTLCompileOptions *options, NSString *extra) {
     if (options.libraryType != MTLLibraryTypeExecutable) unsupported(@"MTLCompileOptions libraryType");
     if (options.libraries.count) unsupported(@"MTLCompileOptions libraries");
     if (options.installName) unsupported(@"MTLCompileOptions installName");
-    if (options.preserveInvariance) unsupported(@"MTLCompileOptions preserveInvariance");
     if (options.allowReferencingUndefinedSymbols)
         unsupported(@"MTLCompileOptions allowReferencingUndefinedSymbols");
     NSMutableString *line = [NSMutableString string];
@@ -51,16 +57,41 @@ static NSString *compilerOptions(MTLCompileOptions *options) {
     [line appendString:options.fastMathEnabled ? @"-ffast-math " : @"-fno-fast-math "];
     if (options.maxTotalThreadsPerThreadgroup)
         [line appendFormat:@"-fmax-total-threads-per-threadgroup=%lu ", (unsigned long)options.maxTotalThreadsPerThreadgroup];
+    if (options.preserveInvariance) [line appendString:@"-fpreserve-invariance "];
     if (options.optimizationLevel == MTLLibraryOptimizationLevelSize) [line appendString:@"-Os "];
     const unsigned version = (unsigned)options.languageVersion, major = version >> 16, minor = version & 0xffff;
     [line appendFormat:major > 2 ? @"-std=metal%u.%u " : @"-std=ios-metal%u.%u ", major, minor];
     [line appendString:@"--driver-mode=metal -x metal "];
+    // MTLLibraryBuilder 0x187aa89b8..89dc and 0x187aa92ac..92ec
+    // copies the UTF-8 string followed by one space. The device's compiler
+    // parses its own quoting and resolves paths in the guest filesystem.
+    if (extra) [line appendFormat:@"%@ ", extra];
     NSString *directory = NSBundle.mainBundle.resourcePath;
     if (!directory) unsupported(@"main bundle resource path for -working-directory");
     [line appendFormat:@"-working-directory \"%@\" ", directory];
     return line;
 }
 #pragma clang diagnostic pop
+
+// The last option MTLLibraryBuilder adds (0x187aa931c..0x187aa9378): a folder for
+// clang modules, com.apple.metalfe in the App's folder of Library/Caches
+// (getCacheMainFolder 0x1879d8884, which creates it). It turns modules on, and then
+// the compiler loads metal_stdlib from the modules built into the system
+// (GPUCompiler.framework, prebuilt_implicit_modules) instead of parsing all of its
+// headers for every library: 0.27 s instead of 2.7 s each.
+static NSString *moduleCacheOption(void) {
+    static NSString *option;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *folder = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).lastObject;
+        NSString *name = NSBundle.mainBundle.bundleIdentifier;
+        if (name) folder = [folder stringByAppendingPathComponent:name];
+        folder = [folder stringByAppendingPathComponent:@"com.apple.metalfe"];
+        const BOOL made = folder && [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+        option = made ? [NSString stringWithFormat:@"-fmodules-cache-path=\"%@\" ", folder] : @"";
+    });
+    return option;
+}
 
 static NSData *requestBytes(NSString *source, NSString *options) {
     NSData *text = [source dataUsingEncoding:NSUTF8StringEncoding], *flags = [options dataUsingEncoding:NSUTF8StringEncoding];
@@ -86,10 +117,9 @@ static void putTag(NSMutableData *d, const char tag[4], const void *data, uint16
 
 // Reply: a 0x68-byte header of (offset, size) pairs; at 0x10 the function
 // table, at 0x28 the AIR modules. Table: two version pairs, a u32 count, then
-// per function u32 type (0 vertex, 1 fragment, 2 kernel), u32 0, u64, u64
-// offset of the module in the AIR section, u32 0xfc and the NUL-terminated
-// name. Each module is a u32 length and a bitcode-wrapped AIR module.
-// One function of a metallib: NAME, TYPE (MTLFunctionType - 1), HASH (SHA-256
+// per function seven u32 fields and the NUL-terminated name. Each module
+// is a u32 length and a bitcode-wrapped AIR module.
+// One function of a metallib: NAME, TYPE (archive encoding), HASH (SHA-256
 // of the module), MDSZ, OFFT (module offset in the code section) and ENDT.
 static void appendFunction(NSMutableData *entries, NSMutableData *modules, const char *name, size_t nameLength,
                            uint8_t stage, const uint8_t *module, uint32_t size) {
@@ -110,9 +140,25 @@ static void appendFunction(NSMutableData *entries, NSMutableData *modules, const
 }
 static NSData *metallib(NSData *entries, NSData *modules, uint32_t count);
 
-static NSData *metallibFromReply(const uint8_t *reply, size_t length) {
+static NSData *metallibFromReply(const uint8_t *reply, size_t length, BOOL *patch) {
+    // 21D61 Metal processFunctions (0x187aa6ba4, table 0x187b24ec0):
+    // reply 0..6 => MTLFunctionType 1,2,3,5,6,7,8. Archive TYPE has
+    // separate codes for visible (4) and extern (5), see 0x1879b4568.
+    static const uint8_t archiveType[] = {0, 1, 2, 4, 6, 7, 8};
     uint32_t table[4];
     if (length < 0x68) unsupported(@"reply header");
+    // SerializedLibraryInfo (0x187aba830, 0x18799d6dc) passes the string
+    // array at +0x50 to MTLCachedLibraryData::importedLibraries. Don't
+    // silently lose dependencies while writing a standalone archive.
+    uint32_t imports, importsSize, importsCount;
+    memcpy(&imports, reply + 0x50, 4);
+    memcpy(&importsSize, reply + 0x54, 4);
+    if (importsSize) {
+        if (imports > length || importsSize > length - imports || importsSize < 4)
+            unsupported(@"reply import range");
+        memcpy(&importsCount, reply + imports, 4);
+        if (importsCount) unsupported(@"reply with imported libraries");
+    }
     memcpy(&table[0], reply + 0x10, 8);
     memcpy(&table[2], reply + 0x28, 8);
     const uint32_t infoAt = table[0], infoSize = table[1], codeAt = table[2], codeSize = table[3];
@@ -124,33 +170,57 @@ static NSData *metallibFromReply(const uint8_t *reply, size_t length) {
     NSMutableData *entries = [NSMutableData data], *modules = [NSMutableData data];
     size_t at = 12;
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t type, zero, marker;
-        uint64_t offset;
+        uint32_t type, offset, flags, marker;
         if (at + 28 > infoSize) unsupported(@"reply function table");
         memcpy(&type, info + at, 4);
-        memcpy(&zero, info + at + 4, 4);
-        memcpy(&offset, info + at + 16, 8);
+        // +4 is the source line and +8/+12 are metadata offsets.
+        memcpy(&offset, info + at + 16, 4);
+        memcpy(&flags, info + at + 20, 4);
         memcpy(&marker, info + at + 24, 4);
         const char *name = (const char *)info + at + 28;
         const size_t nameLength = strnlen(name, infoSize - at - 28);
         if (at + 28 + nameLength >= infoSize) unsupported(@"reply function name");
-        if (type > 2 || zero || marker != 0xfc)
-            unsupported([NSString stringWithFormat:@"function %s: type %u, fields %u %#x", name, type, zero, marker]);
+        // The low two bits of the last word are MTLPatchType (21D61
+        // compiler reply: ordinary 0xfc, triangle with three points 0xd).
+        // Don't strip the marker while reconstructing an ordinary metallib.
+        if (!type && !flags && ((marker & 3) == MTLPatchTypeTriangle || (marker & 3) == MTLPatchTypeQuad)) {
+            *patch = YES;
+            return nil;
+        }
+        // 21D61 sets 0x21 on a vertex function returning a render target
+        // array index (a viewport index alone leaves flags zero). The AIR
+        // module carries the output itself; air_to_dxil emits the semantic.
+        const BOOL layered = type == 0 && flags == 0x21;
+        if (type >= sizeof archiveType || (flags && !layered) || marker != 0xfc || nameLength >= UINT16_MAX)
+            unsupported([NSString stringWithFormat:@"function %s: type %u, flags %u %#x", name, type, flags, marker]);
         at += 28 + nameLength + 1;
         uint32_t size, wrapper;
         if (offset > codeSize || codeSize - offset < 8) unsupported(@"reply module offset");
         memcpy(&size, code + offset, 4);
         memcpy(&wrapper, code + offset + 4, 4);
         if (size > codeSize - offset - 4 || wrapper != 0x0b17c0de) unsupported(@"reply module");
-        appendFunction(entries, modules, name, nameLength, (uint8_t)type, code + offset + 4, size);
+        appendFunction(entries, modules, name, nameLength, archiveType[type], code + offset + 4, size);
     }
     return metallib(entries, modules, count);
+}
+
+// The reply to a request of type 5 (or 13 to 15) holds a whole metallib in the
+// place of the AIR modules (0x187aa709c..0x187aa71dc).
+static NSData *metallibInReply(const uint8_t *reply, size_t length) {
+    uint32_t at, size;
+    if (length < 0x68) unsupported(@"reply header");
+    memcpy(&at, reply + 0x28, 4);
+    memcpy(&size, reply + 0x2c, 4);
+    if (at > length || size > length - at || size < 88 || memcmp(reply + at, "MTLB", 4)) unsupported(@"reply without a metallib");
+    return [NSData dataWithBytes:reply + at length:size];
 }
 
 // MTLB header: file size, then (offset, size) of the function list, public
 // and private metadata (none) and the AIR modules.
 static NSData *metallib(NSData *entries, NSData *modules, uint32_t count) {
-    const uint64_t list = 88, code_ = list + 4 + entries.length;
+    // The header extension after the function list has its own ENDT,
+    // even when there is no ILST (21D61 Metal 0x1879ba698).
+    const uint64_t list = 88, code_ = list + 4 + entries.length + 4;
     NSMutableData *library = [NSMutableData dataWithBytes:"MTLB" length:4];
     [library increaseLengthBy:12];
     put64(library, code_ + modules.length);
@@ -160,6 +230,7 @@ static NSData *metallib(NSData *entries, NSData *modules, uint32_t count) {
     put64(library, code_); put64(library, modules.length);
     put32(library, count);
     [library appendData:entries];
+    [library appendBytes:"ENDT" length:4];
     [library appendData:modules];
     return library;
 }
@@ -252,8 +323,26 @@ static NSString *hexDigest(NSData *data) {
     return text;
 }
 
-// Returns a metallib for the source, or nil with a compile error.
-NSData *ipa_metal_frontend_library(NSString *source, MTLCompileOptions *options, NSError **error) {
+// Whether every extra compiler argument only defines or undefines a macro or
+// silences warnings. 21D61 CoreImage always sets such ones for the kernels it
+// compiles from source (0x19843973c..0x198439744: "-w
+// -D__CIKERNEL_METAL_VERSION__=300 -D_BUILDING_CORE_IMAGE_LIB_
+// -D__BUILDING_RUNTIME_COMPILE_HEADER__"). A word of any other kind, a
+// detached "-D NAME" or a quoted space included, says no.
+static BOOL argumentsNameNoFiles(NSString *extra) {
+    for (NSString *word in [extra componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+        if (!word.length || [word isEqualToString:@"-w"]) continue;
+        if (word.length < 3 || !([word hasPrefix:@"-D"] || [word hasPrefix:@"-U"])) return NO;
+    }
+    return YES;
+}
+
+// One request to the compiler: type 3 is source, 5 Core Image kernels (the
+// MTLLibraryRequestData of 0x187aa8058 and 0x187aaac24). 21D61 keys its library
+// cache with the SHA-256 of the whole request (0x187aa93c0..0x187aa93e8, looked
+// up at 0x187aa72f4); so does the file here, if the request is complete.
+// `identity` is the request without what changes no result.
+static NSData *compiledLibrary(uint32_t type, NSData *identity, NSData *request, BOOL complete, BOOL *patch, NSError **error) {
     static void *service;
     static IPAServiceBuild build;
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
@@ -265,14 +354,12 @@ NSData *ipa_metal_frontend_library(NSString *source, MTLCompileOptions *options,
         if (!create || !build) unsupported(@"MTLCompiler.framework MTLCodeGenService entry points");
         service = create();
     });
-    NSData *request = requestBytes(source, compilerOptions(options));
-    // The compiled library depends only on the request and on how this file
-    // writes the metallib, which kFormat names: change it with that code.
-    static const char kFormat[] = "IPAMetalFrontend 1";
-    NSMutableData *key = [NSMutableData dataWithBytes:kFormat length:sizeof kFormat];
-    [key appendData:request];
+    static const char kSource[] = "IPAMetalFrontend 2", kFilters[] = "IPAMetalFrontend filters 1";
+    NSMutableData *key = type == 3 ? [NSMutableData dataWithBytes:kSource length:sizeof kSource]
+                                   : [NSMutableData dataWithBytes:kFilters length:sizeof kFilters];
+    [key appendData:identity];
     NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-    NSURL *file = [[caches URLByAppendingPathComponent:@"IPAMetalFrontend" isDirectory:YES]
+    NSURL *file = !complete ? nil : [[caches URLByAppendingPathComponent:@"IPAMetalFrontend" isDirectory:YES]
                    URLByAppendingPathComponent:[hexDigest(key) stringByAppendingString:@".metallib"]];
     NSData *cached = file ? [NSData dataWithContentsOfURL:file] : nil;
     if (cached) return cached;
@@ -280,13 +367,14 @@ NSData *ipa_metal_frontend_library(NSString *source, MTLCompileOptions *options,
     __block NSString *log = nil;
     __block uint32_t result = UINT32_MAX;
     os_unfair_lock_lock(&lock);
-    build(service, -1, 3, request.bytes, request.length, ^(uint32_t status, const void *data, size_t length, const char *text) {
+    build(service, -1, type, request.bytes, request.length, ^(uint32_t status, const void *data, size_t length, const char *text) {
         result = status;
         if (text) log = @(text);
-        if (!status) library = metallibFromReply(data, length);
+        if (!status) library = type == 3 ? metallibFromReply(data, length, patch) : metallibInReply(data, length);
     });
     os_unfair_lock_unlock(&lock);
     if (result == UINT32_MAX) unsupported(@"MTLCodeGenServiceBuildRequest returned without a reply");
+    if (patch && *patch) return nil; // preserve the checked source for layout specialization
     if (!library) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
             userInfo:@{NSLocalizedDescriptionKey:log ?: [NSString stringWithFormat:@"Compilation failed (status %u)", result]}];
@@ -298,4 +386,69 @@ NSData *ipa_metal_frontend_library(NSString *source, MTLCompileOptions *options,
         [library writeToURL:file atomically:YES];
     }
     return library;
+}
+
+// Returns a metallib, or nil with either a patch declaration or a compile error.
+NSData *ipa_metal_frontend_library(NSString *source, MTLCompileOptions *options, BOOL *patch, NSError **error) {
+    *patch = NO;
+    NSString *extra = [options respondsToSelector:@selector(additionalCompilerArguments)]
+        ? [options.additionalCompilerArguments copy] : nil;
+    if (extra && ![extra isKindOfClass:NSString.class]) unsupported(@"MTLCompileOptions additionalCompilerArguments");
+    // Stricter than the device: with arguments that can name files (-I,
+    // -include, etc.) the result depends on bytes absent from the request.
+    // Those requests neither reuse nor populate the disk cache.
+    NSString *flags = compilerOptions(options, extra);
+    return compiledLibrary(3, requestBytes(source, flags), requestBytes(source, [flags stringByAppendingString:moduleCacheOption()]),
+                           argumentsNameNoFiles(extra), patch, error);
+}
+
+// 21D61 MTLImageFilterFunctionInfoSPI as MTLLibraryBuilder::newLibraryWithCIFilters
+// (0x187aaa2b4) reads it: a flag, and `count` connections of three numbers.
+struct IPAImageFilterFunction {
+    uint8_t flag;
+    uint64_t count;
+    const uint64_t (*connections)[3];
+};
+// The request of the same function, 0x187aaa898..0x187aaab9c: u32 function
+// count, offset of the functions, module count, offset of the modules, flags;
+// the names; per function u32 flag, module, connection count and the
+// connections; per module u32 offset and size; the modules, 8-byte aligned.
+NSData *ipa_metal_filter_library(NSArray<NSString *> *names, NSArray<NSData *> *modules,
+                                 const struct IPAImageFilterFunction *info, NSError **error) {
+    NSMutableData *text = [NSMutableData new], *functions = [NSMutableData new], *table = [NSMutableData new], *code = [NSMutableData new];
+    NSMutableArray<NSData *> *kept = [NSMutableArray new];
+    for (NSUInteger i = 0; i < names.count; ++i) {
+        const char *name = names[i].UTF8String;
+        [text appendBytes:name length:strlen(name) + 1];
+        // The device shares a module between functions of one library data.
+        NSUInteger module = [kept indexOfObject:modules[i]];
+        if (module == NSNotFound) {
+            module = kept.count;
+            [kept addObject:modules[i]];
+        }
+        put32(functions, info[i].flag);
+        put32(functions, (uint32_t)module);
+        put32(functions, (uint32_t)info[i].count);
+        for (uint64_t k = 0; k < info[i].count; ++k)
+            for (int n = 0; n < 3; ++n) put32(functions, (uint32_t)info[i].connections[k][n]);
+    }
+    text.length = (text.length + 7) & ~(NSUInteger)7;
+    const uint32_t functionsAt = 0x14 + (uint32_t)text.length;
+    const uint32_t tableAt = (functionsAt + (uint32_t)functions.length + 7) & ~7u;
+    const uint32_t codeAt = (tableAt + 8 * (uint32_t)kept.count + 7) & ~7u;
+    for (NSData *module in kept) {
+        put32(table, codeAt + (uint32_t)code.length);
+        put32(table, (uint32_t)module.length);
+        [code appendData:module];
+        code.length = (code.length + 7) & ~(NSUInteger)7;
+    }
+    const uint32_t header[5] = {(uint32_t)names.count, functionsAt, (uint32_t)kept.count, tableAt, 0};
+    NSMutableData *request = [NSMutableData dataWithBytes:header length:sizeof header];
+    [request appendData:text];
+    [request appendData:functions];
+    request.length = tableAt;
+    [request appendData:table];
+    request.length = codeAt;
+    [request appendData:code];
+    return compiledLibrary(5, request, request, YES, NULL, error);
 }

@@ -109,9 +109,13 @@ static int32_t start(NSMutableDictionary<NSNumber *, IPANameRequest *> *requests
     request->peer = peer;
     // Every command has a connection of its own here. The server does not read
     // bit 30 of a request, and aliases only fill the optional cname list.
-    const DNSServiceFlags ignored = kDNSServiceFlagsShareConnection | 0x40000000 | kDNSServiceFlagsReturnIntermediates;
+    // A LocalOnly question (what Network.framework asks without a network) needs
+    // ReturnIntermediates to be told at once that there is no such local name.
+    const uint32_t interface = (uint32_t)xpc_dictionary_get_uint64(parameters, "interface_index");
+    const DNSServiceFlags ignored = kDNSServiceFlagsShareConnection | 0x40000000 |
+        (interface == kDNSServiceInterfaceIndexLocalOnly ? 0 : kDNSServiceFlagsReturnIntermediates);
     const int32_t error = DNSServiceGetAddrInfo(&request->lookup, (DNSServiceFlags)xpc_dictionary_get_uint64(parameters, "flags") & ~ignored,
-        (uint32_t)xpc_dictionary_get_uint64(parameters, "interface_index"), (DNSServiceProtocol)xpc_dictionary_get_uint64(parameters, "protocols"),
+        interface, (DNSServiceProtocol)xpc_dictionary_get_uint64(parameters, "protocols"),
         host, found, (__bridge void *)request);
     if (error) return error;
     requests[@(identifier)] = request;

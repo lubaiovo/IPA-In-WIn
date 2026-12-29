@@ -75,6 +75,18 @@ int main(int argc, char **argv) {
         CHECK(number_is(CFDictionaryGetValue(refresh, CFSTR("displayMinRefreshIntervalMachTime")), external ? 399984 : 200044));
         CHECK(number_is(CFDictionaryGetValue(refresh, CFSTR("displayMaxRefreshIntervalMachTime")), external ? 999984 : 2400528));
         CFRelease(refresh);
+        CFTypeRef alignment = IORegistryEntryCreateCFProperty(service, CFSTR("DisplayPipePlaneBaseAlignment"), NULL, 0);
+        CHECK(alignment && CFGetTypeID(alignment) == CFDictionaryGetTypeID() && CFDictionaryGetCount(alignment) == 4);
+        CHECK(number_is(CFDictionaryGetValue(alignment, CFSTR("DefaultStride")), 0));
+        CHECK(number_is(CFDictionaryGetValue(alignment, CFSTR("LinearX_Alignment")), 64));
+        CHECK(number_is(CFDictionaryGetValue(alignment, CFSTR("LinearY_Alignment")), 1));
+        CHECK(number_is(CFDictionaryGetValue(alignment, CFSTR("PlaneBaseAlignmentLinear")), 64));
+        CFRelease(alignment);
+        CFTypeRef pitch = IORegistryEntryCreateCFProperty(service, CFSTR("DisplayPipeStrideRequirements"), NULL, 0);
+        CHECK(pitch && CFGetTypeID(pitch) == CFDictionaryGetTypeID() && CFDictionaryGetCount(pitch) == 2);
+        CHECK(number_is(CFDictionaryGetValue(pitch, CFSTR("StrideLinearHorizontal")), 64));
+        CHECK(number_is(CFDictionaryGetValue(pitch, CFSTR("StrideLinearVertical")), 1));
+        CFRelease(pitch);
 
         // The provider is the tree's node: its device_type says which pipe
         // this is, and its own "external" is what the driver went by.

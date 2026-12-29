@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
     CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
     CHECK(accept(fd, NULL, NULL) == -1 && errno == EAGAIN);
     int yes = 0; socklen_t length = sizeof yes;
-    CHECK(getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &yes, &length) == 0 && yes);
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &yes, &length) == -1 && errno == ENOPROTOOPT); // sogetoptlock has no such name
     length = sizeof address;
     CHECK(getsockname(fd, (struct sockaddr *)&address, &length) == 0 && address.sin_port);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -133,10 +133,22 @@ int main(int argc, char **argv) {
     CHECK(client >= 0 && connect(client, (struct sockaddr *)&address, length) == 0);
     int queue = kqueue(); CHECK(queue >= 0);
     struct kevent ev, result;
+    struct timespec timeout = {2, 0};
+    // xnu-10002.81.5 uipc_socket2.c soisconnected moves each child to
+    // so_comp and wakes the listener. The client's connect can finish
+    // before that notification. Synchronize at the listener, checking
+    // both edges while the first connection remains unaccepted.
+    int arrivals = kqueue(); CHECK(arrivals >= 0);
+    EV_SET(&ev, fd, EVFILT_READ, EV_ADD | EV_CLEAR, NOTE_LOWAT, 16, NULL);
+    CHECK(kevent(arrivals, &ev, 1, &result, 1, &timeout) == 1);
+    CHECK(result.ident == fd && result.filter == EVFILT_READ && !result.fflags && result.data == 1);
     int second = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(second >= 0 && connect(second, (struct sockaddr *)&address, length) == 0);
+    CHECK(kevent(arrivals, NULL, 0, &result, 1, &timeout) == 1);
+    CHECK(result.ident == fd && result.filter == EVFILT_READ && !result.fflags && result.data == 2);
+    CHECK(close(arrivals) == 0);
+    // filt_soread_common returns the queue length, ignoring NOTE_LOWAT.
     EV_SET(&ev, fd, EVFILT_READ, EV_ADD, NOTE_LOWAT, 16, NULL);
-    struct timespec timeout = {2, 0};
     CHECK(kevent(queue, &ev, 1, &result, 1, &timeout) == 1);
     CHECK(result.ident == fd && result.filter == EVFILT_READ && result.data == 2);
     int bytes_available = -1;
@@ -152,6 +164,8 @@ int main(int argc, char **argv) {
     // accept_nocancel drops the dequeued connection when falloc hits EMFILE.
     int denied = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(denied >= 0 && connect(denied, (struct sockaddr *)&address, sizeof address) == 0);
+    CHECK(kevent(queue, NULL, 0, &result, 1, &timeout) == 1);
+    CHECK(result.ident == fd && result.filter == EVFILT_READ && !result.fflags && result.data == 1);
     other = dup(fd);
     CHECK(other >= 0 && close(other) == 0);
     struct rlimit original;

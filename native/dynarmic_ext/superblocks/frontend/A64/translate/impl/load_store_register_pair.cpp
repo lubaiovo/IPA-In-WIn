@@ -37,7 +37,9 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
     const size_t datasize = 8 << scale;
     const u64 offset = imm7.SignExtend<u64>() << scale;
 
-    if (!postindex) {
+    // Keep the writeback value from a preceding access. Folding (base + n)
+    // + 0 into a second base + n would materialize the same address twice.
+    if (!postindex && offset != 0) {
         address = ir.Add(address, ir.Imm64(offset));
     }
 
@@ -46,6 +48,14 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
     case IR::MemOp::STORE: {
         const IR::U32U64 data1 = X(datasize, Rt);
         const IR::U32U64 data2 = X(datasize, Rt2);
+        // Match the width of the LDP below. A short function often reloads
+        // its frame while the stores are still in the host store buffer.
+        // Keep the two accesses for offsets that can straddle a page even
+        // with an aligned SP. Post-index uses the old SP for the access.
+        if (datasize == 64 && Rn == Reg::SP && (postindex || (offset & 15) == 0)) {
+            Mem(address, 16, IR::AccType::NORMAL, ir.Pack2x64To1x128(data1, data2));
+            break;
+        }
         Mem(address, dbytes, IR::AccType::NORMAL, data1);
         Mem(ir.Add(address, ir.Imm64(dbytes)), dbytes, IR::AccType::NORMAL, data2);
         break;
@@ -81,7 +91,7 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
     }
 
     if (wback) {
-        if (postindex) {
+        if (postindex && offset != 0) {
             address = ir.Add(address, ir.Imm64(offset));
         }
 
@@ -119,7 +129,9 @@ bool TranslatorVisitor::STP_LDP_fpsimd(Imm<2> opc, bool not_postindex, bool wbac
     const u64 offset = imm7.SignExtend<u64>() << scale;
     const size_t dbytes = datasize / 8;
 
-    if (!postindex) {
+    // Keep the writeback value from a preceding access. Folding (base + n)
+    // + 0 into a second base + n would materialize the same address twice.
+    if (!postindex && offset != 0) {
         address = ir.Add(address, ir.Imm64(offset));
     }
 
@@ -151,7 +163,7 @@ bool TranslatorVisitor::STP_LDP_fpsimd(Imm<2> opc, bool not_postindex, bool wbac
     }
 
     if (wback) {
-        if (postindex) {
+        if (postindex && offset != 0) {
             address = ir.Add(address, ir.Imm64(offset));
         }
 

@@ -7,6 +7,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <math.h>
+#include <pthread.h>
 #include "display_config.h"
 
 extern uint64_t ipa_bridge(uint64_t, uint64_t, uint64_t, uint64_t);
@@ -18,20 +19,31 @@ static double screenRefresh;
 CFTimeInterval ipa_frame_duration(CFTimeInterval requested) {
     return unlockFrameRate && screenRefresh > 0 ? fmin(requested, 1.0 / screenRefresh) : requested;
 }
+// The refresh that a display link of the main thread was last told of: the windows' own step belongs to it.
+static CFTimeInterval mainStep;
+CFTimeInterval ipa_main_step(void) { return mainStep; }
 static IMP createLink;
 static IMP createDisplayLink;
 
-@interface IPALinkState : NSObject
+@interface IPALinkState : NSObject {
+@public
+    // The timer takes its snapshot under the state lock. Keep the
+    // per-tick fields here, off QuartzCore's original link object.
+    __strong id _target;
+    SEL _action;
+    double _timestamp, _next;
+}
 @property(nonatomic, strong) id target;
 @property(nonatomic) SEL action;
 @property(nonatomic, strong) NSRunLoop *loop;
 @property(nonatomic, strong) NSMutableSet<NSString *> *modes;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) CADisplayLink *registeredLink;
-@property(nonatomic) double refresh, timestamp, next;
+@property(nonatomic) double refresh;
 @property(nonatomic) BOOL paused, invalidated;
 @end
 @implementation IPALinkState
+@synthesize target = _target, action = _action;
 @end
 
 @interface IPAVirtualDisplayLink : CADisplayLink
@@ -57,29 +69,41 @@ static IMP createDisplayLink;
     if (unlockFrameRate) requested = state.refresh;
     double stride = fmax(1, round(state.refresh / requested));
     double interval = stride / state.refresh;
+    __block BOOL catchUp = NO;
     double now = CACurrentMediaTime();
     double first = (floor(now / interval) + 1) * interval;
     NSTimer *timer = [NSTimer timerWithTimeInterval:interval repeats:YES block:^(NSTimer *fired) {
         id target;
         SEL action;
+        double time;
         @synchronized (state) {
             if (state.invalidated || state.timer != fired || state.paused) return;
             double now = CACurrentMediaTime();
-            double time = unlockFrameRate ? now : floor(now / interval) * interval;
-            if (time <= state.timestamp) return;
-            state.timestamp = time;
-            state.next = time + interval;
-            target = state.target;
-            action = state.action;
+            time = unlockFrameRate ? now : floor(now / interval) * interval;
+            if (time <= state->_timestamp) return;
+            state->_timestamp = time;
+            state->_next = time + interval;
+            target = state->_target;
+            action = state->_action;
         }
+        if (pthread_main_np()) mainStep = time;
         // CADisplayLink.h delivers a selector to its target. Objective-C
         // dispatch also resolves a proxy's actual receiver for the message.
         ((void (*)(id, SEL, CADisplayLink *))objc_msgSend)(target, action, self);
         // Like an adaptive refresh screen: a frame that took longer than one
         // refresh is followed at once, without waiting for the next tick.
-        if (unlockFrameRate) @synchronized (state) {
+        // At a fixed rate the same holds for a tick that passed during the call:
+        // CA::Display::DisplayLink gets its ticks as messages of a run loop port
+        // (_CADisplayTimer, 0x18942240c), and one that waits there comes next. A
+        // repeating NSTimer would skip it, and the picture after it as well.
+        double late = CACurrentMediaTime();
+        // After firing immediately, restore the original phase too. Otherwise
+        // the repeating timer keeps the lateness of that one call indefinitely.
+        const BOOL missed = !unlockFrameRate && floor(late / interval) * interval > time;
+        if (unlockFrameRate || missed || catchUp) @synchronized (state) {
+            catchUp = missed;
             if (state.timer == fired) fired.fireDate = [NSDate dateWithTimeIntervalSinceNow:
-                fmax(0, state.timestamp + interval - CACurrentMediaTime())];
+                fmax(0, state->_timestamp + interval - late)];
         }
     }];
     timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:fmax(0, first - now)];
@@ -121,8 +145,13 @@ static IMP createDisplayLink;
     @synchronized (s) {
         if (s.invalidated) return;
         s.invalidated = YES;
-        retiredTarget = s.target;
-        s.target = nil;
+        // 21D61 CA::Display::DisplayLinkItem::invalidate 0x1894db954 drops the
+        // target only while the link is attached to a run loop's display link;
+        // a link in no mode keeps it until the link itself is destroyed.
+        if (s.loop) {
+            retiredTarget = s.target;
+            s.target = nil;
+        }
         [s.timer invalidate];
         s.timer = nil;
         s.loop = nil;
@@ -133,8 +162,8 @@ static IMP createDisplayLink;
     // remains alive through it; its eventual deallocation can safely reenter.
     [super invalidate];
 }
-- (CFTimeInterval)timestamp { IPALinkState *s=self.ipaState; @synchronized (s) { return s.timestamp; } }
-- (CFTimeInterval)targetTimestamp { IPALinkState *s=self.ipaState; @synchronized (s) { return s.next; } }
+- (CFTimeInterval)timestamp { IPALinkState *s=self.ipaState; @synchronized (s) { return s ? s->_timestamp : 0; } }
+- (CFTimeInterval)targetTimestamp { IPALinkState *s=self.ipaState; @synchronized (s) { return s ? s->_next : 0; } }
 - (CFTimeInterval)duration { return 1.0 / self.ipaState.refresh; }
 - (BOOL)isPaused { IPALinkState *s=self.ipaState; @synchronized (s) { return s.paused; } }
 - (void)setPaused:(BOOL)paused {
@@ -157,34 +186,45 @@ static IMP createDisplayLink;
 
 static CADisplayLink *prepareLink(CADisplayLink *link, id target, SEL action) {
     if (!link) return nil;
-    // The public factory may call the display-specific factory internally.
-    if (object_getClass(link) == IPAVirtualDisplayLink.class) return link;
+    // The public factory calls the display-specific factory internally, so
+    // the link may already be prepared, without the caller's target.
+    if (object_getClass(link) == IPAVirtualDisplayLink.class) {
+        IPALinkState *state = objc_getAssociatedObject(link, &stateKey);
+        state.target = target;
+        state.action = action;
+        return link;
+    }
     if (object_getClass(link) != CADisplayLink.class ||
         class_getInstanceSize(IPAVirtualDisplayLink.class) != class_getInstanceSize(CADisplayLink.class)) {
         ipa_bridge(2, (uintptr_t)"CADisplayLink concrete class layout", 0, 0);
         return nil;
     }
-    IPADisplayConfig config = {};
-    ipa_bridge(1, (uintptr_t)&config, sizeof config, 0);
     IPALinkState *state = [IPALinkState new];
     state.target = target;
     state.action = action;
-    state.refresh = config.refresh_hz;
+    // The factory is installed after reading the panel configuration.
+    // Options::panel_display only swaps dimensions on rotation.
+    state.refresh = screenRefresh;
     state.modes = [NSMutableSet set];
     objc_setAssociatedObject(link, &stateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     object_setClass(link, IPAVirtualDisplayLink.class);
     return link;
 }
 
+// QuartzCore's own link retains its target until its run loop registration ends
+// (CA::Display::DisplayLinkItem::update_link 0x18948b8d0). That registration
+// is replaced here, so the original would never let go: a target that owns its
+// link, which is how most apps use one, would leak. It accepts no target
+// (0x1894c97d8) and never delivers a frame, so only the state above keeps it.
 static CADisplayLink *virtualLink(id cls, SEL cmd, id target, SEL action) {
-    return prepareLink(((id (*)(id, SEL, id, SEL))createLink)(cls, cmd, target, action), target, action);
+    return prepareLink(((id (*)(id, SEL, id, SEL))createLink)(cls, cmd, nil, action), target, action);
 }
 
 // 21D61 +[CADisplayLink displayLinkWithDisplay:target:selector:] at
 // 0x1894c95d8, Objective-C encoding @40@0:8@16@24:32. MTKView calls this
 // factory directly, so both entry points must attach the refresh source.
 static CADisplayLink *virtualDisplayLink(id cls, SEL cmd, id display, id target, SEL action) {
-    return prepareLink(((id (*)(id, SEL, id, id, SEL))createDisplayLink)(cls, cmd, display, target, action),
+    return prepareLink(((id (*)(id, SEL, id, id, SEL))createDisplayLink)(cls, cmd, display, nil, action),
                        target, action);
 }
 

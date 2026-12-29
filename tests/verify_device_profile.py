@@ -42,7 +42,7 @@ def verify_drawable(runner, cache, shim, scene_host, work):
         with subprocess.Popen([runner, scene_host, "--client-app", app, "--dyld-cache", cache,
                                "--dyld-start", "--launchd-service", "com.apple.frontboard.systemappservices",
                                "--shim", shim, "--display-settings", settings, "--device-state", work / "device",
-                               "--hidden-window", "--exec-timeout-ms", "30000", "--", "dev.ipaworkbench.native.nativedevicedrawable"],
+                               "--hidden-window", "--mute-audio", "--exec-timeout-ms", "30000", "--", "dev.ipaworkbench.native.nativedevicedrawable"],
                               stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "IPA_D3D12_WARP": "1"},
                               creationflags=subprocess.CREATE_NO_WINDOW) as process:
             @callback
@@ -87,6 +87,9 @@ def verify(runner, cache, shim, scene_host):
     plist.write_bytes(plistlib.dumps(info))
     profiles = [("iphone13", "iPhone16,2", "D84AP", "iPhone", 0, 390, 844, 3),
                 ("ipad", "iPad14,3", "J617AP", "iPad", 1, 834, 1194, 2)]
+    # The status bar, and the safe area from the top to the right, as on a phone with a notch, on its side, and an iPad.
+    edges = {("iphone13", "portrait"): (47, "47,0,34,0"), ("iphone13", "landscape"): (0, "0,47,21,47"),
+             ("ipad", "portrait"): (24, "24,0,20,0"), ("ipad", "landscape"): (24, "24,0,20,0")}
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         identities = set()
@@ -100,7 +103,7 @@ def verify(runner, cache, shim, scene_host):
                     "--client-app", sample, "--dyld-cache", cache,
                     "--dyld-start", "--launchd-service", "com.apple.frontboard.systemappservices",
                     "--shim", shim, "--display-settings", settings,
-                    "--device-state", work / "device", "--exec-timeout-ms", "30000", "--", info["CFBundleIdentifier"]],
+                    "--device-state", work / "device", "--mute-audio", "--exec-timeout-ms", "30000", "--", info["CFBundleIdentifier"]],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=65, env={**os.environ, "IPA_D3D12_WARP": "1"})
                 output = result.stdout.decode("utf-8", errors="replace")
                 log = build / "reports" / f"device-profile-{profile}-{orientation}.log"
@@ -112,8 +115,9 @@ def verify(runner, cache, shim, scene_host):
                     f"MG={machine}/{model} screen={w}x{h} pixels={short*scale}x{long*scale} scale={scale}",
                     f"layout window={w}x{h} root={w}x{h} idiom={idiom} horizontal={2 if idiom or not portrait else 1} "
                     f"vertical={2 if idiom or portrait else 1} orientation={1 if portrait else 3} key=1",
+                    "edges statusbar={0} scene={0} safe={1}".format(*edges[profile, orientation]),
                 ]
-                print(profile, orientation, *(line for line in output.splitlines() if line.startswith(("layout ", "hardware ", "profile "))), flush=True)
+                print(profile, orientation, *(line for line in output.splitlines() if line.startswith(("layout ", "edges ", "hardware ", "profile "))), flush=True)
                 if result.returncode or any(line not in output for line in expected):
                     raise AssertionError(f"{log}: exit {result.returncode}, expected {expected}")
 

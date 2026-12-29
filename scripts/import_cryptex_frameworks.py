@@ -1,191 +1,112 @@
-"""Import WebKit resources and standalone usr/lib dylibs from the 21D61 SystemOS APFS image."""
+"""从 21D61 的 SystemOS 镜像取出 WebKit 资源和 usr/lib 下的独立动态库，可以同时取出共享缓存。
+
+    python scripts/import_cryptex_frameworks.py SystemOS镜像.dmg BuildManifest.plist --zbitmap zbitmap.dll [--cache 缓存目录]
+
+输出到缓存目录：root/（文件）、cryptex-symlinks.tsv（符号链接）、cryptex-modes.tsv（权限和属主）。
+Windows 建符号链接要特别授权，所以链接只记在表里，由运行器还原给客体。已有的文件内容不同就停下。
+"""
+from __future__ import annotations
+
 import argparse
-import concurrent.futures
-import ctypes
-import hashlib
-from pathlib import Path, PureWindowsPath
+import contextlib
+import filecmp
 import plistlib
-import stat
 import shutil
-import struct
-import subprocess
-import tempfile
+import sys
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import apfs_reader  # noqa: E402
+from long_task import Task, patiently  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-FRAMEWORKS = [
-    Path("System/Library/PrivateFrameworks/WebCore.framework"),
-    Path("System/Library/PrivateFrameworks/WebKitLegacy.framework"),
-    Path("System/Library/Frameworks/WebKit.framework"),
-    Path("System/Library/Frameworks/JavaScriptCore.framework"),
-]
+FRAMEWORKS = tuple(PurePosixPath("System/Library") / name for name in (
+    "PrivateFrameworks/WebCore.framework", "PrivateFrameworks/WebKitLegacy.framework",
+    "Frameworks/WebKit.framework", "Frameworks/JavaScriptCore.framework"))
 CRYPTEX_PATH = "/private/preboot/Cryptexes/OS"
+SHARED_CACHE = "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e"
 
 
-def file_mode(text):
-    if len(text) != 10 or text[0] != "-":
-        raise ValueError(f"expected a regular APFS file: {text}")
-    mode = 0
-    for i, char in enumerate(text[1:]):
-        expected = "rwx"[i % 3]
-        if char == expected or (i % 3 == 2 and char in "st"):
-            mode |= 1 << (8 - i)
-        if i in (2, 5) and char in "sS":
-            mode |= stat.S_ISUID if i == 2 else stat.S_ISGID
-        elif i == 8 and char in "tT":
-            mode |= stat.S_ISVTX
-        elif char not in (expected, "-"):
-            raise ValueError(f"invalid APFS permissions: {text}")
-    return mode
+def is_library(name: str) -> bool:
+    path = PurePosixPath(name)
+    return path.parent == PurePosixPath("usr/lib") and path.suffix == ".dylib"
 
 
-def unpack_blocks(data, size, decompress):
-    # decmpfs ZBM resource fork. The initial little-endian offsets delimit
-    # one independently compressed stream per 64 KiB of uncompressed data.
-    count = (size + 65535) // 65536
-    offsets = struct.unpack_from(f"<{count+1}I", data)
-    if offsets[0] != 4*len(offsets) or offsets[-1] != len(data):
-        raise ValueError("invalid decmpfs resource fork offset table")
-    plain = bytearray()
-    for begin, end in zip(offsets, offsets[1:]):
-        if end <= begin: raise ValueError("invalid decmpfs block extent")
-        block = data[begin:end]
-        expected = min(65536, size-len(plain))
-        # A decmpfs ZBM resource fork stores incompressible chunks verbatim
-        # after a 0xff tag, including any shorter final chunk.
-        if block[0] == 0xff:
-            if len(block) != expected + 1:
-                raise ValueError("invalid raw ZBM chunk length")
-            plain.extend(block[1:])
-            continue
-        dst = ctypes.create_string_buffer(expected)
-        actual = ctypes.c_size_t()
-        if decompress(dst, expected, block, len(block), ctypes.byref(actual)) or actual.value != expected:
-            raise ValueError("incomplete ZBM block")
-        plain.extend(dst.raw)
-    return plain
+def is_resource(name: str) -> bool:
+    return any(PurePosixPath(name).is_relative_to(base) for base in FRAMEWORKS)
 
 
-def import_frameworks(image, manifest_path, cache, sevenzip, library):
-    manifest = plistlib.loads(manifest_path.read_bytes())
-    if manifest["ProductBuildVersion"] != "21D61" or "iPhone16,2" not in manifest["SupportedProductTypes"]:
-        raise ValueError("expected iPhone16,2 build 21D61")
-    if not (cache/"dyld_shared_cache_arm64e").is_file():
-        raise ValueError("select the local 21D61 cache directory")
-    expected = {b["Manifest"]["Cryptex1,SystemOS"]["Digest"] for b in manifest["BuildIdentities"]
-                if "Cryptex1,SystemOS" in b["Manifest"]}
-    with image.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha384").digest()
-    if digest not in expected: raise ValueError("SystemOS SHA-384 differs from BuildManifest")
-    print("Verified SystemOS SHA-384", digest.hex(), flush=True)
-    decompress = ctypes.CDLL(str(library.resolve())).zbm_decompress
-    decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
-                           ctypes.POINTER(ctypes.c_size_t)]
-    decompress.restype = ctypes.c_int
-    def archive(*args):
-        return subprocess.run([str(sevenzip), *args], capture_output=True, check=True, timeout=60,
-                              creationflags=subprocess.CREATE_NO_WINDOW).stdout
-    listing = archive("l", "-tAPFS", "-slt", "-sccUTF-8", image).decode("utf8").splitlines()
-    records = []
-    libraries = []
-    links = {}
-    for item in "\n".join(listing).split("\n\n"):
-        fields = dict(line.split(" = ", 1) for line in item.splitlines() if " = " in line)
-        member = PureWindowsPath(fields.get("Path", ""))
-        if member.is_absolute() or member.drive or ".." in member.parts: continue
-        if member.parent == PureWindowsPath("usr/lib") and member.suffix == ".dylib":
-            target = fields.get("Symbolic Link")
-            if target:
-                if target in (".", "..") or any(c in target for c in "/\\:\t\r\n") or PureWindowsPath(target).suffix != ".dylib":
-                    raise ValueError(f"unexpected system library symlink {member} -> {target}")
-                links[member.name] = target
-            elif fields.get("Mode", "").startswith("-"):
-                libraries.append((Path(member), fields))
-            else:
-                raise ValueError(f"unexpected system library entry {member}")
-            continue
-        if not any(member.is_relative_to(base) for base in FRAMEWORKS): continue
-        if fields.get("Symbolic Link"): raise ValueError(f"unexpected resource symlink {member}")
-        if fields.get("Mode", "").startswith("-"): records.append((Path(member), fields))
-
-    library_names = {member.name for member, _ in libraries}
-    for alias in links:
-        name = alias
-        seen = set()
-        while name in links and name not in seen:
-            seen.add(name)
-            name = links[name]
-        if name not in library_names:
-            raise ValueError(f"system library symlink {alias} has no regular target")
-
-    mount = cache/"root"/CRYPTEX_PATH.lstrip("/")
-    mount.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=cache, prefix="import-cryptex-") as scratch:
-        stage = Path(scratch)
-        def extract(record):
-            member, fields = record
-            method = fields.get("Method")
-            size = int(fields["Size"])
-            if method == "ZBM-rsrc":
-                data = archive("x", "-so", "-sns", "-tAPFS", image, str(member)+":com.apple.ResourceFork")
-                data = unpack_blocks(data, size, decompress)
-            elif method in ("", "COPY-attr"):
-                data = archive("x", "-so", "-tAPFS", image, member)
-            else: raise ValueError(f"unsupported APFS compression {method} in {member}")
-            if len(data) != size: raise ValueError(f"incomplete resource {member}")
-            out = stage/member
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(data)
-        # Windows does not require host symlink privileges to preserve the
-        # guest's readlink/lstat semantics. Publish the aliases after the files.
-        with concurrent.futures.ThreadPoolExecutor(4) as pool:
-            list(pool.map(extract, libraries))
-        symlinks = stage/"cryptex-symlinks.tsv"
-        with symlinks.open("w", encoding="utf-8", newline="\n") as stream:
-            for name, target in sorted(links.items()):
-                stream.write(f"{CRYPTEX_PATH}/usr/lib/{name}\t{target}\n")
-        outputs = [(stage/member, mount/member) for member, _ in libraries]
-        outputs.append((symlinks, cache/symlinks.name))
-        for source, dest in outputs:
-            if dest.exists() and dest.read_bytes() != source.read_bytes():
-                raise ValueError(f"existing system library import differs: {dest}")
-        for source, dest in outputs:
-            if not dest.exists():
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                source.rename(dest)
-        print(f"Imported {len(libraries)} Cryptex libraries and {len(links)} symlinks", flush=True)
-        with concurrent.futures.ThreadPoolExecutor(4) as pool:
-            list(pool.map(extract, records))
-        for fw in FRAMEWORKS:
-            source, dest = stage/fw, mount/fw
-            info = plistlib.loads((source/"Info.plist").read_bytes())
-            if info.get("CFBundleIdentifier") != "com.apple."+fw.stem:
-                raise ValueError(f"unexpected bundle identity in {fw}")
-            if dest.exists():
-                for file in source.rglob("*"):
-                    if file.is_file() and (dest/file.relative_to(source)).read_bytes() != file.read_bytes():
-                        raise ValueError(f"existing resource differs: {dest/file.relative_to(source)}")
-            else:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                source.rename(dest)
-            print(info["CFBundleIdentifier"], info["CFBundleVersion"], flush=True)
-        # Publish only after verifying the extracted file bytes against the import.
-        permissions = stage/"cryptex-modes.tsv"
-        with permissions.open("w", encoding="utf-8", newline="\n") as stream:
-            for member, fields in sorted(records + libraries, key=lambda entry: entry[0]):
-                path = f"{CRYPTEX_PATH}/{member.as_posix()}"
-                if any(c in path for c in "\t\r\n"):
-                    raise ValueError(f"invalid metadata path {path!r}")
-                mode = file_mode(fields["Mode"])
-                stream.write(f"{mode:o}\t{int(fields['User ID'])}\t{int(fields['Group ID'])}\t{path}\n")
-        permissions.replace(cache/permissions.name)
+def import_frameworks(image: Path, cache: Path, sevenzip: Path, library: Path, task: Task, shared_cache: bool = False) -> None:
+    stage, mount = cache / "import-cryptex", cache / "root" / CRYPTEX_PATH.lstrip("/")
+    links: dict[str, str] = {}
+    files: dict[str, object] = {}
+    select = lambda name: is_library(name) or is_resource(name) or shared_cache and name.startswith(SHARED_CACHE)
+    stage.mkdir()
+    try:
+        with contextlib.closing(apfs_reader.entries(image, sevenzip, library, select, task)) as entries:
+            for info, body in entries:
+                path = PurePosixPath(info.name)
+                if path.is_absolute() or ".." in path.parts or any(c in info.name for c in ":\t\r\n"):
+                    raise ValueError(f"镜像里有不能写出的路径 {info.name!r}")
+                if info.isdir():
+                    continue
+                if info.issym():
+                    if not is_library(info.name) or "/" in info.linkname or not info.linkname.endswith(".dylib"):
+                        raise ValueError(f"没有预料到的符号链接 {info.name} -> {info.linkname}")
+                    links[path.name] = info.linkname
+                    continue
+                target = cache / path.name if info.name.startswith(SHARED_CACHE) else stage / info.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if info.islnk():
+                    shutil.copyfile(stage / info.linkname, target)
+                else:
+                    with target.open("xb") as sink:
+                        shutil.copyfileobj(body, sink, 1 << 22)
+                if target.is_relative_to(stage):
+                    files[info.name] = info
+        libraries = {PurePosixPath(name).name for name in files if is_library(name)}
+        for alias in links:
+            name, seen = alias, set()
+            while name in links and name not in seen:
+                seen.add(name)
+                name = links[name]
+            if name not in libraries:
+                raise ValueError(f"系统库链接 {alias} 没有指向实际文件")
+        for framework in FRAMEWORKS:
+            identifier = plistlib.loads((stage / framework / "Info.plist").read_bytes()).get("CFBundleIdentifier")
+            if identifier != "com.apple." + framework.stem:
+                raise ValueError(f"{framework} 的标识是 {identifier}")
+        tables = {
+            "cryptex-symlinks.tsv": "".join(f"{CRYPTEX_PATH}/usr/lib/{name}\t{links[name]}\n" for name in sorted(links)),
+            "cryptex-modes.tsv": "".join(f"{files[name].mode:o}\t{files[name].uid}\t{files[name].gid}\t{CRYPTEX_PATH}/{name}\n"
+                                         for name in sorted(files, key=PureWindowsPath)),
+        }
+        for name, text in tables.items():
+            (stage / name).write_text(text, encoding="utf8", newline="\n")
+        moves = [(stage / name, mount / name) for name in files] + [(stage / name, cache / name) for name in tables]
+        for source, target in moves:
+            if target.exists() and target.name != "cryptex-modes.tsv" and not filecmp.cmp(source, target, shallow=False):
+                raise ValueError(f"已有的文件内容不同：{target}")
+        for source, target in moves:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            patiently(source.replace, target)
+    finally:
+        patiently(shutil.rmtree, stage)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=Path, help="Cryptex1,SystemOS DMG extracted from the original IPSW")
-    parser.add_argument("manifest", type=Path, help="BuildManifest.plist from the same IPSW")
-    parser.add_argument("--zbitmap", type=Path, required=True, help="libzbitmap DLL exporting zbm_decompress")
+    sys.stdout.reconfigure(encoding="utf8", line_buffering=True)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("image", type=Path, help="固件里的 Cryptex1,SystemOS 镜像")
+    parser.add_argument("manifest", type=Path, help="同一固件的 BuildManifest.plist")
+    parser.add_argument("--zbitmap", type=Path, required=True, help="导出 zbm_decompress 的 libzbitmap 动态库")
     parser.add_argument("--sevenzip", type=Path, default=Path("C:/Program Files/7-Zip/7z.exe"))
-    parser.add_argument("--cache", type=Path, default=ROOT/".build/dyld-cache/iPhone16,2-21D61")
+    parser.add_argument("--cache", type=Path, default=ROOT / ".build/dyld-cache/iPhone16,2-21D61")
     args = parser.parse_args()
-    import_frameworks(args.image, args.manifest, args.cache, args.sevenzip, args.zbitmap)
+    if not (args.cache / "dyld_shared_cache_arm64e").is_file():
+        parser.error(f"这里没有共享缓存：{args.cache}")
+    job = Task(2)
+    apfs_reader.check_image(args.image, args.manifest, "Cryptex1,SystemOS", job)
+    job.step("libraries", "取出系统库")
+    import_frameworks(args.image, args.cache, args.sevenzip, args.zbitmap, job)
+    print("\n完成")

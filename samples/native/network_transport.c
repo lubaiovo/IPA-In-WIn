@@ -90,7 +90,11 @@ int main(int argc, char** argv) {
     CHECK((fcntl(fd,F_GETFL,0)&(O_NONBLOCK|O_ASYNC))==(O_NONBLOCK|O_ASYNC));
     CHECK(fcntl(fd,F_SETFL,0)==0 && !(fcntl(fd,F_GETFL,0)&O_ASYNC));
     if (!strcmp(argv[4], "offline")) {
-        CHECK(connect(fd, address, length) == -1 && errno == EADDRNOTAVAIL);
+        // Nobody listens on the device itself, and there is no way to any other one.
+        CHECK(connect(fd, address, length) == -1 && errno == ECONNREFUSED);
+        CHECK(close(fd) == 0 && (fd = socket(AF_INET, SOCK_STREAM, 0)) >= 0);
+        struct sockaddr_in far = {.sin_len = sizeof far, .sin_family = AF_INET, .sin_port = htons(80), .sin_addr.s_addr = htonl(0xc0000201)};
+        CHECK(connect(fd, (struct sockaddr *)&far, sizeof far) == -1 && errno == ENETUNREACH);
         CHECK(close(fd) == 0);
         puts("network disabled by default verified"); return 0;
     }

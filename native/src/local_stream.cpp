@@ -12,6 +12,7 @@ struct LocalStream::Channel {
         bool detached = false;
         int error = 0;
         size_t send_capacity = 8192, receive_capacity = 8192;
+        size_t send_low = 2048; // xnu-10002.81.5 uipc_socket2.c soreserve: MCLBYTES
         bool read_closed = false, write_closed = false;
         uint64_t read_sequence = 0, write_sequence = 0;
     } ends[2];
@@ -27,35 +28,52 @@ std::array<std::shared_ptr<LocalStream>, 2> LocalStream::pair(std::function<void
     if (datagram) for (auto& end : c->ends) {
         // xnu-10002.81.5 uipc_usrreq.c: unpdg_sendspace and unpdg_recvspace.
         end.send_capacity = 2048;
+        end.send_low = 1; // uipc_usrreq.c unp_attach
         end.receive_capacity = 4096;
     }
     return {std::shared_ptr<LocalStream>(new LocalStream(c, 0)), std::shared_ptr<LocalStream>(new LocalStream(c, 1))};
 }
 LocalStream::~LocalStream() {
-    if (channel_->datagram) {
-        // unp_detach drops references from connected datagram peers with
-        // ECONNRESET. A SHUT_WR alone does not disconnect the other end.
+    {
+        // unp_detach disconnects the other end (unp_disconnect). It drops
+        // references from connected datagram peers with ECONNRESET. A
+        // SHUT_WR alone does not disconnect the other end.
         std::lock_guard lock(channel_->mutex);
         channel_->ends[side_].detached = true;
-        channel_->ends[1-side_].error = 54;
+        if (channel_->datagram) channel_->ends[1-side_].error = 54;
     }
     shutdown(2);
+}
+LocalStream::Accounting LocalStream::accounting() const {
+    std::lock_guard lock(channel_->mutex);
+    const auto& own = channel_->ends[side_]; const auto& peer = channel_->ends[1-side_];
+    return {own.bytes, own.protocol_bytes, own.chunks.size(), peer.bytes, peer.chunks.size(),
+            own.read_closed, own.write_closed, peer.write_closed, peer.detached, channel_->datagram};
 }
 int LocalStream::take_error() {
     std::lock_guard lock(channel_->mutex);
     return std::exchange(channel_->ends[side_].error, 0);
 }
+size_t LocalStream::next_size() const {
+    std::lock_guard lock(channel_->mutex);
+    const auto& own = channel_->ends[side_];
+    return !channel_->datagram ? own.bytes : own.chunks.empty() ? 0 : own.chunks.front().data.size();
+}
 bool LocalStream::same_channel(const LocalStream& other) const { return channel_ == other.channel_; }
 LocalStream::State LocalStream::state() const {
     std::lock_guard lock(channel_->mutex);
     auto& own = channel_->ends[side_]; auto& peer = channel_->ends[1-side_];
+    const auto peer_space = peer.receive_capacity - std::min(peer.receive_capacity, peer.bytes + peer.protocol_bytes);
     if (channel_->datagram) {
         return {own.bytes, own.send_capacity, own.read_closed, own.write_closed, own.read_sequence,
-                own.write_sequence, own.bytes + own.protocol_bytes, own.error};
+                own.write_sequence, own.bytes + own.protocol_bytes, own.error, own.receive_capacity, own.send_low, peer_space};
     }
-    const size_t capacity = std::min(own.send_capacity,peer.receive_capacity);
+    // uipc_usrreq.c uipc_send: only the sender's high water holds it back. The
+    // record is appended to the peer's queue even when that is over its own.
+    const size_t capacity = own.send_capacity;
     return {own.bytes, capacity-std::min(capacity,peer.bytes), own.read_closed || peer.write_closed,
-            own.write_closed || peer.read_closed, own.read_sequence, own.write_sequence, own.bytes, 0};
+            own.write_closed || peer.read_closed, own.read_sequence, own.write_sequence, own.bytes, 0,
+            own.receive_capacity, own.send_low, peer_space};
 }
 int LocalStream::send(std::span<const uint8_t> data, const Rights& rights, size_t& count) {
     count = 0;
@@ -80,7 +98,7 @@ int LocalStream::send(std::span<const uint8_t> data, const Rights& rights, size_
         } else {
             if (own.write_closed || peer.read_closed) return 32;
             if (data.empty()) return rights.empty() ? 0 : 22;
-            const size_t capacity = std::min(own.send_capacity,peer.receive_capacity);
+            const size_t capacity = own.send_capacity;
             count = std::min(data.size(), capacity-std::min(capacity,peer.bytes));
             if (!count) return 35;
             peer.chunks.push_back({std::vector<uint8_t>(data.begin(), data.begin()+count), 0, rights});
@@ -115,6 +133,7 @@ int LocalStream::receive(std::span<uint8_t> data, Rights& rights, bool peek, siz
                 own.protocol_bytes -= 16 + (rights.empty() ? 0 : 12 + rights.size() * sizeof(int32_t));
                 consumed.push_back(std::move(own.chunks.front()));
                 own.chunks.pop_front();
+                ++peer.write_sequence;
             }
         } else {
             if (data.empty() || own.read_closed) return 0;
@@ -146,8 +165,12 @@ int LocalStream::shutdown(int how) {
     {
         std::lock_guard lock(channel_->mutex);
         auto& own = channel_->ends[side_]; auto& peer = channel_->ends[1-side_];
-        if (how != 1) { own.read_closed = true; own.bytes = 0; own.protocol_bytes = 0; discarded.swap(own.chunks); ++peer.write_sequence; }
-        if (how != 0) { own.write_closed = true; ++peer.read_sequence; }
+        if (how != 1) {
+            own.read_closed = true; own.bytes = 0; own.protocol_bytes = 0;
+            discarded.swap(own.chunks);
+            ++own.read_sequence; ++peer.write_sequence;
+        }
+        if (how != 0) { own.write_closed = true; ++own.write_sequence; ++peer.read_sequence; }
     }
     channel_->changed(); return 0;
 }
@@ -161,6 +184,7 @@ void LocalStream::capacity(bool send,size_t bytes) {
         std::lock_guard lock(channel_->mutex);
         auto& own=channel_->ends[side_]; auto& peer=channel_->ends[1-side_];
         (send?own.send_capacity:own.receive_capacity)=bytes;
+        if (send) own.send_low = std::min(own.send_low, bytes); // sbreserve
         ++own.write_sequence; ++peer.write_sequence;
     }
     channel_->changed();

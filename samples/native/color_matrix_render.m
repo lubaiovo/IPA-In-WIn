@@ -135,9 +135,9 @@ static void printMatrix(CAColorMatrix matrix, unsigned phase) {
     _useMetal=mode && !strcmp(mode,"metal");
     const char *name=getenv("MATRIX_CASE");
     _caseName=[NSString stringWithUTF8String:name ? name : "asymmetric"];
-    NSArray *cases=@[@"none",@"identity",@"asymmetric",@"bias",@"blur-bias",@"coverage-identity",@"coverage-bias",@"swap",@"negative",@"overrange",@"nil",@"flag-true",@"keyboard",@"dynamic",@"toggle",@"background",@"shared",@"reset"];
+    NSArray *cases=@[@"none",@"identity",@"asymmetric",@"bias",@"blur-bias",@"coverage-identity",@"coverage-bias",@"swap",@"negative",@"overrange",@"nil",@"flag-true",@"keyboard",@"dynamic",@"toggle",@"background",@"shared",@"reset",@"saturate",@"dark-keyboard"];
     if (![cases containsObject:_caseName]) fail("unknown MATRIX_CASE");
-    _hasBlur=[_caseName isEqualToString:@"blur-bias"];
+    _hasBlur=[@[@"blur-bias",@"dark-keyboard"] containsObject:_caseName];
     _dynamic=[@[@"dynamic",@"toggle",@"background",@"shared",@"reset"] containsObject:_caseName];
     _phaseCount=[_caseName isEqual:@"shared"] ? 5 : 4;
     _coverage=[_caseName isEqual:@"overrange"] ? .25 : ([_caseName hasPrefix:@"coverage-"] ? .5 : 1);
@@ -246,6 +246,14 @@ static void printMatrix(CAColorMatrix matrix, unsigned phase) {
             [blur setValue:@YES forKey:@"inputNormalizeEdges"];
             _filters=@[blur,_matrixFilter];
         } else _filters=@[_matrixFilter];
+        if ([@[@"saturate",@"dark-keyboard"] containsObject:_caseName]) {
+            id saturate=newFilter(@"colorSaturate");
+            [saturate setValue:@1.8 forKey:@"inputAmount"];
+            NSMutableArray *filters=[_filters mutableCopy];
+            [filters insertObject:saturate atIndex:filters.count-1];
+            _filters=filters;
+            puts("matrix_render_saturation 1.8");
+        }
         _backdrop.filters=_filters;
         [self.window.rootViewController.view.layer addSublayer:_backdrop];
         if ([_caseName isEqual:@"shared"]) {
@@ -296,7 +304,7 @@ static void printMatrix(CAColorMatrix matrix, unsigned phase) {
 }
 - (void)setPhase:(unsigned)phase {
     CAColorMatrix m=identityMatrix();
-    if ([_caseName isEqualToString:@"asymmetric"] || (_dynamic && (phase==0 || phase==3))) m=asymmetricMatrix();
+    if ([@[@"asymmetric",@"saturate"] containsObject:_caseName] || (_dynamic && (phase==0 || phase==3))) m=asymmetricMatrix();
     else if ([_caseName isEqualToString:@"bias"] || _hasBlur || [_caseName isEqualToString:@"coverage-bias"] ||
         (_dynamic && phase==1)) m=biasMatrix();
     // Only shared changes the filter array. No visible phase marker is drawn.
@@ -305,6 +313,11 @@ static void printMatrix(CAColorMatrix matrix, unsigned phase) {
     if ([_caseName isEqual:@"swap"]) { m.m11=m.m22=m.m33=0; m.m13=m.m21=m.m32=1; }
     if ([_caseName isEqual:@"negative"]) { m.m11=-.5f; m.m15=.25f; m.m22=1.5f; m.m25=-.125f; }
     if ([_caseName isEqual:@"overrange"]) { m.m11=m.m22=m.m33=4; }
+    if ([_caseName isEqual:@"dark-keyboard"]) {
+        // 73% of black over the blurred, saturated picture, as the 21D61 UIKit keyboard does it.
+        m=identityMatrix();
+        m.m11=m.m22=m.m33=m.m44=.27f; m.m45=.73f;
+    }
     if ([_caseName isEqual:@"keyboard"]) {
         // Values read from the unmodified 21D61 UIKit keyboard. No layer or
         // application-specific branch exists in the production implementation.

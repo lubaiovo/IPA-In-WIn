@@ -10,8 +10,10 @@
 
 // System calls about the identity and the relations of a process. A task runs
 // with one credential (Options::uid/gid: mobile for Apps, root or mobile for
-// system jobs), in the process group and session of its launcher, without
-// children. xnu-10002.81.5 bsd/kern/kern_prot.c, kern_resource.c, kern_time.c,
+// system jobs), without children. It leads a session and a process group of its
+// own: 21D61 launchd puts POSIX_SPAWN_SETSID in the spawn flags of every job
+// (0x1000122dc to 0x100012338: 0x400 or 0x500) and has called setsid itself
+// (0x100016360). xnu-10002.81.5 bsd/kern/kern_prot.c, kern_resource.c, kern_time.c,
 // kern_fork.c, kern_exit.c, mach_process.c.
 namespace ipa {
 bool Kernel::process_call(Cpu& c, int64_t number) {
@@ -56,26 +58,91 @@ bool Kernel::process_call(Cpu& c, int64_t number) {
         if (first < groups.size()) return fail(22);
         return c.proc.mem.write(c.x(1), groups.data(), groups.size() * 4) ? done(groups.size()) : fail(14);
     }
-    case 80: return fail(1);        // setgroups
-    case 81: return done(0);        // getpgrp
-    case 151: case 310: return own ? done(0) : fail(3); // getpgid, getsid
-    case 82:                        // setpgid: the first call makes a group of its own
-        return own && (!second || second == c.proc.pid) ? stop("setpgid") : fail(own ? 1 : 3);
-    case 52: return c.proc.mem.store<uint32_t>(c.x(0), 0) ? done() : fail(14); // sigpending: no signal is held back
+    case 80: case 243:              // setgroups, initgroups
+        if (first > 16) return fail(22); // NGROUPS
+        if (first && !c.proc.mem.check(c.x(1), first * 4ull, kProtRead)) return fail(14);
+        return uid ? fail(1) : stop("credential change by the superuser");
+    case 81: return done(c.proc.pid); // getpgrp
+    case 151: case 310: { // getpgid, getsid: of any process
+        if (own) return done(c.proc.pid);
+        std::lock_guard lock(mutex_);
+        const auto live = domain_->live_tasks.find(first);
+        const bool found = first == 1 || (live != domain_->live_tasks.end() && !live->second->exiting);
+        return found ? done(first) : fail(3);
+    }
+    case 147: return fail(1);       // setsid: already a group leader
+    case 82: return fail(own ? 1 : 3); // setpgid: of a session leader; of a process that is no child
+    case 52: // kern_sig.c sigpending ignores the copyout result.
+        if (c.x(0)) c.proc.mem.store<uint32_t>(c.x(0), c.thread.pending_signals.load());
+        return done();
     case 83: case 86: { // setitimer, getitimer
         if (first > 2) return fail(22);
-        const std::array<int64_t, 4> none{};
-        const uint64_t old = c.x(number == 83 ? 2 : 1);
-        if (number == 83) {
-            std::array<int64_t, 4> value{};
-            if (c.x(1) && !c.proc.mem.read(c.x(1), value.data(), sizeof value)) return fail(14);
-            if (value[2] || int32_t(value[3])) return stop("setitimer"); // SIGALRM from outside of the thread
+        const bool set = number == 83;
+        std::array<int64_t, 4> value{}; // it_interval, it_value: seconds and microseconds
+        if (set && c.x(1)) {
+            if (!c.proc.mem.read(c.x(1), value.data(), sizeof value)) return fail(14);
+            for (int i = 1; i < 4; i += 2) value[i] = int32_t(value[i]); // suseconds_t, padded
         }
-        return !old || c.proc.mem.write(old, none.data(), sizeof none) ? done() : fail(14);
+        std::unique_lock lock(mutex_);
+        auto& timer = interval_timers_[first];
+        const uint64_t clock = interval_clock(first);
+        if (const uint64_t old = c.x(set ? 2 : 1); old || !set) {
+            const uint64_t left = timer.at > clock ? timer.at - clock : 0;
+            const std::array<int64_t, 4> before{int64_t(timer.interval / 1000000), int64_t(timer.interval % 1000000),
+                                                int64_t(left / 1000000), int64_t(left % 1000000)};
+            if (!c.proc.mem.write(old, before.data(), sizeof before)) return fail(14);
+        }
+        if (!set || !c.x(1)) return done();
+        for (int i = 0; i < 4; i += 2) // itimerfix
+            if (value[i] < 0 || value[i] > 100000000 || value[i + 1] < 0 || value[i + 1] >= 1000000) return fail(22);
+        const uint64_t delay = uint64_t(value[2]) * 1000000 + uint64_t(value[3]);
+        timer = {delay ? clock + delay : 0, uint64_t(value[0]) * 1000000 + uint64_t(value[1])};
+        if (!delay) return done();
+        if (!timer_service_.joinable()) {
+            try { timer_service_ = std::thread(&Kernel::service_timers, this); }
+            catch (const std::system_error&) { timer = {}; return stop("setitimer without a host thread"); }
+        }
+        timer_cv_.notify_one();
+        return done();
     }
     case 89: return done(uint64_t(c.proc.files.descriptor_limit())); // getdtablesize
     case 96: case 100: { // setpriority, getpriority
         const uint32_t who = second;
+        if (who > 0x7fffffff) return fail(22);
+        if (first == 3) { // PRIO_DARWIN_THREAD: the calling thread alone
+            if (who) return fail(22);
+            std::lock_guard domain(mutex_);
+            std::lock_guard priorities(c.proc.waiter_priority_mutex);
+            if (number == 100) return done(c.thread.darwin_bg_internal);
+            if (c.thread.workqueue_thread) return fail(1);
+            // do_background_thread: DARWIN_BG strips a QoS, and says so (EIDRM: -2).
+            const bool stripped = (c.thread.pthread_priority >> 8 & 63) && !(c.thread.pthread_priority & 0x22000000);
+            if (stripped) c.thread.pthread_priority = 0;
+            c.thread.darwin_bg_internal = uint32_t(c.x(2)) == 0x1000; // PRIO_DARWIN_BG
+            c.thread.refresh_host_schedule();
+            return done(stripped ? uint64_t(int64_t(-2)) : 0);
+        }
+        if (first == 4 || (number == 96 && (first == 5 || first == 6))) {
+            // PRIO_DARWIN_PROCESS, and setpriority of PRIO_DARWIN_GPU and PRIO_DARWIN_ROLE.
+            if (first == 5 && !who) return fail(22);
+            if (who && who != c.proc.pid) {
+                {
+                    std::lock_guard lock(mutex_);
+                    if (!domain_->live_tasks.contains(who)) return fail(3);
+                }
+                return stop("priority class " + std::to_string(first) + " of another task");
+            }
+            if (first == 5) return fail(1); // set_gpudeny_proc: not of itself
+            const uint32_t value = uint32_t(c.x(2));
+            if (first == 4) {
+                if (number == 100) return done(0); // no task here is DARWIN_BG
+                return value == 0x1000 ? stop("setpriority PRIO_DARWIN_PROCESS to PRIO_DARWIN_BG") : done();
+            }
+            if (!c.proc.foreground_application) return fail(45); // not PROC_FLAG_APPLICATION
+            if (value > 6) return fail(22); // proc_darwin_role_to_task_role
+            return value == 1 ? done() : stop("setpriority PRIO_DARWIN_ROLE " + std::to_string(value));
+        }
+        if (first > 7 || (number == 100 && first == 5)) return fail(22);
         if (number == 100 && first == 6) {
             // PRIO_DARWIN_ROLE: kern_resource.c getpriority and proc_get_darwin_role,
             // task_policy.c proc_task_role_to_darwin_role. Nothing sets a role after
@@ -163,12 +230,99 @@ bool Kernel::process_call(Cpu& c, int64_t number) {
         return fail(3); // task_findtid
     }
     case 324: case 325: return fail(78); // mlockall, munlockall: ENOSYS
+    // syscalls.master: enosys, which gives no SIGSYS, unlike nosys.
+    case 8: case 11: case 17: case 19: case 21: case 22: case 275: case 276:
+    case 391: case 392: case 393: case 495: case 519: return fail(78);
+    // acct, reboot, chroot, settimeofday and adjtime look at the credential
+    // first (suser, mac_system_check_settime).
+    case 51: case 55: case 61: case 122: case 140:
+        return uid ? fail(1) : stop("system call " + std::to_string(number) + " of the superuser");
+    case 85: case 205: return fail(45); // swapon, undelete: ENOTSUP
     // csrctl: syscalls.master builds it only with CONFIG_CSR. The 21D61
     // sysent entry 483 (table at 0xfffffff027937bd0) is enosys, no
     // arguments, at 0xfffffff0282968e4 (mov w0, #ENOSYS; no SIGSYS).
     case 483: return fail(78);
     default: return false;
     }
+}
+
+// kern_time.c: ITIMER_REAL counts microuptime, ITIMER_VIRTUAL the user time of the
+// task and ITIMER_PROF its user and system time.
+uint64_t Kernel::interval_clock(unsigned which) {
+    if (!which) return Cpu::counter_ticks() / 24;
+    return process_.cpu_clock.microseconds(which == 1).value_or(0);
+}
+
+unsigned Kernel::fire_interval_timers(uint64_t now, std::optional<uint64_t>& next) {
+    constexpr unsigned signals[] = {14, 26, 27}; // SIGALRM, SIGVTALRM, SIGPROF
+    for (unsigned which = 0; which < 3; ++which) {
+        auto& timer = interval_timers_[which];
+        if (!timer.at) continue;
+        const uint64_t clock = interval_clock(which);
+        if (timer.at <= clock) {
+            // realitexpire and itimerdecr: the next time stays on the same grid.
+            if (!timer.interval) timer.at = 0;
+            else timer.at += (1 + (clock - timer.at) / timer.interval) * timer.interval;
+            HostSignal result;
+            {
+                std::lock_guard lock(bsd_mutex);
+                // bsd_ast gives the signals of CPU time to a thread that is running.
+                std::shared_ptr<GuestThread> running;
+                int suspended = 0;
+                if (which) {
+                    const auto threads = process_.threads();
+                    for (size_t i = 0; i < threads.size() && !running; ++i) {
+                        const auto& thread = threads[(i + size_t(clock)) % threads.size()];
+                        if (!thread->finished && !thread->in_kernel && thread->run_state(suspended) == 1) running = thread;
+                    }
+                }
+                result = post_signal_locked(signals[which], nullptr, running.get());
+            }
+            if (result == HostSignal::terminates) return signals[which];
+        }
+        if (!timer.at) continue;
+        // CPU time goes by at most as fast as all the cores together.
+        const uint64_t left = timer.at > clock ? timer.at - clock : 0;
+        const uint64_t cores = which ? std::max(1u, std::thread::hardware_concurrency()) : 1;
+        const uint64_t wake = now + std::max<uint64_t>(which ? 1000 : 0, left / cores) * 24;
+        if (!next || wake < *next) next = wake;
+    }
+    return 0;
+}
+
+std::array<uint64_t, 2> Kernel::resource_limit(uint32_t resource) const {
+    if (const auto& set = resource_limits_[resource]) return *set;
+    if (resource == 3) return {process_.opts.main_stack, process_.opts.main_stack}; // RLIMIT_STACK
+    if (resource == 4) return {0, kRlimInfinity};                                   // RLIMIT_CORE
+    return {kRlimInfinity, kRlimInfinity};
+}
+
+// kern_resource.c dosetrlimit.
+int Kernel::set_resource_limit(Cpu& c, uint32_t resource, std::array<uint64_t, 2> limit) {
+    std::lock_guard lock(bsd_mutex);
+    const auto old = resource_limit(resource);
+    if (limit[0] > limit[1]) return 22;
+    if (limit[1] > old[1] && c.proc.euid()) return 1; // EPERM: only root raises the hard limit
+    const bool endless = limit[0] >= kRlimInfinity;
+    switch (resource) {
+    case 3: { // RLIMIT_STACK: the pages below stay as they are, so only the check is left
+        if (limit[0] >= old[0]) break;
+        const uint64_t high = c.thread.stack_low + c.thread.stack_size;
+        if (!c.thread.exec_main_thread || c.sp() > high || c.sp() <= high - GuestMemory::page_ceil(limit[0])) return 22;
+        break;
+    }
+    case 4: case 6: break; // RLIMIT_CORE, RLIMIT_MEMLOCK
+    case 7: // RLIMIT_NPROC: maxprocperuid (kern.maxprocperuid)
+        for (auto& value : limit) value = std::min<uint64_t>(value, 1333);
+        break;
+    default: // RLIMIT_CPU, FSIZE, DATA, AS: a limit that would have to be watched
+        if (!endless) {
+            c.fault("setrlimit for resource " + std::to_string(resource) + " is not implemented", c.pc() - 4, 0);
+            return -1;
+        }
+    }
+    resource_limits_[resource] = limit;
+    return 0;
 }
 
 namespace {
@@ -316,7 +470,7 @@ void Kernel::apply_cpu_monitor(uint64_t now) {
     auto& m = cpu_monitor_;
     if (!m.enabled) return;
     for (const auto& thread : process_.threads()) {
-        if (thread->finished.load()) continue;
+        if (thread->finished.load() || thread->cpu_limited.load()) continue;
         auto& ledger = m.ledgers[thread];
         if (ledger.last_refill && ledger.percentage == m.percentage && ledger.interval == m.interval) continue;
         // thread_set_cpulimit refuses an interval below 1 ms: no limit then.
@@ -338,11 +492,31 @@ void Kernel::schedule_cpu_monitor(uint64_t at) {
     timer_cv_.notify_one();
 }
 
-// ledger.c ledger_entry_check_new_balance, ledger_refill and limit_exceeded
-// for the cpu_time entry of every thread. XNU checks whenever the thread is
-// credited CPU time; a thread cannot be credited faster than wall time, so
-// checking again after (limit - balance) units, and at the latest after one
-// limit (which also covers threads created in between), finds every excess.
+// xnu-10002.81.5 osfmk/kern/ledger.c, CPU time accounting. Represent a
+// window by what still counts against the thread and where the window starts.
+// All inputs are absolute ticks. Counter differences wrap before the sign test.
+struct CpuWindow {
+    int64_t used;
+    uint64_t start;
+};
+
+static constexpr CpuWindow cpu_window(uint64_t outstanding, uint64_t start, uint64_t now,
+                                      uint64_t period, uint64_t allowance) {
+    const auto age = now > start ? now - start : 0;
+    if (!period || age <= period) return {int64_t(outstanding), start};
+
+    const int64_t carry = int64_t(outstanding - (age / period) * allowance);
+    return carry > 0 ? CpuWindow{carry, now - age % period} : CpuWindow{0, now};
+}
+
+static_assert(cpu_window(8, 1, 11, 10, 3).used == 8); // exactly one period
+static_assert(cpu_window(8, 1, 23, 10, 3).start == 21);
+static_assert(cpu_window(6, 1, 23, 10, 3).start == 23);
+static_assert(cpu_window(0, 1, 23, 0, 3).start == 1);
+static_assert(cpu_window(0, 1, 23, 10, UINT64_MAX).used == 2);
+
+// No thread can consume CPU time faster than wall time. Schedule the next
+// check for the earliest possible excess, including newly created threads.
 std::optional<std::string> Kernel::check_cpu_monitor(uint64_t now, std::optional<uint64_t>& next) {
     auto& m = cpu_monitor_;
     cpu_monitor_check_at_.store(0, std::memory_order_relaxed);
@@ -351,30 +525,21 @@ std::optional<std::string> Kernel::check_cpu_monitor(uint64_t now, std::optional
     // a per-thread limit starts with that limit and a zero balance. It is
     // registered here at its first check, all its CPU time counted.
     for (const auto& thread : process_.threads())
-        if (!thread->finished.load() && !m.ledgers.contains(thread))
+        if (!thread->finished.load() && !thread->cpu_limited.load() && !m.ledgers.contains(thread))
             m.ledgers[thread] = {0, 0, now, m.percentage, m.interval};
     uint64_t wait = UINT64_MAX;
     for (auto it = m.ledgers.begin(); it != m.ledgers.end();) {
         const auto thread = it->first.lock();
-        if (!thread || thread->finished.load()) { it = m.ledgers.erase(it); continue; }
+        if (!thread || thread->finished.load() || thread->cpu_limited.load()) { it = m.ledgers.erase(it); continue; }
         auto& le = it->second;
         const uint64_t limit = ns_to_abs(le.interval * le.percentage / 100);
         const uint64_t period = ns_to_abs(le.interval);
         const auto usage = thread->usage();
-        const uint64_t credit = usage ? usage_to_abs(*usage) - std::min(le.baseline, usage_to_abs(*usage)) : 0;
-        // ledger_refill (unsigned arithmetic as in the kernel).
-        if (period && now > le.last_refill && now - le.last_refill > period) {
-            uint64_t elapsed = now - le.last_refill, periods = 0;
-            while (periods < 2 && elapsed > 0) { ++periods; elapsed -= period; }
-            if (elapsed > 0) periods = (now - le.last_refill) / period;
-            const int64_t balance = int64_t(credit - le.debit);
-            int64_t due = int64_t(periods * limit);
-            if (balance - due < 0) due = balance;
-            le.debit += uint64_t(due);
-            if (balance == due) le.last_refill = now;
-            else le.last_refill += period * periods;
-        }
-        const int64_t balance = int64_t(credit - le.debit);
+        const auto total = usage ? usage_to_abs(*usage) : 0;
+        const auto consumed = total - std::min(total, le.baseline);
+        const auto [balance, start] = cpu_window(consumed - le.debit, le.last_refill, now, period, limit);
+        le.debit = consumed - uint64_t(balance);
+        le.last_refill = start;
         // limit_exceeded: a positive limit is exceeded by a larger balance.
         if (balance > int64_t(limit)) {
             char text[256];

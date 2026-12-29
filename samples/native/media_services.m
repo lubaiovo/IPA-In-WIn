@@ -45,7 +45,9 @@ static void spin(double seconds) {
     self.window.rootViewController = [UIViewController new];
     self.window.backgroundColor = UIColor.blackColor;
     [self.window makeKeyAndVisible];
-    dispatch_async(dispatch_get_main_queue(), ^{ [self run]; });
+    // Not from a block of the main queue: until that returned, nothing else on the queue would run, and the share sheet waits
+    // there for its service.
+    [self performSelector:@selector(run) withObject:nil afterDelay:0];
     return YES;
 }
 

@@ -32,6 +32,8 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
+#include <sys/event.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // The public libxpc interface (macOS SDK xpc/xpc.h, xpc/connection.h); the
@@ -40,6 +42,7 @@ typedef void* xpc_object_t;
 typedef void* xpc_connection_t;
 typedef const struct _xpc_type_s* xpc_type_t;
 extern const struct _xpc_type_s _xpc_type_connection, _xpc_type_dictionary, _xpc_type_error;
+extern const struct _xpc_dictionary_s _xpc_error_connection_invalid;
 #define XPC_TYPE_CONNECTION (&_xpc_type_connection)
 #define XPC_TYPE_DICTIONARY (&_xpc_type_dictionary)
 #define XPC_TYPE_ERROR (&_xpc_type_error)
@@ -59,6 +62,9 @@ int proc_pidpath(int pid, void* buffer, uint32_t size); // libproc (macOS SDK li
 
 @interface NSObject (RunningBoardPrivate)
 + (id)messageForXPCMessage:(xpc_object_t)message;
++ (id)messageForMethod:(SEL)method varguments:(id)first, ...;
+- (void)sendToConnection:(xpc_connection_t)connection;
++ (id)exitContextForNamespace:(unsigned)ns code:(uint64_t)code wait4Status:(int)status;
 - (SEL)method;
 - (id)decodeArgumentWithClass:(Class)cls atIndex:(NSUInteger)index allowNil:(BOOL)allowNil error:(NSError**)error;
 - (id)reply;
@@ -104,6 +110,10 @@ static NSString* g_foreground_bundle;                  // the App given a foregr
 static NSMutableDictionary<NSNumber*, id>* g_handles;  // pid -> RBSProcessHandle
 static NSMutableDictionary<NSNumber*, NSString*>* g_executables; // pid -> executable path
 static NSMutableDictionary* g_assertions;              // RBSAssertionIdentifier -> RBSAssertionDescriptor
+static dispatch_queue_t g_service_queue;
+static int g_exit_queue = -1;
+static dispatch_source_t g_exit_source;
+static NSMutableDictionary<NSNumber*, NSMutableSet<NSValue*>*>* g_subscribers;
 
 // RBSProcessState.taskState of a process that runs (RBSTaskStateRunningScheduled;
 // WebKit endowmentsForHandle 0x19cb72b68 requires it).
@@ -216,6 +226,37 @@ static NSError* request_error_code(NSInteger code, NSString* reason) {
 xpc_object_t xpc_connection_copy_entitlement_value(xpc_connection_t connection, const char* entitlement); // libxpc SPI
 extern const struct _xpc_type_s _xpc_type_bool;
 bool xpc_bool_get_value(xpc_object_t value);
+int csops_audittoken(pid_t, unsigned, void*, size_t, ipa_audit_token_t*);
+
+static BOOL peer_has_flag(xpc_connection_t peer, const char* key) {
+    xpc_object_t value = xpc_connection_copy_entitlement_value(peer, key);
+    const BOOL granted = value && xpc_get_type(value) == &_xpc_type_bool && xpc_bool_get_value(value);
+    if (value) xpc_release(value);
+    return granted;
+}
+
+// 21D61 RunningBoard 0x20810ec80..0x20810ece8 adds the app-state-monitor
+// entitlement for a CS_VALID | CS_PLATFORM_BINARY client (not CS_PLATFORM_PATH),
+// except test binaries. Security SecTaskGetCodeSignStatus uses CS_OPS_STATUS
+// with the peer's audit token, including its pidversion, not just its pid.
+static BOOL platform_state_monitor(xpc_connection_t peer) {
+    ipa_audit_token_t token;
+    xpc_connection_get_audit_token(peer, &token);
+    uint32_t flags = 0;
+    const pid_t pid = xpc_connection_get_pid(peer);
+    if (pid <= 0 || csops_audittoken(pid, 0, &flags, sizeof flags, &token) ||
+        (flags & 0x0c000001) != 0x04000001 || peer_has_flag(peer, "com.apple.runningboard.testbinary"))
+        return NO;
+    // RBProcess.isTestApp, 0x20810f0bc..0x20810f130.
+    bool (*internal)(const char*) = dlsym(RTLD_DEFAULT, "os_variant_has_internal_content");
+    if (!internal) return NO;
+    if (internal("runningboard")) {
+        char path[4096];
+        if (proc_pidpath(pid, path, sizeof path) <= 0 ||
+            [[NSString stringWithUTF8String:path] hasPrefix:@"/AppleInternal/Tests/RunningBoard/"]) return NO;
+    }
+    return YES;
+}
 
 // -[RBConnectionClient hasEntitlementDomain:] for domain 1 (RunningBoard
 // 0xe4c8: any of these three entitlements, true-valued), or, failing that, a
@@ -225,16 +266,12 @@ static BOOL may_query_process(xpc_connection_t peer, pid_t target) {
     static const char* const entitlements[] = {"com.apple.runningboard.process-state",
                                                "com.apple.assertiond.app-state-monitor",
                                                "com.apple.multitasking.termination"};
-    for (size_t i = 0; i < sizeof entitlements / sizeof *entitlements; ++i) {
-        xpc_object_t value = xpc_connection_copy_entitlement_value(peer, entitlements[i]);
-        const BOOL granted = value && xpc_get_type(value) == &_xpc_type_bool && xpc_bool_get_value(value);
-        if (value) xpc_release(value);
-        if (granted) return YES;
-    }
+    for (size_t i = 0; i < sizeof entitlements / sizeof *entitlements; ++i)
+        if (peer_has_flag(peer, entitlements[i])) return YES;
     // This process is also the system App (SpringBoard's role), which holds
     // these entitlements on a device.
     if (xpc_connection_get_pid(peer) == getpid()) return YES;
-    return target == xpc_connection_get_pid(peer);
+    return target == xpc_connection_get_pid(peer) || platform_state_monitor(peer);
 }
 
 static NSError* not_entitled(void) {
@@ -269,6 +306,75 @@ static id grant(id descriptor, pid_t client) {
                                                          sel_registerName("identifierWithClientPid:"), client);
     g_assertions[identifier] = descriptor;
     return identifier;
+}
+
+// 21D61 RBSConnection 0x196e7d19c keeps an array of handlers per process
+// identifier and 0x196e9359c consumes all of them on one notification.
+// A connection may disappear before its target. Use EVFILT_PROC rather
+// than treating XPC invalidation as an exit, and deliver on the same
+// serial queue as registration so an immediate death can't lose a handler.
+static void deliver_exit(pid_t target, int status) {
+    NSNumber* key = @(target);
+    NSSet* clients = g_subscribers[key];
+    [g_subscribers removeObjectForKey:key];
+    [g_handles removeObjectForKey:key];
+    [g_executables removeObjectForKey:key];
+    if (!clients.count) return;
+    // RBSProcessExitContext 0x196e87c14. kern_sig.c OS_REASON_SIGNAL
+    // (sys/reason.h 2) for signals, no reason for an ordinary exit.
+    unsigned signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+    id context = [rb_class("RBSProcessExitContext") exitContextForNamespace:signal ? 2 : 0
+                                                                       code:signal wait4Status:status];
+    id identifier = [rb_class("RBSProcessIdentifier") identifierWithPid:target];
+    for (NSValue* client in clients) {
+        id message = [rb_class("RBSXPCMessage") messageForMethod:sel_registerName("async_processDidExit:withContext:")
+                                                     varguments:identifier, context, nil];
+        [message sendToConnection:client.pointerValue];
+    }
+}
+
+static NSError* watch_exit(pid_t target, xpc_connection_t peer) {
+    if (g_exit_queue < 0) {
+        g_exit_queue = kqueue();
+        if (g_exit_queue < 0) return [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        g_exit_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, g_exit_queue, 0, g_service_queue);
+        if (!g_exit_source) {
+            close(g_exit_queue);
+            g_exit_queue = -1;
+            return request_error(@"Cannot monitor process exits");
+        }
+        g_subscribers = [NSMutableDictionary dictionary];
+        dispatch_source_set_event_handler(g_exit_source, ^{
+            @autoreleasepool {
+                struct timespec now = {0};
+                struct kevent events[16];
+                int n;
+                do {
+                    n = kevent(g_exit_queue, NULL, 0, events, 16, &now);
+                    for (int i=0; i<n; ++i) {
+                        if (events[i].flags & EV_ERROR) {
+                            rb_log([NSString stringWithFormat:@"process event error %ld", (long)events[i].data]);
+                            continue;
+                        }
+                        deliver_exit((pid_t)events[i].ident, (int)events[i].data);
+                    }
+                } while (n > 0 || (n < 0 && errno == EINTR));
+                if (n < 0) rb_log([NSString stringWithFormat:@"exit event queue failed (%d)", errno]);
+            }
+        });
+        dispatch_resume(g_exit_source);
+    }
+    NSNumber* key = @(target);
+    if (!g_subscribers[key]) {
+        struct kevent change;
+        EV_SET(&change, target, EVFILT_PROC, EV_ADD, NOTE_EXIT | NOTE_EXITSTATUS, 0, NULL);
+        if (kevent(g_exit_queue, &change, 1, NULL, 0, NULL) < 0)
+            return errno == ESRCH ? request_error_code(3, @"No such process") :
+                [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        g_subscribers[key] = [NSMutableSet set];
+    }
+    [g_subscribers[key] addObject:[NSValue valueWithPointer:peer]];
+    return nil;
 }
 
 static void rb_handle(xpc_connection_t peer, xpc_object_t event) {
@@ -353,6 +459,26 @@ static void rb_handle(xpc_connection_t peer, xpc_object_t event) {
         rb_log([NSString stringWithFormat:@"pid %d: process %d is named %s", pid, target.intValue, info.comm]);
         return reply_with(message, [NSString stringWithUTF8String:info.comm], nil);
     }
+    if ([name isEqualToString:@"hostProcessForInstance:error:"]) {
+        // 21D61 RunningBoard 0x33768..0x339a0: domain 1 or a permitted
+        // identifier predicate, processForInstance:, then hostProcess.handle.
+        // A missing process is error 3; a live, unhosted process has no
+        // handle and no error. This service has no extension launches.
+        // Neither the scene server nor a daemon's launching task is its host.
+        id instance = argument(message, "RBSProcessInstance", 0, &error);
+        if (!instance) return reply_with(message, nil, error);
+        const pid_t target = [[instance identifier] rbs_pid];
+        if (!may_query_process(peer, target)) {
+            rb_log([NSString stringWithFormat:@"pid %d: not entitled to the host of %d", pid, target]);
+            return reply_with(message, nil, not_entitled());
+        }
+        id handle = handle_for_pid(target, NULL);
+        id known = handle ? ((id (*)(id, SEL))objc_msgSend)(handle, sel_registerName("instance")) : nil;
+        char path[4096];
+        if (![known isEqual:instance] || proc_pidpath(target, path, sizeof path) <= 0)
+            return reply_with(message, nil, request_error_code(3, @"No process found"));
+        return reply_with(message, nil, nil);
+    }
     if ([name isEqualToString:@"infoPlistResultForInstance:forKeys:error:"]) {
         // -[RBConnectionClient infoPlistResultForInstance:forKeys:error:]
         // (RunningBoard 0x225a8): the values the process's bundle has for the
@@ -369,7 +495,7 @@ static void rb_handle(xpc_connection_t peer, xpc_object_t event) {
         id handle = handle_for_pid(target, NULL);
         id known = handle ? ((id (*)(id, SEL))objc_msgSend)(handle, sel_registerName("instance")) : nil;
         if (![known isEqual:instance]) return reply_with(message, nil, request_error_code(3, @"No process found"));
-        NSString* path = ((NSString* (*)(id, SEL))objc_msgSend)(handle, sel_registerName("executablePath"));
+        NSString* path = g_executables[@(target)];
         NSString* bundle_path = path.stringByDeletingLastPathComponent;
         NSBundle* bundle = [bundle_path.pathExtension isEqualToString:@"app"] || [bundle_path.pathExtension isEqualToString:@"xpc"]
             ? [NSBundle bundleWithPath:bundle_path] : nil;
@@ -386,9 +512,8 @@ static void rb_handle(xpc_connection_t peer, xpc_object_t event) {
     }
     if ([name isEqualToString:@"subscribeToProcessDeath:error:"]) {
         // -[RBConnectionClient subscribeToProcessDeath:error:] (RunningBoard
-        // 0x30df8) checks the client first. A permitted subscription to a
-        // live process needs its real exit context later (async_processDidExit:
-        // withContext:), which this host does not track yet.
+        // 0x30df8) checks the client, then adds the identifier to the
+        // client's set for an active target (0x208125ef8).
         id identifier = argument(message, "RBSProcessIdentifier", 0, &error);
         if (!identifier) return reply_with(message, nil, error);
         const pid_t target = [identifier rbs_pid];
@@ -397,6 +522,7 @@ static void rb_handle(xpc_connection_t peer, xpc_object_t event) {
             return reply_with(message, nil, not_entitled());
         }
         if (!handle_for_pid(target, NULL)) return reply_with(message, nil, request_error_code(3, @"No such process"));
+        return reply_with(message, nil, watch_exit(target, peer));
     }
     if ([name isEqualToString:@"limitationsForInstance:error:"]) {
         // No time limit: the host never suspends a process.
@@ -437,6 +563,7 @@ void ipa_start_runningboard(dispatch_queue_t queue, NSString* foreground_bundle)
         exit(70);
     }
     g_foreground_bundle = foreground_bundle;
+    g_service_queue = queue;
     g_handles = [NSMutableDictionary dictionary];
     g_executables = [NSMutableDictionary dictionary];
     g_assertions = [NSMutableDictionary dictionary];
@@ -453,9 +580,24 @@ void ipa_start_runningboard(dispatch_queue_t queue, NSString* foreground_bundle)
                 // The client went away: its handle and assertions end with it.
                 const pid_t pid = xpc_connection_get_pid(connection);
                 [g_handles removeObjectForKey:@(pid)];
+                [g_executables removeObjectForKey:@(pid)];
+                NSValue* subscriber = [NSValue valueWithPointer:connection];
+                for (NSNumber* target in g_subscribers.allKeys) {
+                    NSMutableSet* clients = g_subscribers[target];
+                    [clients removeObject:subscriber];
+                    if (clients.count) continue;
+                    struct kevent change;
+                    EV_SET(&change, target.intValue, EVFILT_PROC, EV_DELETE, 0, 0, NULL);
+                    if (kevent(g_exit_queue, &change, 1, NULL, 0, NULL) < 0 && errno != ENOENT)
+                        rb_log([NSString stringWithFormat:@"remove exit subscription failed (%d)", errno]);
+                    [g_subscribers removeObjectForKey:target];
+                }
                 for (id identifier in g_assertions.allKeys)
                     if (((int (*)(id, SEL))objc_msgSend)(identifier, sel_registerName("clientPid")) == pid)
                         [g_assertions removeObjectForKey:identifier];
+                // The subscriptions above hold raw pointers on this serial
+                // queue. Drop our retain only after the final event.
+                if (event == &_xpc_error_connection_invalid) xpc_release(connection);
             }
         });
         xpc_connection_resume(connection);

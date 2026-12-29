@@ -27,6 +27,10 @@ int KernelFiles::ready_events(int fd, const Process* poll_owner) const {
     const auto it = descriptors_.find(fd);
     if (it == descriptors_.end()) return poll_nval;
     auto& file = *it->second.file;
+    if (file.pipe && file.pipe->fifo) {
+        // poll(2) goes through filt_vnode_common, see pipe_event.
+        return (file.pipe->used ? readable : 0) | (file.pipe->used < file.pipe->bytes.size() ? writable : 0);
+    }
     if (file.node) return readable | writable; // vn_select: seltrue
     if (file.pipe) {
         const auto& p = *file.pipe;
@@ -52,6 +56,7 @@ int KernelFiles::ready_events(int fd, const Process* poll_owner) const {
             return (state.readable ? readable : 0) | (state.writable ? writable : 0) |
                    (state.error ? poll_err : 0) | (state.eof ? poll_hup : 0);
         }
+        if (file.socket->name) return file.socket->name->queue.empty() ? 0 : readable;
         // net/rtsock.c rts_attach calls soisconnected, send queue empty.
         return file.socket->type == 2 ? writable : 0;
     }
@@ -59,10 +64,9 @@ int KernelFiles::ready_events(int fd, const Process* poll_owner) const {
     return -1;
 }
 
-int KernelFiles::wait_ready(const std::function<int()>& scan, int64_t timeout_ns, std::unique_lock<std::mutex>& lock, int& error) {
+int KernelFiles::wait_ready(Cpu& c, const std::function<int()>& scan, int64_t timeout_ns, std::unique_lock<std::mutex>& lock, int& error) {
     using Clock = std::chrono::steady_clock;
     const auto begin = Clock::now();
-    const auto stop = file_wait_stop_.get_token();
     for (;;) {
         const int found = scan();
         if (found || timeout_ns == 0) return found;
@@ -75,10 +79,20 @@ int KernelFiles::wait_ready(const std::function<int()>& scan, int64_t timeout_ns
         // Socket events, pipe I/O and close all advance this generation under
         // the descriptor lock. No lost wakeup and no fixed one-ms polling.
         const auto generation = readiness_generation_, routes = namespace_->route_generation;
-        file_locks_changed_.wait_until(lock, stop, deadline,
+        const int slept = sleep(c, file_locks_changed_, lock, deadline,
             [&] { return generation != readiness_generation_ || routes != namespace_->route_generation; });
-        if (stop.stop_requested()) { error = 4; return 0; }
+        if (slept && slept != 35) { error = slept; return 0; }
     }
+}
+
+// fifo_select: soo_select on the socket of each end that is open. The end of the
+// file, or a pipe nothing reads any more, is ready.
+int KernelFiles::fifo_ready(const OpenFile& file) const {
+    const auto& p = *file.pipe;
+    int ready = 0;
+    if ((file.flags & 3) != 1 && (p.used || !p.writer_open)) ready |= readable;
+    if ((file.flags & 3) && (!p.reader_open || p.bytes.size() - p.used >= Pipe::atomic_write)) ready |= writable;
+    return ready;
 }
 
 bool KernelFiles::poll_call(Cpu& c, int64_t syscall, std::unique_lock<std::mutex>& lock) {
@@ -120,13 +134,13 @@ bool KernelFiles::poll_call(Cpu& c, int64_t syscall, std::unique_lock<std::mutex
         lock.lock();
     };
     const auto wait_with_queues = [&](const std::function<int()>& scan, int64_t timeout) {
-        if (queue_ready.empty()) return wait_ready(scan, timeout, lock, error);
+        if (queue_ready.empty()) return wait_ready(c, scan, timeout, lock, error);
         if (timeout < 0 || timeout > kqueue_wait_limit_ns) {
             odd = queue_ready.begin()->first;
             return 1;
         }
         sample_queues();
-        int found = wait_ready(scan, timeout, lock, error);
+        int found = wait_ready(c, scan, timeout, lock, error);
         if (!found && !error && timeout) {
             sample_queues();
             found = scan();
@@ -169,7 +183,7 @@ bool KernelFiles::poll_call(Cpu& c, int64_t syscall, std::unique_lock<std::mutex
         const auto ms = int32_t(c.x(2));
         const int found = wait_with_queues(scan, ms < 0 ? -1 : int64_t(ms) * 1000000);
         if (odd >= 0) return unsupported(odd);
-        if (error) return fail(error);
+        if (error) return fail(4); // sys_generic.c: poll and select never restart
         return count && !mem.write(c.x(0), fds.data(), count * sizeof(PollFd)) ? fail(14) : done(found);
     }
     // select (93, 407) takes a timeval, pselect (394, 395) a timespec and a signal mask.
@@ -208,8 +222,10 @@ bool KernelFiles::poll_call(Cpu& c, int64_t syscall, std::unique_lock<std::mutex
         for (int fd = 0; fd < count; ++fd) {
             const uint32_t bit = 1u << (fd % 32);
             if (!((wanted[0][fd / 32] | wanted[1][fd / 32] | wanted[2][fd / 32]) & bit)) continue;
-            const int state = queue_state(fd, ready_events(fd));
+            int state = queue_state(fd, ready_events(fd));
             if (state < 0) { odd = fd; return 1; }
+            if (const auto it = descriptors_.find(fd); it != descriptors_.end() && it->second.file->pipe && it->second.file->pipe->fifo)
+                state = fifo_ready(*it->second.file);
             if (state & poll_nval) { bad = true; return 1; }
             const std::array<int, 3> bits{poll_in | poll_hup | poll_err, poll_out | poll_hup | poll_err, poll_pri};
             // sys_socket.c soo_select sets SB_SEL until readiness or sowakeup.
@@ -229,7 +245,7 @@ bool KernelFiles::poll_call(Cpu& c, int64_t syscall, std::unique_lock<std::mutex
     const int found = wait_with_queues(scan, timeout);
     if (odd >= 0) return unsupported(odd);
     if (bad) return fail(9);
-    if (error) return fail(error);
+    if (error) return fail(4);
     for (int set = 0; set < 3; ++set)
         if (c.x(1 + set) && words && !mem.write(c.x(1 + set), result[set].data(), words * 4)) return fail(14);
     return done(found);

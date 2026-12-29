@@ -19,7 +19,7 @@ def main():
     args = parser.parse_args()
     app = build_system_sample("NativeServiceSignal", "service_signal.m", "-framework", "Foundation")
     result = subprocess.run([str(args.runner.resolve()), str(app), "--dyld-cache", str(args.cache.resolve()),
-                             "--dyld-start", "--exec-timeout-ms", "20000"],
+                             "--dyld-start", "--mute-audio", "--exec-timeout-ms", "20000"],
                             cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
                             timeout=60, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     args.log.parent.mkdir(parents=True, exist_ok=True)

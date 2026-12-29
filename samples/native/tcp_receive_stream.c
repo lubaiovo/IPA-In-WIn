@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include "wait_for_block.h"
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"line %d: %s errno=%d\n",__LINE__,#x,errno); return 1; } } while(0)
 static int peer[2];
 static _Atomic int started, read_done;
@@ -65,7 +66,7 @@ int main(void) {
     pthread_t reader;
     CHECK(!pthread_create(&reader,NULL,read_short,NULL));
     while(!atomic_load(&started))usleep(1000);
-    usleep(30000);
+    CHECK(wait_for_block(reader));
     CHECK(!atomic_load(&read_done));
     low=2;
     CHECK(!setsockopt(peer[1],SOL_SOCKET,SO_RCVLOWAT,&low,sizeof low));

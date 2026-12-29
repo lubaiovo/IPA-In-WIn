@@ -5,7 +5,17 @@
 
 #include "dynarmic/backend/x64/a64_jitstate.h"
 
+#include <cstdlib>
+#include <cstring>
+
+#include <mcl/assert.hpp>
 #include <mcl/bit/bit_field.hpp>
+
+#ifdef _WIN32
+#    define WIN32_LEAN_AND_MEAN
+#    define NOMINMAX
+#    include <windows.h>
+#endif
 
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 
@@ -54,9 +64,65 @@ u32 A64JitState::GetFpcr() const {
     return fpcr;
 }
 
+static A64JitState::Target* NewTargets() {
+    const size_t size = sizeof(A64JitState::Target) * A64JitState::kTargets;
+#ifdef _WIN32
+    // Zeroed pages that cost nothing until an entry is written.
+    auto* const table = static_cast<A64JitState::Target*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    auto* const table = static_cast<A64JitState::Target*>(std::calloc(1, size));
+#endif
+    ASSERT(table);
+    // An empty entry has PC 0, which belongs in the first one: only there
+    // could it be found. That one starts with a PC of the last entry.
+    table[0].pc = ~u64(0);
+    return table;
+}
+
+void A64JitState::UseTargets() {
+    for (const TargetMode& mode : target_modes) {
+        if (mode.targets && mode.dispatch_fpcr == dispatch_fpcr) {
+            targets = mode.targets;
+            return;
+        }
+    }
+    for (TargetMode& mode : target_modes) {
+        if (!mode.targets) {
+            mode = {dispatch_fpcr, NewTargets()};
+            targets = mode.targets;
+            return;
+        }
+    }
+    // More modes than tables: the oldest one starts over.
+    TargetMode& mode = target_modes[next_target_mode++ % target_modes.size()];
+    std::memset(static_cast<void*>(mode.targets), 0, sizeof(Target) * kTargets);
+    mode.targets[0].pc = ~u64(0);
+    mode.dispatch_fpcr = dispatch_fpcr;
+    targets = mode.targets;
+}
+
+void A64JitState::FreeTargets() {
+    for (TargetMode& mode : target_modes) {
+        if (!mode.targets) continue;
+#ifdef _WIN32
+        VirtualFree(mode.targets, 0, MEM_RELEASE);
+#else
+        std::free(mode.targets);
+#endif
+        mode = {};
+    }
+    targets = nullptr;
+}
+
 void A64JitState::SetFpcr(u32 value) {
     fpcr = value & FPCR_MASK;
-    dispatch_fpcr = static_cast<u64>(fpcr & A64::LocationDescriptor::fpcr_mask) << A64::LocationDescriptor::fpcr_shift;
+    const u64 dispatch = static_cast<u64>(fpcr & A64::LocationDescriptor::fpcr_mask) << A64::LocationDescriptor::fpcr_shift;
+    if (dispatch != dispatch_fpcr || !targets) {
+        // Return predictions and indirect destinations are found by PC alone.
+        dispatch_fpcr = dispatch;
+        returns_stale = 1;
+        UseTargets();
+    }
 
     asimd_MXCSR &= 0x0000003D;
     guest_MXCSR &= 0x0000003D;

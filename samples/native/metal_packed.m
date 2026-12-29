@@ -27,7 +27,8 @@ int main(void) {
         id<MTLTexture> output = [device newTextureWithDescriptor:desc];
         for (unsigned i = 0; i < 4; ++i) {
             desc.width = desc.height = 2;
-            desc.usage = MTLTextureUsageShaderRead;
+            // As OpenGL ES asks for every texture: not every adapter draws to these formats, sampling must work anyway.
+            desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
             desc.pixelFormat = formats[i];
             id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
             uint16_t pixels[] = {1,2,0xbeef,3,words[i],0xfeed};

@@ -7,7 +7,9 @@
 // alert is composited as planes over a Metal drawable. With ALERT_CARD a small
 // drawable sits in a rounded card instead: the window is composed over the
 // display, the drawable a plane at its place; a half-transparent bar at the
-// bottom holds a blur effect view over a red|green edge.
+// bottom holds a blur effect view over a red|green edge. ALERT_SCALE=N draws
+// the full-screen drawable at N pixels per point instead of the screen's 3,
+// as video players and games at a lower render scale do.
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -65,7 +67,8 @@ static void dump(CALayer* layer, int depth) {
         CAMetalLayer* metal = [CAMetalLayer layer];
         metal.device = MTLCreateSystemDefaultDevice();
         metal.frame = root.view.bounds;
-        metal.drawableSize = CGSizeMake(root.view.bounds.size.width * 3, root.view.bounds.size.height * 3);
+        const double pixels = getenv("ALERT_SCALE") ? atof(getenv("ALERT_SCALE")) : 3;
+        metal.drawableSize = CGSizeMake(root.view.bounds.size.width * pixels, root.view.bounds.size.height * pixels);
         if (card) {
             // A red card with rounded corners at 40,40 200x200 that clips a
             // square green drawable: aspect fill of a 220x100 frame at

@@ -1,4 +1,5 @@
 #include "cpu.h"
+#include "shared_cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -7,14 +8,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
 
 #include "bridge.h"
 #include "layout.h"
+#include "main_svc_trace.h"
 #include "guest_process.h"
 #include "profiler.h"
+#include "quiescence.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -22,6 +26,7 @@
 #include <intrin.h>
 #include <windows.h>
 #endif
+#include "host_schedule.h"
 
 namespace ipa {
 
@@ -38,7 +43,93 @@ constexpr HaltReason kHaltFault = HaltReason::UserDefined3;
 constexpr HaltReason kHaltThreadExit = HaltReason::UserDefined4;
 constexpr HaltReason kHaltResetPcs = HaltReason::UserDefined5;
 constexpr HaltReason kHaltSuspend = HaltReason::UserDefined6;
-constexpr uint32_t kTimebaseHz = 24000000;  // iOS arm64 mach_absolute_time frequency
+
+// Diagnostic only. Buffer slow foreground calls in memory; no file I/O,
+// symbol lookup or guest memory reads during a call. The outer SVC includes
+// re-entrant callbacks and waits to rejoin the JIT quiescence generation.
+struct MainCalls {
+    struct Call {
+        uint64_t start, end, mutex_ns, cv_ns;
+        int64_t number;
+        bool bridge;
+    };
+    static constexpr uint64_t threshold = 100000; // ns
+    std::vector<Call> slow;
+    uint64_t count = 0, total_ns = 0, lost = 0;
+    static uint64_t now() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void report(uint32_t pid) const {
+        std::fprintf(stderr, "[main-svc] version=1 pid=%u count=%llu total_ns=%llu threshold_ns=%llu kept=%zu lost=%llu\n",
+                     pid,count,total_ns,threshold,slow.size(),lost);
+        for (const auto& r : slow)
+            std::fprintf(stderr, "[main-call] pid=%u start_ns=%llu end_ns=%llu kind=%s number=%lld mutex_ns=%llu cv_ns=%llu\n",
+                         pid,r.start,r.end,r.bridge ? "bridge" : "svc",r.number,r.mutex_ns,r.cv_ns);
+    }
+};
+thread_local MainCalls* main_calls = nullptr;
+
+struct MainCall {
+    MainCalls* trace;
+    MainSvcTiming timing;
+    uint64_t start;
+    int64_t number;
+    bool bridge;
+    MainCall(Cpu& cpu, uint32_t swi) : trace(main_calls) {
+        if (!trace) return;
+        main_calls = nullptr;
+        bridge = swi == kBridgeSvc;
+        number = bridge ? int64_t(cpu.x(16)) : arm64_svc_number(cpu.x(16));
+        main_svc_timing = &timing;
+        start = MainCalls::now();
+    }
+    ~MainCall() {
+        if (!trace) return;
+        const uint64_t end = MainCalls::now(), elapsed = end-start;
+        main_svc_timing = nullptr;
+        main_calls = trace;
+        ++trace->count;
+        trace->total_ns += elapsed;
+        if (elapsed < MainCalls::threshold) return;
+        if (trace->slow.size() == trace->slow.capacity()) { ++trace->lost; return; }
+        trace->slow.push_back({start,end,timing.mutex_ns,timing.cv_ns,number,bridge});
+    }
+};
+
+// IPA_TRACE_STALLS: what the main thread of the App waited for, 20 ms or longer, outside of its run loop. With the
+// return addresses, which a profile has too, but a profile makes everything slower.
+struct MainWait {
+    static inline const bool on = std::getenv("IPA_TRACE_STALLS") != nullptr;
+    Cpu& cpu;
+    const uint64_t start = MainCalls::now();
+    const int64_t number;
+    MainWait(Cpu& c, uint32_t swi) : cpu(c), number(swi == kBridgeSvc ? 100000 + int64_t(c.x(16)) : arm64_svc_number(c.x(16))) {}
+    ~MainWait() {
+        const uint64_t end = MainCalls::now();
+        if (end - start < 20'000'000) return;
+        std::string line = "[main-wait] pid=" + std::to_string(cpu.proc.pid) + " ms=" + std::to_string((end - start) / 1'000'000) +
+                           " number=" + std::to_string(number) + " end_us=" +
+                           std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) +
+                           " stack=";
+        char text[24];
+        const auto add = [&](uint64_t address) {
+            std::snprintf(text, sizeof text, "%llx,", (unsigned long long)(address & 0x7FFFFFFFFFull));
+            line += text;
+        };
+        add(cpu.pc());
+        add(cpu.x(30));
+        uint64_t fp = cpu.x(29);
+        for (int i = 0; i < 40 && fp && !(fp & 7); ++i) {
+            const auto next = cpu.proc.mem.load<uint64_t>(fp), ret = cpu.proc.mem.load<uint64_t>(fp + 8);
+            if (!next || !ret || !*ret) break;
+            add(*ret);
+            if (*next <= fp) break;
+            fp = *next;
+        }
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
+};
 
 std::string hex(uint64_t v) {
     std::ostringstream s;
@@ -84,29 +175,29 @@ struct ProbeFrame { uint64_t pc, lr; };
 thread_local std::vector<ProbeFrame> probe_frames;
 
 #ifdef _WIN32
-// The task's main thread decides the frame rate of an app. Windows 10 places
-// threads on a hybrid CPU without regard to that. Only this thread is steered:
-// the others are short-lived or wait for it.
-void prefer_performance_cores() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    ULONG size = 0;
-    GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
-    std::vector<uint8_t> bytes(size);
-    if (!size || !GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(bytes.data()), size, &size,
-                                             GetCurrentProcess(), 0)) return;
-    BYTE fastest = 0, slowest = 255;
-    std::vector<ULONG> ids;
-    for (int pass = 0; pass < 2; ++pass)
-        for (size_t at = 0; at < size;) {
-            const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(bytes.data() + at);
-            at += info->Size;
-            if (info->Type != CpuSetInformation) continue;
-            if (!pass) {
-                fastest = std::max(fastest, info->CpuSet.EfficiencyClass);
-                slowest = std::min(slowest, info->CpuSet.EfficiencyClass);
-            } else if (info->CpuSet.EfficiencyClass == fastest) ids.push_back(info->CpuSet.Id);
-        }
-    if (fastest != slowest) SetThreadSelectedCpuSets(GetCurrentThread(), ids.data(), ULONG(ids.size()));
+// Translated code reads and writes guest memory directly (fastmem). The first
+// access to a sparse page faults; dynarmic then calls the checked accessor,
+// which installs the page, and with recompile_on_fastmem_failure recompiles
+// the block so that this access always takes the checked call. A loop that
+// walks fresh pages (dyld binding a large framework's data, a memset of a new
+// allocation) would then pay the call for every later access. This handler
+// runs before dynarmic's: it installs the page and lets the instruction run
+// again. Faults it does not resolve go on to dynarmic as before.
+LONG CALLBACK resolve_sparse_fault(EXCEPTION_POINTERS* info) {
+    const auto* record = info->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    const ULONG_PTR kind = record->ExceptionInformation[0];
+    if (kind != 0 && kind != 1) return EXCEPTION_CONTINUE_SEARCH;
+    GuestThread* thread = GuestThread::current;
+    if (!thread) return EXCEPTION_CONTINUE_SEARCH;
+    // Only translated code: it is in no loaded image. A host function that
+    // faults (holding locks, perhaps) keeps its old outcome.
+    void* image = nullptr;
+    if (RtlPcToFileHeader(record->ExceptionAddress, &image) || image) return EXCEPTION_CONTINUE_SEARCH;
+    const auto& mem = thread->proc.mem;
+    const auto address = uintptr_t(record->ExceptionInformation[1]), base = reinterpret_cast<uintptr_t>(mem.base());
+    if (address < base || address - base >= GuestMemory::kAddressLimit) return EXCEPTION_CONTINUE_SEARCH;
+    return mem.resolve_fastmem_fault(address - base, kind == 1) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 #endif
 
@@ -122,10 +213,17 @@ Cpu::Cpu(Process& p, GuestThread& t, int d) : proc(p), thread(t), depth(d) {
     cfg.processor_id = size_t(t.processor_id);
     cfg.global_monitor = &p.monitor;
     cfg.fastmem_pointer = reinterpret_cast<uintptr_t>(p.mem.base());
+#ifdef _WIN32
+    // IPA_FASTMEM_RECOMPILE=1 (diagnostic): leave every fault to dynarmic.
+    static const PVOID sparse_handler =
+        std::getenv("IPA_FASTMEM_RECOMPILE") ? nullptr : AddVectoredExceptionHandler(1, resolve_sparse_fault);
+    (void)sparse_handler;
+#endif
     cfg.fastmem_address_space_bits = GuestMemory::kAddressBits;
     // Precise: an address outside the guest map reports a fault. Otherwise its
     // unused high bits are dropped with the pointer tag in one instruction.
     cfg.silently_mirror_fastmem = !p.opts.precise_faults;
+    cfg.fastmem_guard = GuestMemory::kGuard;
     cfg.fastmem_exclusive_access = true;
     cfg.recompile_on_fastmem_failure = true;
     cfg.recompile_on_exclusive_fastmem_failure = true;
@@ -133,16 +231,20 @@ Cpu::Cpu(Process& p, GuestThread& t, int d) : proc(p), thread(t), depth(d) {
     cfg.tpidr_el0 = &t.tpidr_el0;
     cfg.enable_cycle_counting = false;
     cfg.wall_clock_cntpct = true;
-    cfg.cntfrq_el0 = kTimebaseHz;
+    cfg.cntfrq_el0 = layout::kTimebaseHz;
     cfg.check_halt_on_memory_access = p.opts.precise_faults;
     cfg.define_unpredictable_behaviour = true;
     cfg.code_cache_size = p.opts.code_cache_mb * 1024 * 1024;
     // One translation of each guest block for all threads of the process.
     cfg.shared_code = p.translations.get(cfg);
     jit_ = std::make_unique<Dynarmic::A64::Jit>(cfg);
+    quiescence_ = p.kernel.quiescence();
+    if (quiescence_) quiescence_->attach(*this);
 }
 
-Cpu::~Cpu() = default;
+Cpu::~Cpu() {
+    if (quiescence_) quiescence_->detach(*this);
+}
 
 double Cpu::d(int i) const {
     const Vector v = jit_->GetVector(size_t(i));
@@ -189,12 +291,13 @@ void Cpu::set_state(const ArmThreadState64& registers, const VectorState& vector
     jit_->SetFpcr(vectors.fpcr);
 }
 
-void Cpu::fault(const std::string& what, uint64_t pc, uint64_t addr) {
+void Cpu::fault(const std::string& what, uint64_t pc, uint64_t addr, bool guest_trap) {
     if (!thread.fault) {
         Fault f;
         f.what = what;
         f.pc = pc;
         f.addr = addr;
+        f.guest_trap = guest_trap;
         f.lr = jit_->GetRegister(30);
         f.backtrace = backtrace(pc) + "registers:";
         for (int i = 0; i < 29; ++i) f.backtrace += (i % 6 ? " x" : "\n  x") + std::to_string(i) + "=" + hex(x(i));
@@ -243,7 +346,14 @@ RunResult Cpu::run(uint64_t pc, uint64_t sp, std::initializer_list<uint64_t> arg
     for (;;) {
         thread.suspension_point(*this);
         if (proc.exiting) return {Stop::Exit, 0};
+        if (thread.deliverable_signals()) {
+            proc.kernel.deliver_pending_signal(*this);
+            if (thread.fault) return {Stop::Fault, 0};
+            if (proc.exiting) return {Stop::Exit, 0};
+        }
+        if (quiescence_) quiescence_->join(observed_generation_);
         const HaltReason hr = jit_->Run();
+        if (quiescence_) observed_generation_.store(Quiescence::idle, std::memory_order_release);
         if (memory_abort_) {
             // The precise memory-abort exit restores the instruction PC before
             // a signal frame is made. Never change JIT state in its callback.
@@ -252,7 +362,7 @@ RunResult Cpu::run(uint64_t pc, uint64_t sp, std::initializer_list<uint64_t> arg
             if (abort.pc) jit_->SetPC(abort.pc);
             const uint64_t at = jit_->GetPC(), link = x(30);
             if (thread.fault || !proc.kernel.memory_exception(*this, abort.address, abort.code, abort.syndrome)) {
-                if (!thread.fault) fault(abort.description, at, abort.address);
+                if (!thread.fault) fault(abort.description, at, abort.address, true); // SIGBUS or SIGSEGV without a handler
                 return {Stop::Fault, 0};
             }
             // A crash handler usually ends the process itself, without a report here.
@@ -554,11 +664,64 @@ void Cpu::host_atomic() {
     fault("host atomic trap for unknown instruction " + hex(w) + " at " + proc.describe(pc), pc, 0);
 }
 
+// The core of the virtual device on which a thread is, for TPIDR_EL0. Two threads that run at the same time should have
+// different ones, so this follows the physical cores of the PC, counted off over those of the device.
+static uint64_t current_cpu_number() {
+#ifdef _WIN32
+    static const std::array<uint8_t, 64> cores = [] {
+        std::array<uint8_t, 64> of{};
+        DWORD size = 0;
+        GetLogicalProcessorInformation(nullptr, &size);
+        std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> all(size / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+        const unsigned count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u); // hw.ncpu (bsd.cpp)
+        unsigned core = 0;
+        if (GetLogicalProcessorInformation(all.data(), &size))
+            for (const auto& each : all) {
+                if (each.Relationship != RelationProcessorCore) continue;
+                for (unsigned i = 0; i < 64; ++i)
+                    if (each.ProcessorMask >> i & 1) of[i] = uint8_t(core % count);
+                ++core;
+            }
+        return of;
+    }();
+    return cores[GetCurrentProcessorNumber() & 63];
+#else
+    return 0;
+#endif
+}
+
 void Cpu::CallSVC(std::uint32_t swi) {
     if (swi == kHostAtomicSvc) {
         host_atomic();
         return;
     }
+    std::optional<IpcMutex::Scope> ipc;
+    if (IpcMutex::tracing) {
+        const auto kind = swi == kBridgeSvc ? IpcMutex::Kind::Bridge
+                        : swi == Hle::kSvcImm ? IpcMutex::Kind::Hle : IpcMutex::Kind::Svc;
+        const int64_t number = kind == IpcMutex::Kind::Svc ? arm64_svc_number(x(16)) : int64_t(x(16));
+        ipc.emplace(IpcMutex::Context{kind, proc.pid, number, thread.exec_main_thread && proc.foreground_application});
+    }
+    std::optional<MainCall> measurement;
+    if (main_calls && swi != Hle::kSvcImm && !(swi == kProbeSvc && !probe_sites().empty()))
+        measurement.emplace(*this,swi);
+    std::optional<MainWait> waited;
+    if (MainWait::on && thread.exec_main_thread && proc.foreground_application && swi != Hle::kSvcImm) waited.emplace(*this, swi);
+    // Host and kernel callbacks can block or reenter via another Cpu. The
+    // outer JIT does not execute guest instructions until this scope exits.
+    struct KernelBoundary {
+        Cpu& cpu;
+        explicit KernelBoundary(Cpu& owner) : cpu(owner) {
+            if (cpu.quiescence_) cpu.observed_generation_.store(Quiescence::idle, std::memory_order_release);
+        }
+        ~KernelBoundary() {
+            if (cpu.quiescence_) cpu.quiescence_->join(cpu.observed_generation_);
+            // xnu-10002.81.5 cswitch.s set_thread_registers: the core and the cluster (always 0 here, hw.nperflevels is 1).
+            // libsyscall/os/tsd.h _os_cpu_number: malloc has a magazine for each core. With one number for all of them,
+            // every thread of an App would take turns at the lock of the first one.
+            cpu.thread.tpidr_el0 = current_cpu_number();
+        }
+    } boundary(*this);
     if (swi == Hle::kSvcImm) {
         const uint64_t id = jit_->GetRegister(16);
         if (id == Hle::kReturnId) {
@@ -629,6 +792,11 @@ void Cpu::CallSVC(std::uint32_t swi) {
         return;
     }
     if (swi == kBridgeSvc) {  // IPAShim bridge (bridge.cpp)
+        struct InBridge {
+            GuestThread& t;
+            explicit InBridge(GuestThread& t) : t(t) { t.in_bridge = true; }
+            ~InBridge() { t.in_bridge = false; }
+        } in_bridge(thread);
         bridge_call(*this);
         return;
     }
@@ -641,9 +809,15 @@ void Cpu::CallSVC(std::uint32_t swi) {
             GuestThread& t;
             explicit InKernel(Cpu& cpu) : t(cpu.thread) {
                 t.enter_kernel(cpu);
-                if (t.workqueue_thread) t.proc.kernel.workqueue_worker_entered(t.kernel_entered_at.load(std::memory_order_relaxed));
+                if (t.workqueue_thread) {
+                    const auto at = t.kernel_entered_at.load(std::memory_order_relaxed);
+                    if (at != UINT64_MAX) t.proc.kernel.workqueue_worker_entered(at);
+                }
             }
-            ~InKernel() { t.leave_kernel(); }
+            ~InKernel() {
+                if (t.cpu_limited.load(std::memory_order_relaxed)) t.block_over_cpu_limit();
+                t.leave_kernel();
+            }
         } in_kernel(*this);
         // Darwin kernel entry: signed w16 >= 0 BSD syscall, w16 < 0 Mach trap;
         // 0x80000000 selects the ARM platform calls (xnu arm64/sleh.c).
@@ -703,9 +877,12 @@ void Cpu::CallSVC(std::uint32_t swi) {
 // A JIT writes code through a writable alias of its executable mapping and then
 // runs sys_icache_invalidate (libplatform cache.s): IC IVAU on each line of the
 // executable addresses. Translations of those lines are made again on next entry.
-// 128 bytes covers hw.cachelinesize and the 64-byte line CTR_EL0 reports.
+// Model a 64-byte I-cache line (CTR_EL0.IminLine = 4, in log2 words),
+// matching the IC IVAU stride of 21D61 libsystem_platform. The 128-byte
+// system cache line need not be the L1 instruction line (xnu-10002.81.5
+// osfmk/arm/cpuid.c reads CSSELR_INSTR separately from DATA_UNIFIED).
 void Cpu::InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, VAddr value) {
-    constexpr uint64_t kLine = 128;
+    constexpr uint64_t kLine = 64;
     if (op == Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU)
         proc.translations.invalidate(value & ~(kLine - 1) & 0x0000FFFFFFFFFFFFull, kLine);
     else
@@ -723,7 +900,7 @@ void Cpu::ExceptionRaised(VAddr pc, Exception exception) {
     case Exception::Breakpoint: {
         uint32_t insn = 0;
         proc.mem.fetch_instructions(pc, &insn, 1);
-        fault("brk #" + hex((insn >> 5) & 0xFFFF) + " (trap) at " + proc.describe(pc), pc, 0);
+        fault("brk #" + hex((insn >> 5) & 0xFFFF) + " (trap) at " + proc.describe(pc), pc, 0, true);
         return;
     }
     case Exception::UnallocatedEncoding:
@@ -740,23 +917,7 @@ void Cpu::ExceptionRaised(VAddr pc, Exception exception) {
     }
 }
 
-uint64_t Cpu::counter_ticks() {
-#ifdef _WIN32
-    static const uint64_t freq = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return uint64_t(f.QuadPart);
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    const uint64_t t = uint64_t(c.QuadPart);
-    return (t / freq) * kTimebaseHz + (t % freq) * kTimebaseHz / freq;
-#else
-    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    return uint64_t(ns / 125) * 3 + uint64_t(ns % 125) * 3 / 125;
-#endif
-}
+uint64_t Cpu::counter_ticks() { return mach_ticks(); } // commpage.cpp
 
 // --- GuestThread -------------------------------------------------------------
 
@@ -767,7 +928,17 @@ GuestThread::GuestThread(Process& p, int id, uint64_t low, uint64_t size, uint64
       stack_size(size),
       block(block_addr),
       tsd(block_addr + kPthreadOffset + kTsdOffset),
-      tpidrro_el0(block_addr + kPthreadOffset + kTsdOffset) {}
+      tpidrro_el0(block_addr + kPthreadOffset + kTsdOffset),
+      host_schedule(std::make_shared<HostSchedule>()) {}
+
+void GuestThread::refresh_host_schedule(bool defer) {
+    // xnu-10002.81.5 osfmk/kern/thread_policy.c thread_policy_update_internal_spinlocked
+    // and thread_qos_policy_params: interactive is above user-initiated (37).
+    // Leave the host priority floor at NORMAL even for DARWIN_BG lock holders.
+    using Role = HostSchedule::Role;
+    host_schedule->request(effective_darwin_bg() ? Role::background :
+                           !time_constraint && effective_priority() > 37 ? Role::interactive : Role::normal, defer);
+}
 
 GuestThread::~GuestThread() {
 #ifdef _WIN32
@@ -792,10 +963,15 @@ RunResult GuestThread::call(uint64_t fn, std::initializer_list<uint64_t> args) {
     }
     // Nested calls run below the interrupted frame (skip the 128-byte red zone).
     const uint64_t sp = d == 0 ? stack_low + stack_size : cpus_[size_t(d - 1)]->sp() - 256;
+    const bool host_call = in_bridge.exchange(false); // guest code runs again
     RunResult r = cpus_[size_t(d)]->run(fn, sp, args);
+    in_bridge = host_call;
     {
         std::lock_guard lock(cpus_mutex_);
         --depth_;
+        // The calling frame is inside a host call, where no restartable range
+        // is live: that answers a request the nested call left without one.
+        reset_pcs_pending = false;
         suspension_changed_.notify_all();
     }
     return r;
@@ -820,9 +996,30 @@ RunResult GuestThread::start(uint64_t entry, uint64_t stack, std::initializer_li
 #endif
     profiler::ThreadScope profiled(*this);
 #ifdef _WIN32
-    if (exec_main_thread) prefer_performance_cores();
+    host_schedule->bind(exec_main_thread, proc.foreground_application);
 #endif
-    RunResult result = cpus_[0]->run(entry, stack, args, true);
+    std::optional<MainCalls> trace;
+    if (exec_main_thread && proc.foreground_application) {
+        const char* value = std::getenv("IPA_TRACE_MAIN_SVC");
+        if (value && !std::strcmp(value,"1")) {
+            trace.emplace().slow.reserve(131072);
+        }
+    }
+    RunResult result;
+    {
+        struct TraceScope {
+            MainCalls* previous = main_calls;
+            ~TraceScope() { main_calls = previous; }
+        } scope;
+        main_calls = trace ? &*trace : nullptr;
+        result = cpus_[0]->run(entry, stack, args, true);
+    }
+    if (trace) trace->report(proc.pid);
+#ifdef _WIN32
+    if (exec_main_thread && proc.foreground_application && std::getenv("IPA_CHECK_LOANS"))
+        std::fprintf(stderr, "[loans] pid=%u made=%llu lent=%lld\n", proc.pid, (unsigned long long)HostSchedule::made.load(),
+                     (long long)HostSchedule::lent.load());
+#endif
     {
         std::lock_guard lock(cpus_mutex_);
         saved_state_ = cpus_[0]->register_state();
@@ -838,6 +1035,12 @@ RunResult GuestThread::start(uint64_t entry, uint64_t stack, std::initializer_li
         proc.kernel.release_thread_exception_ports(*this);
     }
     return result;
+}
+
+void GuestThread::release_cpus() {
+    std::vector<std::unique_ptr<Cpu>> cpus;
+    std::lock_guard lock(cpus_mutex_);
+    if (depth_ < 0) cpus.swap(cpus_);
 }
 
 void GuestThread::request_exit() {
@@ -875,13 +1078,45 @@ int GuestThread::resume() {
     return 0;
 }
 
+// xnu-10002.81.5 osfmk/kern/thread_act.c thread_abort_safely,
+// thread_apc_ast and sched_prim.c thread_mark_wait_locked. A running
+// user thread has already passed the return-to-user AST boundary: no
+// interruption of a future trap. In kernel, the pending bit also covers
+// the interval before a safe wait is registered. Never unpark a suspended
+// user thread and never turn this into pthread cancellation.
+int GuestThread::abort_safely(bool signal_ast) {
+    std::lock_guard lock(cpus_mutex_);
+    if (finished || proc.exiting) return 37; // KERN_TERMINATED
+    if (in_kernel) safe_abort_.store(true, std::memory_order_relaxed);
+    // check_actforsig sets AST_BSD even when the target isn't sleeping.
+    // Only the owning CPU builds a signal frame at the return-to-user boundary.
+    if (signal_ast && depth_ >= 0) cpus_[size_t(depth_)]->request_suspend();
+    return 0;
+}
+
 void GuestThread::enter_kernel(Cpu& cpu) {
     std::lock_guard lock(cpus_mutex_);
     // Like the EL0 exception frame: capture arguments before kernel code
     // changes return registers, including when a wait releases the IPC lock.
-    saved_state_ = cpu.register_state();
-    kernel_entered_at.store(Cpu::counter_ticks(), std::memory_order_relaxed);
+    // Construct the trivial ARM state directly in its slot. Assignment makes
+    // MSVC copy the whole 272-byte result from a second frame on the stack.
+    ::new (&saved_state_) ArmThreadState64(cpu.register_state());
+    // XNU 10002.81.5 sys_ulock_wait2: waits marked WORKQ_DATA_CONTENTION
+    // use THREAD_WAIT_NOREPORT (kern_types.h). Do not count this worker
+    // as stalled, even when a different worker triggers a timer recheck.
+    // arm/systemcalls.c: for indirect BSD calls the operation is in x1.
+    // Only workers can appear in workqueue_running_ (workqueue.cpp).
+    // Other threads have no stalled window to start on kernel entry.
+    if (workqueue_thread) {
+        const auto& x = saved_state_.x;
+        const auto svc = arm64_svc_number(x[16]);
+        const auto number = svc ? svc : int32_t(uint16_t(x[0]));
+        const bool no_report = (number == 515 || number == 544) && (x[svc ? 0 : 1] & 0x10000u);
+        kernel_entered_at.store(no_report ? UINT64_MAX : Cpu::counter_ticks(), std::memory_order_relaxed);
+    }
     in_kernel = true;
+    // A signal may have raced the last guest instruction before this trap.
+    if (deliverable_signals()) safe_abort_.store(true, std::memory_order_relaxed);
     if (user_stop_count_) suspension_changed_.notify_all();
 }
 
@@ -889,6 +1124,22 @@ void GuestThread::leave_kernel() {
     std::unique_lock lock(cpus_mutex_);
     if (user_stop_count_)
         suspension_changed_.wait(lock, [&] { return !user_stop_count_ || proc.exiting; });
+    if (safe_abort_pending()) safe_abort_.store(false, std::memory_order_relaxed);
+    if (new_registers_ || new_vectors_) {
+        // The saved context was replaced during the call, whose result still goes
+        // to x0, x1 and the carry flag (arm_prepare_syscall_return, mach_syscall).
+        auto& cpu = *cpus_[size_t(depth_)];
+        const auto now = cpu.register_state();
+        auto next = new_registers_.value_or(now);
+        next.x[0] = now.x[0];
+        if (arm64_svc_number(saved_state_.x[16]) >= 0) {
+            next.x[1] = now.x[1];
+            next.cpsr = (next.cpsr & ~(1u << 29)) | (now.cpsr & (1u << 29));
+        }
+        cpu.set_state(next, new_vectors_ ? *new_vectors_ : cpu.vector_state());
+        new_registers_.reset();
+        new_vectors_.reset();
+    }
     in_kernel = false;
 }
 
@@ -915,8 +1166,31 @@ std::optional<ArmThreadState64> GuestThread::stopped_state() {
     return {};
 }
 
+bool GuestThread::set_stopped_state(const ArmThreadState64* registers, const VectorState* vectors) {
+    std::lock_guard lock(cpus_mutex_);
+    if (depth_ < 0) return false;
+    // arm64/status.c thread_state64_to_saved_state: only the flags of the CPSR.
+    const auto merged = [&](uint32_t cpsr) {
+        auto state = *registers;
+        state.cpsr = (cpsr & ~0xf0000000u) | (state.cpsr & 0xf0000000u);
+        state.flags = 1;
+        return state;
+    };
+    auto& cpu = *cpus_[size_t(depth_)];
+    if (parked_) { // waits in suspension_point, outside of its translated code
+        const auto now = cpu.register_state();
+        cpu.set_state(registers ? merged(now.cpsr) : now, vectors ? *vectors : cpu.vector_state());
+        return true;
+    }
+    if (!in_kernel) return false;
+    if (registers) saved_state_ = *(new_registers_ = merged(saved_state_.cpsr));
+    if (vectors) new_vectors_ = *vectors;
+    return true;
+}
+
 VectorState GuestThread::stopped_vectors() {
     std::lock_guard lock(cpus_mutex_);
+    if (new_vectors_) return *new_vectors_;
     return depth_ >= 0 ? cpus_[size_t(depth_)]->vector_state() : VectorState{};
 }
 
@@ -926,23 +1200,36 @@ void GuestThread::prepare_pthread(const ArmThreadState64& initial, bool suspende
     user_stop_count_ = suspended ? 1 : 0;
 }
 
-// Diagnostics: a thread created but not yet started has no CPU context.
-std::string GuestThread::stopped_backtrace() const {
-    std::lock_guard lock(cpus_mutex_);
-    if (cpus_.empty()) return "  (not started)\n";
-    return cpus_[0]->backtrace(cpus_[0]->pc());
-}
-
-std::string GuestThread::stopped_trap_arguments() const {
-    std::lock_guard lock(cpus_mutex_);
-    if (cpus_.empty()) return "none (not started)";
-    const auto& c = *cpus_[0];
+GuestThread::StopSnapshot GuestThread::stop_snapshot() {
+    // cpus_mutex_ guards the vector, not a running JIT's registers. Obtain
+    // one kernel entry, suspension or final state. Drop the CPU lock before
+    // acquiring any VM locks or resolving symbols.
+    const auto state = stopped_state();
+    if (!state) return {"none (running)", "  (running)\n"};
+    if (!state->pc && !state->sp) return {"none (not started)", "  (not started)\n"};
+    const auto& x = state->x;
     char text[200];
-    std::snprintf(text, sizeof text, "w16=%d x16=%llx x0..x6=%llx %llx %llx %llx %llx %llx %llx", arm64_svc_number(c.x(16)), (unsigned long long)c.x(16),
-                  (unsigned long long)c.x(0), (unsigned long long)c.x(1), (unsigned long long)c.x(2),
-                  (unsigned long long)c.x(3), (unsigned long long)c.x(4), (unsigned long long)c.x(5),
-                  (unsigned long long)c.x(6));
-    return text;
+    std::snprintf(text, sizeof text, "w16=%d x16=%llx x0..x6=%llx %llx %llx %llx %llx %llx %llx",
+                  arm64_svc_number(x[16]), (unsigned long long)x[16],
+                  (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
+                  (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5],
+                  (unsigned long long)x[6]);
+    std::string frames = "  #0 " + proc.describe(state->pc) + "\n  #1 " + proc.describe(x[30]) + "\n";
+    // A peer can resume during unwinding. Confine atomic frame reads to
+    // the readable region containing the sampled SP.
+    const auto stack = proc.mem.region_at(state->sp);
+    uint64_t fp = x[29];
+    for (int i = 2; i < 64 && stack && (stack->prot & kProtRead) &&
+         !(fp & 7) && fp >= state->sp && stack->size >= 16 &&
+         fp - stack->start <= stack->size - 16; ++i) {
+        const auto next = proc.mem.read_atomic(fp, 8);
+        const auto ret = proc.mem.read_atomic(fp + 8, 8);
+        if (!next || !ret || !*ret) break;
+        frames += "  #" + std::to_string(i) + " " + proc.describe(*ret & 0x7fffffffffull) + "\n";
+        if (*next <= fp) break;
+        fp = *next;
+    }
+    return {text, std::move(frames)};
 }
 
 }  // namespace ipa

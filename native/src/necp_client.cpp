@@ -10,11 +10,32 @@
 namespace ipa {
 namespace {
 // xnu-10002.81.5 bsd/net/necp.h and necp_client.c::necp_client_parse_parameters.
-// Without --network this guest has no IP interfaces/routes. With --network,
+// Without --network this guest has lo0 and no other route. With --network,
 // necp_online_result selects a real host route. Neither mode installs NECP rules.
 // necp.c looks at the endpoint family, port and (for AF_UNSPEC) endpoint type.
-// No interface/route or socket policy matches ordinary remote endpoints here.
-// Loopback has a separate policy bypass returning lo_ifp, which is not modeled.
+// No route or socket policy matches ordinary remote endpoints without a network.
+// NECP_CLIENT_PARAMETER_REMOTE_ADDRESS / REMOTE_ENDPOINT on this device itself.
+bool loopback_remote(const std::vector<uint8_t>& parameters) {
+    bool loopback = false; // the last one counts, as in necp_client_parse_parameters
+    for (size_t at = 0; parameters.size() - at >= 5;) {
+        const uint8_t type = parameters[at];
+        uint32_t size;
+        std::memcpy(&size, &parameters[at + 1], 4);
+        at += 5;
+        if (size > parameters.size() - at) break;
+        const size_t skip = type == 13;
+        if ((type == 13 || type == 201) && size >= 28 + skip) {
+            const uint8_t* a = &parameters[at + skip];
+            const bool v4 = a[0] == 16 && a[1] == 2, v6 = a[0] == 28 && a[1] == 30;
+            // necp.c:7661 looks the address up in the routing table. The wildcard, which
+            // connect() turns into this device (in_pcbladdr), matches only a default route.
+            if (v4 || v6) loopback = loopback_destination({a, a[0]}) &&
+                std::any_of(a + (v4 ? 4 : 8), a + (v4 ? 8 : 24), [](uint8_t b) { return b != 0; });
+        }
+        at += size;
+    }
+    return loopback;
+}
 std::string unsupported_address_parameter(uint8_t type, const uint8_t* value, size_t length) {
     // The packed necp_policy_condition_addr has a prefix byte before the
     // 28-byte sockaddr union. XNU ignores that prefix for client queries.
@@ -26,18 +47,10 @@ std::string unsupported_address_parameter(uint8_t type, const uint8_t* value, si
         std::memcpy(&endpoint_type, data + 4, sizeof(endpoint_type));
         if (endpoint_type == 6) return "NECP application service endpoint policy";
     }
-    // necp_client_address_is_valid and necp_addr_is_loopback from xnu-10002.81.5.
-    static const uint8_t ipv4[] = {127,0,0,1};
-    static const uint8_t ipv6[] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-    static const uint8_t mapped[] = {0,0,0,0,0,0,0,0,0,0,255,255,127,0,0,1};
-    if ((data[0] == 16 && data[1] == 2 && !std::memcmp(data+4, ipv4, sizeof(ipv4))) ||
-        (data[0] == 28 && data[1] == 30 &&
-         (!std::memcmp(data+8, ipv6, sizeof(ipv6)) || !std::memcmp(data+8, mapped, sizeof(mapped)))))
-        return "NECP loopback interface and route";
     return {};
 }
 
-std::string unsupported_parameter(const Process& p, const std::vector<uint8_t>& bytes) {
+std::string unsupported_parameter(const std::vector<uint8_t>& bytes) {
     for (size_t at = 0; bytes.size() - at >= 5;) {
         const uint8_t type = bytes[at];
         uint32_t length;
@@ -83,13 +96,22 @@ std::string unsupported_parameter(const Process& p, const std::vector<uint8_t>& 
         // flows of the client and do not take part in path selection
         // (necp_client_add stores parent_client_id for a later claim).
         case 140: case 150: case 230: break;
-        case 8: case 100: case 111:
-            if (!p.opts.network) return "NECP interface selection";
-            break;
+        // xnu-10002.81.5 necp_client.c necp_client_parse_parameters:
+        // PROHIBIT_INTERFACE (100) and REQUIRE_IF_TYPE (111) only take
+        // interfaces away (necp_ifnet_matches_parameters). Offline there is
+        // no routable interface to take away: the path stays unsatisfied.
+        case 100: case 111: break;
+        // xnu-10002.81.5 necp.h: 8 is ALL_INTERFACES, a condition that only policies have, and both parsers of the
+        // parameters skip it. 9 is BOUND_INTERFACE: necp_bound_interface.
+        case 8: case 9: break;
+        // necp.h BROWSE_DESCRIPTOR. Neither necp_client_parse_parameters
+        // nor necp_application_find_policy_match_internal treats this
+        // opaque descriptor as a remote address. Keep it for COPY_PARAMETERS.
+        case 202: break;
         case 12: case 13: // LOCAL_ADDRESS, REMOTE_ADDRESS
         case 200: case 201: { // LOCAL_ENDPOINT, REMOTE_ENDPOINT
             auto missing = unsupported_address_parameter(type, value, length);
-            if (!missing.empty() && (!p.opts.network || missing != "NECP loopback interface and route")) return missing;
+            if (!missing.empty()) return missing;
             break;
         }
         // For both TLVs the 21D61 client parser's signed jump offsets at
@@ -108,6 +130,13 @@ std::string unsupported_parameter(const Process& p, const std::vector<uint8_t>& 
             constexpr uint32_t offline_flags =
                 0x1 | 0x4 | 0x10 | 0x20 | 0x40 | 0x80 | 0x1000 | 0x2000 | // multipath, interface restrictions, ECN, TFO, fallback
                 0x10000 | 0x20000 | 0x40000 | 0x80000 | 0x100000 | 0x200000 | // tracker, direct socket access, initiator, content, silent, approved
+                // necp_client.c necp_update_client_result (4492, 4522, 4775):
+                // BROWSE uses normal route viability and allows multiple flows.
+                // necp_client_add_browse_interface_options adds options only
+                // for browse agents. This device has none. DNS-SD requests
+                // use the separate mDNSResponder socket and its trust check.
+                0x2 | // NECP_CLIENT_PARAMETER_FLAG_BROWSE
+                0x100 | // necp.h ONLY_PRIMARY_REQUIRES_TYPE (necp_online_result)
                 0x400000 | 0x1000000 | 0x2000000; // no wake, privacy, search
             if (flags & ~offline_flags) return "NECP client flags " + std::to_string(flags);
             break;
@@ -248,12 +277,18 @@ int NecpDescriptor::action(Cpu& c, uint64_t& copied, std::string& unsupported) {
     const auto op = uint32_t(c.x(1));
     const uint64_t id_addr = c.x(2), id_len = c.x(3), buf = c.x(4), length = c.x(5);
     std::lock_guard lock(mutex_);
-    if (c.proc.opts.network && op == 9) {
+    // xnu-10002.81.5 net/necp.h and necp_client.c necp_client_action.
+    // Only ordinary client fds are created. necp_client_list checks the
+    // buffer before OBSERVER; copy_client_update requires PUSH_OBSERVER.
+    if (op == 5) return !buf || length < sizeof(uint32_t) ? 22 : 13;
+    if (op == 10) return 45; // deprecated SET_STATISTICS, SKYWALK
+    if (op == 15 || !op || op > 23) return 22;
+    if (op == 9) {
         if (!id_addr || id_len != 4 || !buf || length < 116) return 22;
         auto index = c.proc.mem.load<uint32_t>(id_addr);
         if (!index) return 14;
         if (!*index) return 2;
-        auto details = network_interface_details(*index);
+        auto details = network_interface_details(*index, c.proc.opts.network);
         return c.proc.mem.write(buf, details.data(), details.size()) ? 0 : 14;
     }
     Id id{};
@@ -262,11 +297,16 @@ int NecpDescriptor::action(Cpu& c, uint64_t& copied, std::string& unsupported) {
         Client client;
         client.parameters.resize(size_t(length));
         if (!c.proc.mem.read(buf, client.parameters.data(), size_t(length))) return 14;
-        unsupported = unsupported_parameter(c.proc, client.parameters);
+        unsupported = unsupported_parameter(client.parameters);
         if (!unsupported.empty()) return 0;
         do { id = new_id(); } while (clients.contains(id));
-        if (c.proc.opts.network) {
-            client.online_result = necp_online_result(id, client.parameters, unsupported);
+        // Offline only a loopback endpoint has a route, and a path that is bound to lo0 or its address needs none;
+        // every other path is the constant unsatisfied result below.
+        const auto local = necp_local_address(client.parameters);
+        client.routed = c.proc.opts.network || loopback_remote(client.parameters) ||
+            necp_bound_interface(client.parameters, false) || (!local.empty() && loopback_destination(local));
+        if (client.routed) {
+            client.online_result = necp_online_result(id, client.parameters, c.proc.opts.network, unsupported);
             if (!unsupported.empty()) return 0;
         }
         if (!c.proc.mem.write(id_addr, id.data(), id.size())) return 14;
@@ -388,8 +428,8 @@ int NecpDescriptor::action(Cpu& c, uint64_t& copied, std::string& unsupported) {
         copied = client.parameters.size();
         return 0;
     }
-    if (c.proc.opts.network) {
-        auto result = necp_online_result(it->first, client.parameters, unsupported);
+    if (client.routed) {
+        auto result = necp_online_result(it->first, client.parameters, c.proc.opts.network, unsupported);
         if (!unsupported.empty()) return 0;
         if (result != client.online_result) {
             client.online_result = std::move(result);

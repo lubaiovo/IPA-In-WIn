@@ -3,6 +3,7 @@
 // dx.op.* operations and pointers become a resource plus a byte offset.
 // DXIL rules: microsoft/DirectXShaderCompiler docs/DXIL.rst.
 #include "air_to_dxil.h"
+#include "../guest/shim/metal_bridge.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -21,7 +22,11 @@ namespace {
 [[noreturn]] void unsupported(const std::string& what) { throw std::runtime_error("AIR " + what + " is not supported"); }
 
 // Scalar codes: b i1, c i8 (kept in an i32, upper bits zero), s i16, i i32,
-// l i64 (only the low 32 bits, see binary()), h half, f float.
+// l i64 (address-only arithmetic can stay i32), h half, f float. An integer of
+// another width below 32 bits (LLVM narrows the value of a switch to i3, i31 and
+// so on) is 0x80 | bits, and kept as c is. narrow() gives the width of those two.
+unsigned narrow(char code) { return code == 'c' ? 8 : uint8_t(code) & 0x80 ? uint8_t(code) & 0x7f : 0; }
+uint32_t low_bits(unsigned width) { return (1u << width) - 1; }
 bool is_float(char code) { return code == 'h' || code == 'f'; }
 unsigned scalar_size(char code) {
     switch (code) { case 'b': case 'c': return 1; case 's': case 'h': return 2; case 'l': return 8; default: return 4; }
@@ -57,9 +62,9 @@ uint16_t to_half(float f) {
 }
 std::string bits_literal(char code, uint64_t bits) {
     char text[24];
+    if (const auto width = narrow(code)) return str(int64_t(bits & low_bits(width)));
     switch (code) {
     case 'b': return bits & 1 ? "true" : "false";
-    case 'c': return str(int64_t(bits & 255));
     case 's': return str(int16_t(bits));
     case 'h': std::snprintf(text, sizeof text, "0xH%04X", unsigned(bits & 0xffff)); return text;
     case 'f': return float_literal(std::bit_cast<float>(uint32_t(bits)));
@@ -77,17 +82,27 @@ struct Value {
     int64_t offset = 0;
     struct Pointer { int root; std::string dynamic; int64_t offset; };
     std::map<size_t, Pointer> pointers; // pointer leaves inside SSA aggregates
+    // A pointer that is one of several textures or samplers, picked at run
+    // time (a phi or select): the roots it may take, `dynamic` holding the
+    // position of the one taken.
+    std::vector<int> choices;
+    // The same for a pointer into one of several buffers: `which` holds the
+    // position, `dynamic` and `offset` stay the byte offset. A shader that
+    // writes `constant float4& c = x ? first : second` compiles to this.
+    std::vector<int> buffers = {};
+    std::string which = {};
 };
 
 struct TextureShape {
     unsigned kind = 0, coordinates = 0, offsets = 0;
     bool array = false, samples = false;
+    bool faces = false; // a cube as a 2D array of its faces (writable)
     // DXIL resource kind to D3D_SRV_DIMENSION
     unsigned dimension() const { constexpr unsigned map[] = {0, 2, 4, 6, 8, 9, 3, 5, 7, 10, 1}; return map[kind]; }
 };
 
 struct Root {
-    enum Kind { Buffer, Texture, Sampler, Array } kind;
+    enum Kind { Buffer, Texture, Sampler, Array, Control } kind;
     // Buffer, Texture, Sampler
     unsigned slot = 0;
     bool writable = false, comparison = false;
@@ -101,8 +116,9 @@ struct Root {
     unsigned space = 0;
     bool constant = false;
     std::vector<uint8_t> image; // constant: contents, read as literals at static offsets
-    bool integer_sampler = false;
+    bool integer_sampler = false, float_sampler = false; // Sampler: what the textures it samples hold
     bool null_texture = false;  // Texture: air.get_null_texture_*, no resource
+    bool ordered = false;       // Texture: a rasterizer ordered view (colour attachment)
     std::string sampler_state;  // Sampler: constexpr sampler, s register in space 2
     bool pixel = false;         // Sampler: constexpr sampler with coord::pixel
     // A member of the argument buffer bound at buffer index group: its
@@ -117,6 +133,8 @@ struct Root {
     // A writable texture at mipmap level k: one UAV per level, register k of
     // space 16 + the Metal texture index `mip_of` (see mip_level).
     int mip_of = -1;
+    std::string buffer_bias; // byte offset decoded from the root constants
+    bool write_only = false; // no reads that could observe unquantized staged writes
 };
 
 // AIR constexpr sampler state: a 64-bit constant in address space 2 that
@@ -141,8 +159,8 @@ struct Root {
 // inttoptr constant instead of a listed global) carry 0x8000000000080000 or
 // 0x8000000000000000 there: the fields that later versions added are zero.
 // Every such state seen has mip_filter::none.
-// Values outside these have not been seen, so they stop translation instead
-// of being guessed. The result is a d3d12_draw.cpp constant_sampler() term
+// Values outside these are not guessed: Translator::constant_sampler marks
+// the function unexecutable (a draw or dispatch with it stops). The result is a d3d12_draw.cpp constant_sampler() term
 // list; coord::pixel is applied by the shader and reported separately.
 std::string constant_sampler_terms(uint64_t state, bool& pixel, bool& comparison) {
     const auto fail = [&]() -> std::string {
@@ -190,13 +208,27 @@ std::string constant_sampler_terms(uint64_t state, bool& pixel, bool& comparison
     return terms;
 }
 
+// An i64 used only for GEP and truncation needs no Int64ShaderOps. If an
+// operation observes the upper half, restart with full-width SSA, including
+// producers in loops and inlined calls. No emitted code has escaped yet.
+struct NeedInt64 {};
+// [[threadgroup(n)]] arguments can be reinterpreted (float* as half*).
+// A word read/modify/write would lose a neighbouring thread's half store.
+struct NeedShortCells { unsigned slot; };
 class Translator {
 public:
-    Translator(Module& module, const TranslateOptions& options) : m_(module), options_(options) {}
+    Translator(Module& module, const TranslateOptions& options, bool wide = false, uint32_t short_cells = 0)
+        : m_(module), options_(options), wide_(wide), short_cells_(short_cells) {}
     Translation run();
 private:
     Module& m_;
     const TranslateOptions& options_;
+    const bool wide_;
+    const uint32_t short_cells_;
+    void need_int64() const { if (!wide_) throw NeedInt64{}; }
+    std::string bits_literal(char c, uint64_t bits) const {
+        return wide_ && c == 'l' ? str(int64_t(bits)) : ipa::air::bits_literal(c, bits);
+    }
     Translation out_;
 
     // Function text. Phi operands are known only after the whole function.
@@ -206,29 +238,58 @@ private:
     unsigned next_ = 0;
     std::map<std::string, std::string> declarations_;
     std::string globals_;
-    std::vector<std::pair<std::string, std::string>> constant_globals_; // name, declaration: emitted when used
+    std::vector<std::pair<std::string, std::string>> constant_globals_; // name, declaration (constant or groupshared): emitted when used
     std::map<std::string, std::string> types_;
     bool uses_half_ = false, uses_raw_ = false, uses_uav_ = false, loads_uav_ = false;
+    struct OrderedRoot { int root; std::string x, y; };
+    std::map<unsigned, OrderedRoot> ordered_roots_; // by colour attachment
     bool programmable_offsets_ = false; // shader flag AdvancedTextureOps (bit 34)
     std::vector<Root> roots_;
     std::unordered_map<uint32_t, int> global_roots_;
     std::unordered_map<unsigned, int> threadgroup_arguments_; // [[threadgroup(n)]] -> root
     // Argument buffers: root of the air.indirect_buffer argument -> resource
     // members by byte offset (metadata node, and the member's root once used).
-    struct IndirectMember { const Metadata* node = nullptr; uint64_t count = 1; std::map<uint64_t, int> roots; };
+    // `first_id`: what a member of a nested structure adds to its [[id]].
+    struct IndirectMember { const Metadata* node = nullptr; uint64_t count = 1; unsigned first_id = 0; std::map<uint64_t, int> roots; };
     std::unordered_map<int, std::map<uint64_t, IndirectMember>> indirect_;
     int argument_group_ = -1;      // set while a member's root is made
+    unsigned argument_count_ = 1;  // more than one: a whole array of them
     unsigned argument_offset_ = 0, argument_element_ = 0;
     // Directly bound resource arrays: root -> the argument's metadata node.
     std::unordered_map<int, const Metadata*> resource_arrays_;
     std::map<int, int> mip_roots_; // writable texture root -> its per-level views
     // Handles of array elements, made at the end (their form depends on the
-    // shader model): marker in the body -> root and element index.
+    // shader model): marker in the body -> root and element number. Members of
+    // argument buffers have their registers only then.
     struct ElementHandle { std::string marker, name; int root; std::string index; };
     std::vector<ElementHandle> element_handles_;
     std::vector<int> srvs_, uavs_, samplers_;
-    std::string constants_handle_;
+    std::array<std::string, kBufferBiasWord + 2> constant_words_;
+    std::array<std::string, (kBufferBiasWord + 2 + 3) / 4> constant_rows_;
     unsigned constants_size_ = 0;
+    std::array<std::string, 11> patch_words_; // d3d12_tessellation.h Constants
+    std::array<std::string, 3> patch_rows_;
+    uint32_t control_function_ = kNone; // callee value of the stage input accessor
+    std::vector<const FetchedAttribute*> control_fields_;
+    uint32_t patch_locations_ = 0;
+    // D3D can pack a 2D group in 2x2 quads (even for WaveSize(32)).
+    // Metal numbers lanes consecutively in thread_index_in_threadgroup.
+    // Launch such groups as one row and recover the logical coordinates.
+    bool linear_group_ = false;
+    std::string position(unsigned opcode, unsigned axis) {
+        const auto component = "i32 " + str(axis);
+        if (opcode == 94) return op("groupId.i32", "i32", 94, Pure, component);
+        if (!linear_group_) return op(opcode == 93 ? "threadId.i32" : "threadIdInGroup.i32", "i32", opcode, Pure, component);
+        const auto& g = options_.threadgroup;
+        auto local = op("flattenedThreadIdInGroup.i32", "i32", 96, Pure, "");
+        if (g[axis] == 1) local = "0";
+        else {
+            if (axis) local = arithmetic("udiv", 'i', local, str(axis == 1 ? g[0] : g[0] * g[1]));
+            if (axis < 2) local = arithmetic("urem", 'i', local, str(g[axis]));
+        }
+        return opcode == 95 ? local : add(multiply(position(94, axis), g[axis]), local);
+    }
+    std::array<std::string, 3> grid_ids_; // thread IDs already read by the partial group guard
     std::vector<std::string> metadata_;
     unsigned depth_ = 0;
 
@@ -244,8 +305,11 @@ private:
         // translated.
         std::map<std::pair<uint32_t, uint32_t>, unsigned> taken; // edge -> branch operands that use it
         std::vector<char> done;         // blocks translated so far; edges from the others are still open
+        // Blocks passed in the order without being reached: they are never
+        // translated, so no edge leaves them.
+        std::vector<char> skipped;
         uint32_t block = 0;             // the block being translated
-        bool may_take(uint32_t from) const { return taken.contains({from, block}) || !done.at(from); }
+        bool may_take(uint32_t from) const { return taken.contains({from, block}) || (!done.at(from) && !skipped.at(from)); }
     };
     struct PendingPhi { size_t chunk; const Instruction* instruction; size_t component; std::string type; uint32_t block; };
 
@@ -257,6 +321,7 @@ private:
         case Type::Float: return 'f';
         case Type::Int:
             switch (t.bits) { case 1: return 'b'; case 8: return 'c'; case 16: return 's'; case 32: return 'i'; case 64: return 'l'; }
+            if (t.bits > 1 && t.bits < 32) return char(0x80 | t.bits);
             unsupported(str(t.bits) + "-bit integer");
         case Type::Vector: return code(t.element);
         case Type::Double: unsupported("double");
@@ -297,16 +362,23 @@ private:
         case 's': uses_half_ = true; return "i16";
         case 'h': uses_half_ = true; return "half";
         case 'f': return "float";
+        case 'l': return wide_ ? "i64" : "i32";
         default: return "i32";
         }
     }
-    static const char* overload(char code) {
+    const char* overload(char code) {
+        if (code == 'l') { need_int64(); return "i64"; }
         switch (code) { case 'b': return "i1"; case 's': return "i16"; case 'h': return "f16"; case 'f': return "f32"; default: return "i32"; }
     }
 
     // --- emission ---
     void line(std::string text) { code_.push_back("  " + std::move(text) + "\n"); }
     std::string name() { return "%v" + std::to_string(next_++); }
+    std::string emit_entry(std::string text) {
+        auto result = name();
+        prologue_ += "  " + result + " = " + std::move(text) + "\n";
+        return result;
+    }
     std::string emit(std::string text) {
         auto result = name();
         code_.push_back("  " + result + " = " + std::move(text) + "\n");
@@ -345,24 +417,25 @@ private:
     // Integer literal operands (b, c, s, i) fold, so that code under function
     // constants (loads of specialized constant globals) reduces to the
     // chosen variant: a select between memory objects needs a literal condition.
-    static std::optional<int64_t> int_literal(char code, const std::string& v) {
-        if (!literal(v) || is_float(code) || code == 'l') return std::nullopt;
+    std::optional<int64_t> int_literal(char code, const std::string& v) {
+        if (!literal(v) || is_float(code) || (code == 'l' && !wide_)) return std::nullopt;
         if (v == "true") return 1;
         if (v == "false") return 0;
         try { size_t used = 0; const auto n = std::stoll(v, &used); if (used == v.size()) return n; } catch (const std::exception&) {}
         return std::nullopt;
     }
-    static unsigned int_width(char code) { return code == 'b' ? 1 : code == 's' ? 16 : 32; }
+    static unsigned int_width(char code) { return code == 'b' ? 1 : code == 's' ? 16 : code == 'l' ? 64 : 32; }
     static std::string int_result(char code, uint64_t v) {
         if (code == 'b') return v & 1 ? "true" : "false";
         if (code == 's') return str(int16_t(v));
+        if (code == 'l') return str(int64_t(v));
         return str(int32_t(uint32_t(v)));
     }
     std::string arithmetic(const char* operation, char code, const std::string& x, const std::string& y) {
         const auto a = int_literal(code, x), b = int_literal(code, y);
         if (a && b) {
             const unsigned w = int_width(code);
-            const uint64_t m = w == 32 ? 0xffffffffull : (1ull << w) - 1, ua = uint64_t(*a) & m, ub = uint64_t(*b) & m;
+            const uint64_t m = UINT64_MAX >> (64 - w), ua = uint64_t(*a) & m, ub = uint64_t(*b) & m;
             const int64_t sa = int64_t(ua << (64 - w)) >> (64 - w);
             const std::string_view o = operation;
             if (o == "add") return int_result(code, ua + ub);
@@ -404,14 +477,17 @@ private:
 
     // --- scalar conversions ---
     std::string to_i32(char code, const std::string& v, bool is_signed) {
+        if (code == 'l' && wide_) return literal(v) ? str(int32_t(std::stoll(v))) : cast("trunc", 'l', v, 'i');
+        if (const auto width = narrow(code)) {
+            if (!is_signed) return v;
+            const auto up = 32 - width;
+            if (literal(v)) return str(int32_t(uint32_t(std::stoll(v)) << up) >> up);
+            return arithmetic("ashr", 'i', arithmetic("shl", 'i', v, str(up)), str(up));
+        }
         switch (code) {
         case 'b':
             if (literal(v)) return v == "true" ? (is_signed ? "-1" : "1") : "0";
             return cast(is_signed ? "sext" : "zext", 'b', v, 'i');
-        case 'c':
-            if (!is_signed) return v;
-            if (literal(v)) return str(int8_t(std::stoll(v)));
-            return arithmetic("ashr", 'i', arithmetic("shl", 'i', v, "24"), "24");
         case 's':
             if (literal(v)) return str(is_signed ? int32_t(int16_t(std::stoll(v))) : int32_t(uint16_t(std::stoll(v))));
             return cast(is_signed ? "sext" : "zext", 's', v, 'i');
@@ -419,11 +495,11 @@ private:
         }
     }
     std::string from_i32(const std::string& v, char code) {
+        if (const auto width = narrow(code)) return mask(v, low_bits(width));
         switch (code) {
         case 'b':
             if (literal(v)) return std::stoll(v) & 1 ? "true" : "false";
             return cast("trunc", 'i', v, 'b');
-        case 'c': return mask(v, 255);
         case 's': if (literal(v)) return str(int16_t(std::stoll(v))); return cast("trunc", 'i', v, 's');
         default: return v;
         }
@@ -449,31 +525,65 @@ private:
         encoded = select('i', compare("ugt", 'i', magnitude, str(0x7f800000)), str(0x7e00), encoded);
         return cast("bitcast", 's', from_i32(arithmetic("or", 'i', sign, encoded), 's'), 'h');
     }
+    // NVIDIA (32.0.16.2140) gives fptoui float to i64 a low word of all ones
+    // from 2^32 up. A float has 24 significant bits, so every step here is exact.
+    std::string float_to_ulong(const std::string& v) {
+        const auto high = cast("fptoui", 'f', arithmetic("fmul", 'f', v, float_literal(0x1p-32f)), 'i');
+        const auto taken = arithmetic("fmul", 'f', cast("uitofp", 'i', high, 'f'), float_literal(0x1p32f));
+        const auto low = cast("fptoui", 'f', arithmetic("fsub", 'f', v, taken), 'i');
+        const auto value = arithmetic("or", 'l', cast("zext", 'i', low, 'l'),
+                                      arithmetic("shl", 'l', cast("zext", 'i', high, 'l'), "32"));
+        return select('l', emit("fcmp oge float " + v + ", " + float_literal(0x1p64f)), "-1", value);
+    }
     std::string convert(char from, bool from_signed, const std::string& v, char to, bool to_signed) {
         if (is_float(from) && is_float(to)) {
             if (from == to) return v;
             return from == 'h' ? cast("fpext", from, v, to) : float_to_half(v);
         }
         if (is_float(from)) {
-            if (to == 'l') unsupported("floating point to 64-bit integer conversion");
+            if (to == 'l') need_int64();
             if (to == 'b') return emit(std::string("fcmp une ") + ll(from) + " " + v + ", " + number(from, 0));
-            if (to == 'c') return mask(cast(to_signed ? "fptosi" : "fptoui", from, v, 'i'), 255);
+            if (const auto width = narrow(to)) return mask(cast(to_signed ? "fptosi" : "fptoui", from, v, 'i'), low_bits(width));
+            if (from == 'f' && to == 'l' && !to_signed) return float_to_ulong(v);
             return cast(to_signed ? "fptosi" : "fptoui", from, v, to);
         }
         if (is_float(to)) {
-            if (from == 'l') unsupported("64-bit integer to floating point conversion");
-            if (from == 'c') return cast(from_signed ? "sitofp" : "uitofp", 'i', to_i32('c', v, from_signed), to);
+            if (from == 'l') need_int64();
+            if (narrow(from)) return cast(from_signed ? "sitofp" : "uitofp", 'i', to_i32(from, v, from_signed), to);
             return cast(from_signed ? "sitofp" : "uitofp", from, v, to);
         }
         if (from == to) return v;
+        if (to == 'l' && wide_) {
+            const auto word = to_i32(from, v, from_signed);
+            if (literal(word)) return from_signed ? word : str(uint32_t(std::stoll(word)));
+            return cast(from_signed ? "sext" : "zext", 'i', word, 'l');
+        }
         return from_i32(to_i32(from, v, from_signed), to);
     }
     // Reinterpret bits. Different lane widths go through little-endian bytes in i32 words.
     std::vector<std::string> bitcast(char from, const std::vector<std::string>& v, char to, size_t count) {
         if (from == to && v.size() == count) return v;
         const unsigned a = scalar_size(from), b = scalar_size(to);
-        if (from == 'b' || to == 'b' || from == 'l' || to == 'l' || a * v.size() != b * count) unsupported("bit cast");
+        if (from == 'b' || to == 'b' || uint8_t(from) & 0x80 || uint8_t(to) & 0x80 || a * v.size() != b * count) unsupported("bit cast");
         std::vector<std::string> out;
+        if (from == 'l') {
+            need_int64();
+            for (const auto& x : v) {
+                out.push_back(to_i32('l', x, false));
+                out.push_back(to_i32('l', arithmetic("lshr", 'l', x, "32"), false));
+            }
+            return bitcast('i', out, to, count);
+        }
+        if (to == 'l') {
+            need_int64();
+            const auto words = bitcast(from, v, 'i', count * 2);
+            for (size_t k = 0; k < words.size(); k += 2) {
+                const auto lo = convert('i', false, words[k], 'l', false);
+                const auto hi = convert('i', false, words[k + 1], 'l', false);
+                out.push_back(arithmetic("or", 'l', lo, arithmetic("shl", 'l', hi, "32")));
+            }
+            return out;
+        }
         if (a == b) {
             for (const auto& x : v) out.push_back(from == to ? x : cast("bitcast", from, x, to));
             return out;
@@ -605,11 +715,11 @@ private:
         const auto& f = *frame->function;
         const auto& parameters = m_.types[f.type].members;
         if (id - f.first_argument < parameters.size()) return parameters[id - f.first_argument];
-        const auto it = result_types_.find({&f, id});
-        if (it == result_types_.end()) unsupported("value order");
-        return it->second;
+        const auto it = definitions_.find({&f, id});
+        if (it == definitions_.end()) unsupported("value order");
+        return it->second->type;
     }
-    std::map<std::pair<const Function*, uint32_t>, uint32_t> result_types_;
+    std::map<std::pair<const Function*, uint32_t>, const Instruction*> definitions_;
 
     // --- memory ---
     // Bytes of a constant initializer.
@@ -667,7 +777,8 @@ private:
         global_roots_[index] = id;
         auto& root = roots_[id];
         if (g.address_space == 3) {
-            globals_ += root.name + " = external addrspace(3) global " + array_type(root) + ", align " + str(scalar_size(root.cell)) + "\n";
+            // Groupshared, like the arrays below, only when the body uses it.
+            constant_globals_.emplace_back(root.name, root.name + " = external addrspace(3) global " + array_type(root) + ", align " + str(scalar_size(root.cell)) + "\n");
             return id;
         }
         // Function constant specialization computed some constant globals (air_constants.cpp).
@@ -706,7 +817,11 @@ private:
                 t = aggregate.element;
             }
             const auto stride = m_.size(t);
-            if (literal(index)) { pointer.offset += std::stoll(index) * int64_t(stride); continue; }
+            if (literal(index)) {
+                const auto n = std::stoll(index);
+                pointer.offset += (wide_ && code(types[i]) == 'l' ? int32_t(n) : n) * int64_t(stride);
+                continue;
+            }
             const auto step = multiply(to_i32(code(types[i]), index, true), stride);
             pointer.dynamic = pointer.dynamic.empty() ? step : add(pointer.dynamic, step);
         }
@@ -719,13 +834,24 @@ private:
     // The byte offset in the raw view of a buffer root (kBufferBiasWord).
     std::string buffer_at(const Value& p, uint64_t more = 0) {
         const auto offset = at(p, more);
-        const Root& r = roots_[p.root];
+        Root& r = roots_[p.root];
         if (r.group >= 0) return offset; // members are bound at their stored offset
-        const auto word = constant_word(kBufferBiasWord + r.slot / 16, kBufferBiasWord + 2);
-        return add(offset, multiply(mask(shift_right(word, (r.slot % 16) * 2), 3), 4));
+        if (r.buffer_bias.empty()) {
+            auto word = constant_word(kBufferBiasWord + r.slot / 16, kBufferBiasWord + 2);
+            // Move the slot's two bits directly to byte offset bits 2 and 3.
+            const unsigned shift = (r.slot % 16) * 2;
+            if (!shift) word = emit_entry("shl i32 " + word + ", 2");
+            else if (shift > 2) word = emit_entry("lshr i32 " + word + ", " + str(shift - 2));
+            r.buffer_bias = emit_entry("and i32 " + word + ", 12");
+        }
+        return add(offset, r.buffer_bias);
     }
     Root& memory(const Value& p) {
         if (p.root < 0) unsupported("null or unknown pointer access");
+        // A run-time choice of textures or samplers is used only in a texture
+        // call (texture_call).
+        if (!p.choices.empty()) unsupported("access through a run-time choice of resources");
+        if (!p.buffers.empty()) unsupported("write or call through a run-time choice of buffers");
         return roots_[p.root];
     }
     // A pointer kept in thread memory (an alloca of a structure with a
@@ -777,6 +903,7 @@ private:
     }
     void store_pointer(const Value& p, const Value& v) {
         if (!thread_slot(p)) unsupported("pointer stored in memory");
+        if (!v.choices.empty() || !v.buffers.empty()) unsupported("run-time choice of resources in thread memory");
         Value kept{{}, v.root, v.dynamic, v.offset};
         const bool null = kept.root < 0 && kept.dynamic.empty();
         auto [at, fresh] = stored_pointers_.try_emplace({p.root, p.offset}, kept);
@@ -787,7 +914,7 @@ private:
     }
     // Register spaces (air_to_dxil.h).
     static unsigned space_of(const Root& r) {
-        if (r.kind == Root::Sampler) return r.space;
+        if (r.kind == Root::Sampler || (r.kind == Root::Buffer && r.space == 5)) return r.space;
         if (r.mip_of >= 0) return 16 + unsigned(r.mip_of);
         return r.name == "attachment" ? 4 : r.kind == Root::Buffer ? 1 : 0;
     }
@@ -797,6 +924,7 @@ private:
     // buffer contents when it binds (gpuAddress, gpuResourceID). That needs a
     // constant offset: arrays indexed at run time are not bound this way.
     Value load_member(const Value& p, uint32_t type) {
+        if (!p.buffers.empty()) unsupported("pointer loaded through a run-time choice of buffers");
         // An element of a resource array bound directly: the array's root with
         // the element number as the offset, or as `dynamic` when computed.
         if (p.root >= 0 && resource_arrays_.contains(p.root)) {
@@ -814,7 +942,7 @@ private:
         const auto found = p.root >= 0 ? indirect_.find(p.root) : indirect_.end();
         if (found == indirect_.end()) unsupported(std::string("pointer loaded from ") + (p.root < 0 ? "an unknown place" : p.dynamic.empty() ? "memory" : "memory at a dynamic offset") +
                                                   (p.root >= 0 ? " of kind " + str(int64_t(roots_[p.root].kind)) + " space " + str(int64_t(roots_[p.root].space)) : std::string()));
-        if (!p.dynamic.empty()) unsupported("argument buffer resource at a dynamic offset");
+        if (!p.dynamic.empty()) return load_member_array(p, type, found->second);
         // An array of resources is consecutive handles; each element used is
         // a binding of its own, with the [[id]] that follows the first's.
         auto member = found->second.upper_bound(uint64_t(p.offset));
@@ -826,7 +954,7 @@ private:
         if (made == member->second.roots.end()) {
             argument_group_ = int(roots_[p.root].slot);
             argument_offset_ = unsigned(p.offset);
-            argument_element_ = unsigned(within / 8);
+            argument_element_ = member->second.first_id + unsigned(within / 8);
             Value value;
             try { value = argument(*member->second.node, type); } catch (...) { argument_group_ = -1; throw; }
             argument_group_ = -1;
@@ -837,12 +965,104 @@ private:
         v.root = made->second;
         return v;
     }
+    // An element, chosen at run time, of a member array of textures or
+    // samplers: the whole array takes consecutive registers.
+    Value load_member_array(const Value& p, uint32_t type, std::map<uint64_t, IndirectMember>& members) {
+        auto member = p.offset < 0 ? members.begin() : members.upper_bound(uint64_t(p.offset));
+        if (member == members.begin()) unsupported("argument buffer resource at a dynamic offset");
+        --member;
+        auto& m = member->second;
+        const uint64_t within = uint64_t(p.offset) - member->first;
+        // The same member of the other elements of an array of structures has
+        // the same node. Which structure is meant cannot be told apart here.
+        const auto alike = std::count_if(members.begin(), members.end(), [&](const auto& other) { return other.second.node == m.node; });
+        if (m.count < 2 || m.count > 128 || within % 8 || within / 8 >= m.count || alike != 1)
+            unsupported("argument buffer resource at a dynamic offset");
+        constexpr uint64_t whole = UINT64_MAX;
+        auto made = m.roots.find(whole);
+        if (made == m.roots.end()) {
+            argument_group_ = int(roots_[p.root].slot);
+            argument_offset_ = unsigned(member->first);
+            argument_element_ = m.first_id;
+            argument_count_ = unsigned(m.count);
+            Value value;
+            try { value = argument(*m.node, type); } catch (...) { argument_group_ = -1; argument_count_ = 1; throw; }
+            argument_group_ = -1;
+            argument_count_ = 1;
+            if (value.root < 0 || !resource_arrays_.contains(value.root)) unsupported("argument buffer array of buffers indexed at run time");
+            made = m.roots.emplace(whole, value.root).first;
+        }
+        Value v;
+        v.root = made->second;
+        v.dynamic = arithmetic("lshr", 'i', member->first ? arithmetic("sub", 'i', at(p), str(member->first)) : at(p), "3");
+        return v;
+    }
+    // The resource members of an argument buffer by offset. A member that is a
+    // structure (metal::array is one) has the [[id]] its own members count from
+    // in place of a node; each element of an array of them takes as many ids.
+    // Returns the id after the last.
+    unsigned indirect_members(const Metadata& info, uint64_t offset, unsigned first_id, std::map<uint64_t, IndirectMember>& out) {
+        unsigned next = first_id;
+        const Metadata* nested = nullptr;
+        for (size_t i = 0; i < info.items.size();) {
+            const auto key = m_.text(info, i);
+            if (key == "air.struct_type_info" && i + 1 < info.items.size()) {
+                nested = &m_.node(info.items[i + 1]);
+                i += 2;
+                continue;
+            }
+            if (!key.empty() || i + 5 > info.items.size()) unsupported("argument buffer layout " + std::string(key));
+            const uint64_t at = offset + m_.integer(info, i), size = m_.integer(info, i + 1), listed = m_.integer(info, i + 2);
+            i += 5;
+            const Metadata* inner = std::exchange(nested, nullptr);
+            if (i + 1 >= info.items.size() || m_.text(info, i) != "air.indirect_argument") continue;
+            const uint32_t described = info.items[i + 1];
+            i += 2;
+            if (described < m_.metadata.size() && m_.metadata[described].kind == Metadata::Node) {
+                IndirectMember member{&m_.node(described), std::max<uint64_t>(1, listed), first_id};
+                for (size_t j = 0; j + 2 < member.node->items.size(); ++j) // [[id]], elements
+                    if (m_.text(*member.node, j) == "air.location_index") {
+                        member.count = std::max(member.count, m_.integer(*member.node, j + 2));
+                        next = std::max(next, first_id + unsigned(m_.integer(*member.node, j + 1) + member.count));
+                    }
+                out[at] = std::move(member);
+            } else if (inner) {
+                unsigned id = first_id + unsigned(m_.integer(info, i - 1));
+                for (uint64_t k = 0; k < std::max<uint64_t>(1, listed); ++k) id = indirect_members(*inner, at + k * size, id, out);
+                next = std::max(next, id);
+            }
+        }
+        return next;
+    }
     // A sampler argument, or a constexpr sampler: a constant global listed in
     // !air.sampler_states. Equal states share one register.
+    // Whether v points at the start of an 8-byte constant global listed in
+    // !air.sampler_states: a constexpr sampler state.
+    bool sampler_state_constant(const Value& v) {
+        if (v.root < 0 || !v.dynamic.empty() || v.offset || !v.choices.empty() || roots_[v.root].image.size() != 8) return false;
+        uint32_t global = kNone;
+        for (const auto& [index, root] : global_roots_) if (root == v.root) global = index;
+        if (global == kNone) return false;
+        if (const auto* states = m_.find_named("air.sampler_states"))
+            for (auto id : *states) {
+                const auto& n = m_.node(id);
+                if (n.items.size() < 2 || m_.text(n, 0) != "air.sampler_state") continue;
+                const auto value = m_.value(n, 1);
+                if (value < m_.values.size() && m_.values[value].kind == Constant::Global && m_.values[value].bits == global) return true;
+            }
+        return false;
+    }
     int sampler_root(const Value& v, const std::string& full, bool& pixel) {
         pixel = false;
-        if (v.root >= 0 && roots_[v.root].kind == Root::Sampler) { pixel = roots_[v.root].pixel; return v.root; }
-        if (v.root < 0 || !v.dynamic.empty() || v.offset) unsupported(full + " without a sampler argument");
+        if (v.root >= 0 && roots_[v.root].kind == Root::Sampler) {
+            const auto& r = roots_[v.root];
+            pixel = r.pixel || (r.sampler_state.empty() && r.group < 0 && r.slot < 32 && (options_.pixel_samplers >> r.slot & 1));
+            return v.root;
+        }
+        if (v.root < 0) unsupported(full + " without a sampler argument (the sampler is not a resource)");
+        if (!v.dynamic.empty() || v.offset)
+            unsupported(full + " without a sampler argument (" + (v.dynamic.empty() ? "byte " + str(v.offset) : std::string("a dynamic element")) +
+                        " of " + roots_[v.root].name + ", " + str(roots_[v.root].image.size()) + " bytes)");
         uint32_t global = kNone;
         for (const auto& [index, root] : global_roots_) if (root == v.root) global = index;
         bool listed = false;
@@ -854,7 +1074,9 @@ private:
                 if (value < m_.values.size() && m_.values[value].kind == Constant::Global && m_.values[value].bits == global) listed = true;
             }
         const auto& image = roots_[v.root].image;
-        if (!listed || image.size() != 8) unsupported(full + " without a sampler argument");
+        if (!listed || image.size() != 8)
+            unsupported(full + " without a sampler argument (" + roots_[v.root].name + ", " +
+                        (listed ? "a sampler state of " + str(image.size()) + " bytes" : "not in !air.sampler_states") + ")");
         uint64_t state = 0;
         std::memcpy(&state, image.data(), 8);
         const int root = constant_sampler(state);
@@ -862,9 +1084,73 @@ private:
         return root;
     }
     // The root of a constexpr sampler state; equal states share one.
+    // Whether v is a whole texture or sampler. D3D12 resolves a handle when it
+    // compiles the shader, so a choice between them at run time is a number
+    // (Value::choices): 21D61 MetalFilter colorCubeFragment2D picks one of its
+    // constexpr samplers, and AppleMetalGLRenderer passes a sampler2D argument
+    // of a GLSL function as the number of a texture and sampler pair.
+    bool whole_resource(const Value& v) {
+        if (!v.choices.empty()) return true;
+        if (v.root < 0 || !v.dynamic.empty() || v.offset) return false;
+        const auto& r = roots_[v.root];
+        return ((r.kind == Root::Texture || r.kind == Root::Sampler) && !resource_arrays_.contains(v.root)) || sampler_state_constant(v);
+    }
+    static void add_choices(std::vector<int>& list, const Value& v) {
+        const auto one = v.choices.empty() ? std::vector<int>{v.root} : v.choices;
+        for (int root : one) if (std::find(list.begin(), list.end(), root) == list.end()) list.push_back(root);
+    }
+    // Whether v points into a buffer, or into one of several.
+    bool buffer_pointer(const Value& v) const {
+        return v.choices.empty() && v.root >= 0 && roots_[v.root].kind == Root::Buffer;
+    }
+    static void add_buffers(std::vector<int>& list, const Value& v) {
+        const auto one = v.buffers.empty() ? std::vector<int>{v.root} : v.buffers;
+        for (int root : one) if (std::find(list.begin(), list.end(), root) == list.end()) list.push_back(root);
+    }
+    // As choice(), of the buffer v points into.
+    std::string buffer_choice(const Value& v, const std::vector<int>& list, std::string& text) {
+        Value one;
+        one.root = v.root;
+        one.choices = v.buffers;
+        one.dynamic = v.which;
+        return choice(one, list, text);
+    }
+    // The position in `list` of the resource v stands for. `text` takes the
+    // instructions that find it when v is itself a choice.
+    std::string choice(const Value& v, const std::vector<int>& list, std::string& text) {
+        const auto at = [&](int root) {
+            const auto found = std::find(list.begin(), list.end(), root);
+            if (found == list.end()) unsupported("pointer to different memory objects");
+            return str(int64_t(found - list.begin()));
+        };
+        if (v.choices.empty()) return at(v.root);
+        auto result = at(v.choices.back());
+        for (size_t k = v.choices.size() - 1; k-- > 0;) {
+            const auto is = name(), next = name();
+            text += "  " + is + " = icmp eq i32 " + v.dynamic + ", " + str(int64_t(k)) + "\n  " + next + " = select i1 " + is +
+                    ", i32 " + at(v.choices[k]) + ", i32 " + result + "\n";
+            result = next;
+        }
+        return result;
+    }
+    // A state outside the known fields (such as 0x807bff0000081449, the
+    // private Bicubic min/mag filter of 21D61 CMCapture's fragmentTransformYYYY,
+    // docs/analysis/air-bicubic-plan.md) was accepted by Apple's compiler:
+    // the pipeline links on a device. Its sampling arithmetic is not known,
+    // so the function is marked unexecutable (Translation::unexecutable) and
+    // a nearest/clamp placeholder that no draw or dispatch reaches takes the
+    // register.
     int constant_sampler(uint64_t state) {
         bool pixel = false, comparison = false;
-        const auto terms = constant_sampler_terms(state, pixel, comparison);
+        std::string terms;
+        try {
+            terms = constant_sampler_terms(state, pixel, comparison);
+        } catch (const std::runtime_error& e) {
+            if (out_.unexecutable.empty()) out_.unexecutable = e.what();
+            pixel = comparison = false;
+            terms = "s_address::clamp_to_edge, t_address::clamp_to_edge, r_address::clamp_to_edge, "
+                    "min_filter::nearest, mag_filter::nearest, mip_filter::none";
+        }
         return constant_sampler_terms_root(terms, pixel, comparison);
     }
     int constant_sampler_terms_root(const std::string& terms, bool pixel, bool comparison) {
@@ -897,7 +1183,7 @@ private:
         if (want > have) {
             std::vector<std::string> parts;
             for (unsigned i = 0; i < want / have; ++i) parts.push_back(load_cell(r, add(index, str(i))));
-            if (code == 'l') return load_array(r, 'i', offset);
+            if (code == 'l' && !wide_) return load_array(r, 'i', offset);
             return bitcast(r.cell, parts, code, 1)[0];
         }
         if (code == 'l') unsupported("64-bit memory access");
@@ -915,12 +1201,15 @@ private:
             const auto pointer = cell_pointer(r, cell);
             line(std::string("store ") + ll(r.cell) + " " + x + ", " + pointer + ", align " + str(have));
         };
-        if (code == 'l') unsupported("64-bit memory access");
         if (want == have) { put(index, bitcast(code, {v}, r.cell, 1)[0]); return; }
         if (want > have) {
             const auto parts = bitcast(code, {v}, r.cell, want / have);
             for (unsigned i = 0; i < parts.size(); ++i) put(add(index, str(i)), parts[i]);
             return;
+        }
+        if (r.space == 3 && want == 2 && have == 4) {
+            for (const auto& [slot, root] : threadgroup_arguments_)
+                if (roots_[root].name == r.name && !(short_cells_ & (1u << slot))) throw NeedShortCells{slot};
         }
         if (r.space == 3 || have != 4) unsupported("small store into shared threadgroup memory");
         const auto old = bitcast(r.cell, {load_cell(r, index)}, 'i', 1)[0];
@@ -932,6 +1221,7 @@ private:
     }
     const std::string& buffer_handle(int root) {
         auto& r = roots_[root];
+        if (r.slot == kNone) unsupported("use of a disabled resource with no binding");
         if (r.handle.empty()) {
             auto& list = r.kind == Root::Sampler ? samplers_ : r.writable ? uavs_ : srvs_;
             r.handle = "%h" + std::to_string(root);
@@ -950,20 +1240,30 @@ private:
     // The handle of the texture or sampler a value refers to: for an element of
     // a resource array, one made for that element where it is used.
     std::string handle(const Value& v, int root) {
-        if (v.root != root || !resource_arrays_.contains(root)) return handle(root);
+        // The range handle already addresses element zero.
+        if (v.root != root || (v.dynamic.empty() && !v.offset) || !resource_arrays_.contains(root)) return handle(root);
         buffer_handle(root); // declares the range
         auto& r = roots_[root];
         std::string index;
-        if (v.dynamic.empty()) index = str(int64_t(r.slot) + v.offset);
-        else {
-            // An index past the array is undefined in Metal; keep it inside the range.
-            index = arithmetic("add", 'i', binary_op(40, 'i', v.dynamic, str(int64_t(r.range) - 1)), str(int64_t(r.slot)));
-        }
+        // An index past the array is undefined in Metal; keep it inside the range.
+        if (v.dynamic.empty()) index = str(v.offset);
+        else index = binary_op(40, 'i', v.dynamic, str(int64_t(r.range) - 1));
         const auto name = "%e" + str(int64_t(element_handles_.size()));
         const auto marker = "@@element" + str(int64_t(element_handles_.size())) + "@@";
         element_handles_.push_back({marker, name, root, index});
         line(marker);
         return "%dx.types.Handle " + name;
+    }
+    // Turns the element number into the register; returns what computes it.
+    std::string element_register(ElementHandle& e) {
+        const auto slot = int64_t(roots_[e.root].slot);
+        if (literal(e.index)) e.index = str(std::stoll(e.index) + slot);
+        else if (slot) {
+            const auto text = "  " + e.name + ".r = add i32 " + e.index + ", " + str(slot) + "\n";
+            e.index = e.name + ".r";
+            return text;
+        }
+        return {};
     }
     std::string result_type(char code) {
         const std::string type = std::string("%dx.types.ResRet.") + overload(code);
@@ -977,6 +1277,22 @@ private:
     std::vector<std::string> load(const Value& p, uint32_t type) {
         std::vector<Leaf> list;
         (has_pointer(type) ? unsupported("buffer load of an aggregate with pointers") : leaves(type, 0, list));
+        if (!p.buffers.empty()) {
+            // Read from each buffer the pointer may be into and keep the one
+            // taken: a view returns zero past its end, so the others are safe.
+            std::vector<std::string> out;
+            for (size_t k = p.buffers.size(); k-- > 0;) {
+                Value one = p;
+                one.buffers.clear();
+                one.which.clear();
+                one.root = p.buffers[k];
+                auto item = load(one, type);
+                if (out.empty()) { out = std::move(item); continue; }
+                const auto taken = compare("eq", 'i', p.which, str(int64_t(k)));
+                for (size_t n = 0; n < out.size(); ++n) out[n] = select(list[n].code, taken, item[n], out[n]);
+            }
+            return out;
+        }
         const auto kind = memory(p).kind;
         std::vector<std::string> out;
         if (kind == Root::Array) {
@@ -1006,7 +1322,12 @@ private:
                 continue;
             }
             if (c == 'b') unsupported("boolean in a buffer");
-            if (c == 'l') { out.push_back(raw_load('i', p.root, buffer_at(p, list[i++].offset), 1)[0]); unsupported("64-bit buffer load"); }
+            if (c == 'l') {
+                need_int64();
+                const auto words = raw_load('i', p.root, buffer_at(p, list[i++].offset), 2);
+                out.push_back(bitcast('i', words, 'l', 1)[0]);
+                continue;
+            }
             size_t n = 1;
             while (n < 4 && i + n < list.size() && list[i + n].code == c && list[i + n].offset == list[i].offset + n * scalar_size(c)) ++n;
             auto part = raw_load(c, p.root, buffer_at(p, list[i].offset), unsigned(n));
@@ -1044,7 +1365,15 @@ private:
                 ++i;
                 continue;
             }
-            if (c == 'b' || c == 'l') unsupported("buffer store type");
+            if (c == 'b') unsupported("buffer store type");
+            if (c == 'l') {
+                // SM 6.2 raw buffers operate on 32-bit words.
+                const auto words = bitcast('l', {v[i]}, 'i', 2);
+                op("rawBufferStore.i32", "void", 140, Writes, handle(p.root) + ", i32 " + buffer_at(p, list[i].offset) +
+                   ", i32 undef, i32 " + words[0] + ", i32 " + words[1] + ", i32 undef, i32 undef, i8 3, i32 4");
+                ++i;
+                continue;
+            }
             size_t n = 1;
             while (n < 4 && i + n < list.size() && list[i + n].code == c && list[i + n].offset == list[i].offset + n * scalar_size(c)) ++n;
             std::string arguments = handle(p.root) + ", i32 " + buffer_at(p, list[i].offset) + ", i32 undef";
@@ -1090,6 +1419,12 @@ private:
         if (it == shapes.end()) unsupported("texture type " + type);
         return it->second;
     }
+    // HLSL has no writable cube: a UAV of one is a 2D array of faces, six for
+    // each cube in Metal's order, which is D3D's (+X, -X, +Y, -Y, +Z, -Z).
+    static TextureShape writable_shape(TextureShape s) {
+        if (s.kind == 5 || s.kind == 9) s = {7, 2, 0, s.array, false, true};
+        return s;
+    }
     std::string coordinates(const TextureShape& s, const std::vector<std::string>& c, const std::string& array) {
         std::vector<std::string> list(c.begin(), c.begin() + s.coordinates);
         if (s.array) list.push_back(convert('i', false, array, 'f', false));
@@ -1117,9 +1452,18 @@ private:
         return out_.stage == 'c' && texture.kind == Root::Texture && texture.component == 'f' &&
                texture.writable && texture.shape.kind != 10 && texture.slot < 128 && texture.group < 0;
     }
-    std::string srgb_bound(const Root& texture) {
-        const auto word = constant_word(4 + texture.slot / 32, 8);
-        return compare("ne", 'i', mask(word, 1u << (texture.slot % 32)), "0");
+    std::string srgb_bound(const Root& texture, const Value& v) {
+        // One bit per bound UAV. Match the descriptor index, including
+        // arrays that straddle a 32-slot word boundary.
+        if (texture.range == 1 || v.dynamic.empty()) {
+            const unsigned slot = texture.slot + (texture.range == 1 ? 0 : unsigned(v.offset));
+            return compare("ne", 'i', mask(constant_word(4 + slot / 32, 8), 1u << (slot % 32)), "0");
+        }
+        const auto slot = add(str(texture.slot), binary_op(40, 'i', v.dynamic, str(texture.range - 1)));
+        auto word = constant_word(4 + texture.slot / 32, 8);
+        for (unsigned w = texture.slot / 32 + 1; w <= (texture.slot + texture.range - 1) / 32; ++w)
+            word = select('i', compare("uge", 'i', slot, str(w * 32)), constant_word(4 + w, 8), word);
+        return compare("ne", 'i', mask(arithmetic("lshr", 'i', word, mask(slot, 31)), 1), "0");
     }
     // IEC 61966-2-1. D3D12 typed UAVs expose encoded bytes as UNORM.
     // Apply the transfer to RGB at the load/store, leaving alpha linear.
@@ -1147,10 +1491,39 @@ private:
         if (residency) v.c.push_back("1");
         return v;
     }
+    // A texture call through a run-time choice of resources: make it with each
+    // of them and keep the result of the one picked. Every call runs, in the
+    // same control flow, so derivatives are those of the single call.
+    Value chosen_call(const std::string& full, const std::string& name, const Instruction& i, const std::vector<Value>& a,
+                      const std::vector<uint32_t>& types, size_t which) {
+        if (name.starts_with("write_")) unsupported("write into a texture picked at run time");
+        const auto& chosen = a[which];
+        std::vector<Leaf> list; // the texel, and the residency of a { vector, i8 } result
+        leaves(i.type, 0, list);
+        Value result;
+        for (size_t k = 0; k < chosen.choices.size(); ++k) {
+            auto args = a;
+            args[which] = Value{};
+            args[which].root = chosen.choices[k];
+            const auto one = texture_call(full, name, i, args, types);
+            if (k == 0) { result = one; continue; }
+            const auto picked = compare("eq", 'i', chosen.dynamic, str(int64_t(k)));
+            for (size_t c = 0; c < result.c.size(); ++c)
+                if (one.c.at(c) != result.c[c]) result.c[c] = select(list.at(c).code, picked, one.c[c], result.c[c]);
+        }
+        return result;
+    }
     Value texture_call(const std::string& full, const std::string& name, const Instruction& i, const std::vector<Value>& a,
                        const std::vector<uint32_t>& types) {
+        if (!a.at(0).choices.empty()) return chosen_call(full, name, i, a, types, 0);
+        if (name.starts_with("is_null_texture")) return {{memory(a[0]).null_texture ? "true" : "false"}}; // of a choice
         const auto& texture_root = memory(a.at(0));
         if (texture_root.kind != Root::Texture) unsupported(full + " without a texture argument");
+        if (texture_root.null_texture) {
+            if (name.starts_with("write_")) return {};
+            if (name.starts_with("get_")) return {{"0"}};
+            return zero(i.type);
+        }
         const int root = a[0].root;
         const TextureShape s = texture_root.shape;
         const char component = texture_root.component == 'f' ? 'f' : 'i';
@@ -1160,18 +1533,25 @@ private:
         const auto with = [&](const char* function) { return std::string(function) + "." + overload(component); };
         const bool depth = name.find("_depth_") != std::string::npos;
         if (name.starts_with("read_") || name.starts_with("write_")) {
-            if (depth) unsupported(full);
             const bool writes = name[0] == 'w';
+            if (depth) { // the i32 1 of every depth texture call, as below
+                if (writes || m_.types.at(types.at(next)).kind != Type::Int || scalar(next) != "1") unsupported(full);
+                ++next;
+            }
             if (writes && !writable) unsupported("write into a read-only texture");
             std::vector<std::string> c;
             const char coordinate = code(types.at(next));
             for (const auto& x : a.at(next).c) c.push_back(to_i32(coordinate, x, false));
             ++next;
             if (c.size() != s.coordinates) unsupported(full + " coordinates");
-            if (s.array) c.push_back(to_i32(code(types.at(next)), scalar(next), false)), ++next;
+            const auto slice = [&] { const auto x = to_i32(code(types.at(next)), scalar(next), false); ++next; return x; };
+            if (s.faces) { // the face, then the cube of an array
+                auto face = slice();
+                c.push_back(s.array ? add(multiply(slice(), 6), face) : face);
+            } else if (s.array) c.push_back(slice());
             std::string position;
             for (size_t k = 0; k < 3; ++k) position += ", i32 " + (k < c.size() ? c[k] : "undef");
-            const auto srgb = srgb_capable(texture_root) ? srgb_bound(texture_root) : std::string{};
+            const auto srgb = srgb_capable(texture_root) ? srgb_bound(texture_root, a[0]) : std::string{};
             if (writes) {
                 const char from = code(types.at(next));
                 auto v = a.at(next++).c;
@@ -1210,9 +1590,11 @@ private:
                         name.starts_with("get_array_size") ? int(s.coordinates == 3 ? 2 : s.coordinates) :
                         levels || name.starts_with("get_num_samples") ? 3 : -1;
             if (field < 0) unsupported(full);
-            return {{emit("extractvalue %dx.types.Dimensions " + r + ", " + str(field))}};
+            const auto size = emit("extractvalue %dx.types.Dimensions " + r + ", " + str(field));
+            return {{s.faces && field == 2 ? emit("udiv i32 " + size + ", 6") : size}};
         }
         if (writable) unsupported("sampling of a writable texture");
+        if (!a.at(next).choices.empty()) return chosen_call(full, name, i, a, types, next);
         bool pixel = false;
         const Value sampler_value = a.at(next);
         int sampler = sampler_root(a.at(next++), full, pixel);
@@ -1226,9 +1608,19 @@ private:
             terms.erase(terms.find(", compare_func::"));
             sampler = constant_sampler_terms_root(terms, roots_[sampler].pixel, false);
         }
+        // No integer format can be filtered (Metal Feature Set Tables), yet Apps
+        // sample them with a linear state (KSENv12ToRgba16bitFragMain of Kwaiying
+        // reads the planes of a ten bit picture so). It takes the nearest texel
+        // here, as sampler_descriptors has it for a sampler argument.
+        if (component != 'f' && !gather && roots_[sampler].sampler_state.find("filter::linear") != std::string::npos) {
+            auto terms = roots_[sampler].sampler_state;
+            for (size_t at; (at = terms.find("filter::linear")) != std::string::npos;) terms.replace(at, 14, "filter::nearest");
+            sampler = constant_sampler_terms_root(terms, roots_[sampler].pixel, roots_[sampler].comparison);
+        }
+        if (component == 'f') roots_[sampler].float_sampler = true;
         if (depth) {
             // Depth textures have an i32 1 here (seen with sample_compare_depth_2d).
-            if (gather || grad || m_.types.at(types.at(next)).kind != Type::Int || scalar(next) != "1") unsupported(full);
+            if (m_.types.at(types.at(next)).kind != Type::Int || scalar(next) != "1") unsupported(full);
             ++next;
         }
         std::vector<std::string> position;
@@ -1240,11 +1632,21 @@ private:
             // §2.10 restricts them to 1D/2D textures without arrays or mipmaps).
             // D3D12 samplers only take normalized coordinates.
             // A gather takes the four texels around the same normalized point.
-            if ((s.kind != 1 && s.kind != 2) || compares) unsupported(full + " with pixel coordinates");
+            // Apple's compiler also accepts them for a 3D texture (21D61
+            // MetalFilter cubeColorConvertFrag): texels of level 0 in each of
+            // the three dimensions, normalized the same way; and for arrays
+            // (21D61 MPSNeuralNetwork), whose slice is no coordinate.
+            if ((s.kind != 1 && s.kind != 2 && s.kind != 4 && s.kind != 6 && s.kind != 7) || compares) unsupported(full + " with pixel coordinates");
             types_["%dx.types.Dimensions"] = "%dx.types.Dimensions = type { i32, i32, i32, i32 }\n";
             const auto size = op("getDimensions", "%dx.types.Dimensions", 72, Reads, handle(a[0], root) + ", i32 0");
             for (size_t k = 0; k < position.size(); ++k) {
                 const auto extent = convert('i', false, emit("extractvalue %dx.types.Dimensions " + size + ", " + str(int64_t(k))), 'f', true);
+                // An integer pixel coordinate is on the lower boundary
+                // of a nearest texel. Normalization (e.g. 7/24) can move
+                // it to the preceding one. Sample its centre instead.
+                if (!gather && roots_[sampler].pixel &&
+                    roots_[sampler].sampler_state.find("min_filter::nearest, mag_filter::nearest") != std::string::npos)
+                    position[k] = arithmetic("fadd", 'f', unary(27, 'f', position[k]), number('f', 0.5));
                 position[k] = arithmetic("fdiv", 'f', position[k], extent);
             }
         }
@@ -1276,21 +1678,36 @@ private:
         const auto type = result_type(component);
         const auto head = handle(a[0], root) + ", " + handle(sampler_value, sampler) + where;
         if (gather) {
-            const auto channel = next < a.size() ? scalar(next) : std::string("0");
+            // A depth texture has one component; its last argument is the access.
+            const auto channel = next < a.size() && !depth ? scalar(next) : std::string("0");
             return texture_result(type, op(with("textureGather").c_str(), type, 73, Reads, head + sample_offsets(s, offset, 2) +
                                            ", i32 " + channel), component, i.type);
         }
         if (component != 'f') {
             // Integer textures are sampled with point filtering and without a
             // border (as sampler_descriptors requires of a sampler argument).
-            if (const auto& state = roots_[sampler].sampler_state; !state.empty() &&
-                (state.find("filter::linear") != std::string::npos || state.find("clamp_to_zero") != std::string::npos))
+            if (const auto& state = roots_[sampler].sampler_state; state.find("clamp_to_zero") != std::string::npos)
                 unsupported("integer texture sampling with constexpr sampler " + state);
             if (!options_.advanced_texture_ops) unsupported("integer texture sampling requires D3D12 AdvancedTextureOps and shader model 6.7");
             if (compares || depth) unsupported("integer texture comparison");
             roots_[sampler].integer_sampler = true;
             out_.shader_minor = 7;
         }
+        // SampleCmpLevel (shader model 6.7 AdvancedTextureOps); HLSL compares
+        // with a bias or gradients only from 6.8 on.
+        const auto compare_at = [&](const std::string& level) {
+            if (!options_.advanced_texture_ops) unsupported(full + " at a level requires D3D12 AdvancedTextureOps and shader model 6.7");
+            out_.shader_minor = 7;
+            programmable_offsets_ = true;
+            return texture_result(type, op("sampleCmpLevel.f32", type, 224, Reads, head + sample_offsets(s, offset) + ", float " + reference +
+                                           ", float " + level), 'f', i.type);
+        };
+        if (compares) {
+            // A constexpr sampler compares only with its own compare_func.
+            if (!roots_[sampler].sampler_state.empty() && !roots_[sampler].comparison) unsupported(full + " with a constexpr sampler without compare_func");
+            roots_[sampler].comparison = true;
+        }
+        if (grad && compares) return compare_at(gradient_level(s, handle(a[0], root), position, dx, dy));
         if (grad) {
             std::string slopes;
             for (const auto* d : {&dx, &dy}) for (size_t k = 0; k < 3; ++k) slopes += ", float " + (k < d->size() ? (*d)[k] : "undef");
@@ -1306,11 +1723,12 @@ private:
         if (next < a.size() && m_.types.at(types[next]).kind == Type::Float && scalar(next) != float_literal(0)) clamp = scalar(next);
         const auto offsets = sample_offsets(s, offset);
         if (compares) {
-            // A constexpr sampler compares only with its own compare_func.
-            if (!roots_[sampler].sampler_state.empty() && !roots_[sampler].comparison) unsupported(full + " with a constexpr sampler without compare_func");
-            roots_[sampler].comparison = true;
-            const bool base = amount == float_literal(0);
-            if (!base) unsupported(full + " with a level or bias");
+            if (amount != float_literal(0) && (is_level == "true" || out_.stage != 'p')) return compare_at(amount);
+            if (amount != float_literal(0)) { // a bias
+                std::vector<std::string> along, down;
+                for (const auto& x : position) along.push_back(unary(83, 'f', x)), down.push_back(unary(84, 'f', x));
+                return compare_at(fast("fadd", 'f', gradient_level(s, handle(a[0], root), position, along, down), amount));
+            }
             if (is_level == "true" || out_.stage != 'p')
                 return texture_result(type, op("sampleCmpLevelZero.f32", type, 65, Reads, head + offsets + ", float " + reference), 'f', i.type);
             return texture_result(type, op("sampleCmp.f32", type, 64, Reads, head + offsets + ", float " + reference + ", float " + clamp), 'f', i.type);
@@ -1323,10 +1741,50 @@ private:
         return texture_result(type, op(with("sampleBias").c_str(), type, 61, Reads, head + offsets + ", float " + amount + ", float " + clamp), component, i.type);
     }
 
+    // The level of detail of a sample at `position` with these derivatives: the
+    // longer of the two in texels of level 0. A cube's are those of the
+    // coordinates on the face of the direction, which divide by the major axis.
+    std::string gradient_level(const TextureShape& s, const std::string& texture, const std::vector<std::string>& position,
+                               std::vector<std::string> dx, std::vector<std::string> dy) {
+        types_["%dx.types.Dimensions"] = "%dx.types.Dimensions = type { i32, i32, i32, i32 }\n";
+        const auto size = op("getDimensions", "%dx.types.Dimensions", 72, Reads, texture + ", i32 0");
+        const auto extent = [&](size_t k) { return convert('i', false, emit("extractvalue %dx.types.Dimensions " + size + ", " + str(int64_t(k))), 'f', true); };
+        const bool cube = s.kind == 5 || s.kind == 9;
+        if (cube) {
+            std::vector<std::string> length;
+            for (const auto& x : position) length.push_back(unary(6, 'f', x));
+            const auto first = emit("and i1 " + compare("oge", 'f', length[0], length[1]) + ", " + compare("oge", 'f', length[0], length[2]));
+            const auto second = compare("oge", 'f', length[1], length[2]);
+            const auto major = [&](const std::vector<std::string>& v) { return select('f', first, v[0], select('f', second, v[1], v[2])); };
+            const auto axis = major(position), square = fast("fmul", 'f', number('f', 2), fast("fmul", 'f', axis, axis));
+            for (auto* d : {&dx, &dy}) {
+                const auto along = major(*d);
+                for (size_t k = 0; k < 3; ++k) // 0 for the major axis itself
+                    (*d)[k] = fast("fdiv", 'f', fast("fsub", 'f', fast("fmul", 'f', (*d)[k], axis), fast("fmul", 'f', position[k], along)), square);
+            }
+        }
+        std::vector<std::string> squares;
+        for (const auto* d : {&dx, &dy}) {
+            std::string sum;
+            for (size_t k = 0; k < position.size(); ++k) {
+                const auto texels = fast("fmul", 'f', (*d)[k], extent(cube ? 0 : k)), part = fast("fmul", 'f', texels, texels);
+                sum = sum.empty() ? part : fast("fadd", 'f', sum, part);
+            }
+            squares.push_back(sum);
+        }
+        return fast("fmul", 'f', number('f', 0.5), unary(23, 'f', binary_op(35, 'f', squares[0], squares[1])));
+    }
+
     // --- intrinsics ---
     std::string fma(char code, const std::string& a, const std::string& b, const std::string& c) {
-        return op((std::string("tertiary.") + overload(code)).c_str(), ll(code), 46, Pure, typed(code, a) + ", " + typed(code, b) + ", " + typed(code, c));
+        auto result = op((std::string("tertiary.") + overload(code)).c_str(), ll(code), 46, Pure, typed(code, a) + ", " + typed(code, b) + ", " + typed(code, c));
+        // A call without the fast flags may not be split or regrouped: dxc says so of HLSL's `precise`. The Metal compiler
+        // makes such calls of what leads to an invariant position (MTLCompileOptions.preserveInvariance).
+        if (exact_) code_.back().insert(code_.back().size() - 1, ", !dx.precise " + node("!{i32 1}"));
+        return result;
     }
+    bool has_matrices_ = false;
+    bool exact_ = false; // the call being translated has no fast flags
     std::string fast(const char* operation, char code, const std::string& x, const std::string& y) {
         return emit(std::string(operation) + " fast " + ll(code) + " " + x + ", " + y);
     }
@@ -1339,7 +1797,7 @@ private:
         const auto a = int_literal(code, x), b = int_literal(code, y);
         if (a && b) {
             const unsigned w = int_width(code);
-            const uint64_t m = w == 32 ? 0xffffffffull : (1ull << w) - 1, ua = uint64_t(*a) & m, ub = uint64_t(*b) & m;
+            const uint64_t m = UINT64_MAX >> (64 - w), ua = uint64_t(*a) & m, ub = uint64_t(*b) & m;
             const int64_t sa = int64_t(ua << (64 - w)) >> (64 - w), sb = int64_t(ub << (64 - w)) >> (64 - w);
             const std::string_view p = predicate;
             const bool r = p == "eq" ? ua == ub : p == "ne" ? ua != ub : p == "ugt" ? ua > ub : p == "uge" ? ua >= ub :
@@ -1379,6 +1837,9 @@ private:
                 const auto above = compare("ogt", c, x, n(0)), below = compare("olt", c, x, n(0));
                 return select(c, above, n(1), select(c, below, n(-1), n(0)));
             }
+            // Metal Shading Language table 6.3: the sine of pi times x.
+            if (f == "sinpi" || f == "cospi" || f == "tanpi")
+                return unary(f == "cospi" ? 12 : f == "sinpi" ? 13 : 14, c, fast("fmul", c, x, n(3.14159265358979323846)));
             if (f == "round") { // halfway cases away from zero
                 const auto r = unary(29, c, arithmetic("fadd", c, unary(6, c, x), n(0.5)));
                 return select(c, compare("olt", c, x, n(0)), arithmetic("fsub", c, n(-0.0), r), r);
@@ -1389,6 +1850,9 @@ private:
             if (f == "fmin" || f == "min") return binary_op(36, c, x, y);
             if (f == "pow" || f == "powr") return unary(21, c, fast("fmul", c, y, unary(23, c, x)));
             if (f == "fmod") return emit(std::string("frem fast ") + ll(c) + " " + x + ", " + y);
+            // Only the GLSL compiler of the system calls it (GLSL ES 3.00 section 8.3: x - y * floor(x / y)).
+            if (f == "mod") return fast("fsub", c, x, fast("fmul", c, y, unary(27, c, fast("fdiv", c, x, y))));
+            if (f == "fdim") return select(c, compare("ogt", c, x, y), arithmetic("fsub", c, x, y), n(0));
             if (f == "step") return select(c, compare("olt", c, y, x), n(0), n(1));
             if (f == "copysign") {
                 const auto magnitude = unary(6, c, x);
@@ -1406,6 +1870,9 @@ private:
             }
         } else if (a.size() == 3) {
             if (f == "clamp") return clamp(c, a[0], a[1], a[2]);
+            if (f == "fmin3" || f == "fmax3") return binary_op(f == "fmin3" ? 36 : 35, c, a[0], binary_op(f == "fmin3" ? 36 : 35, c, a[1], a[2]));
+            if (f == "fmedian3") // the larger of the smaller of two and the smaller of their larger and the third
+                return binary_op(35, c, binary_op(36, c, a[0], a[1]), binary_op(36, c, binary_op(35, c, a[0], a[1]), a[2]));
             if (f == "mix") return fast("fadd", c, a[0], fast("fmul", c, fast("fsub", c, a[1], a[0]), a[2]));
             if (f == "fma" || f == "mad") return fma(c, a[0], a[1], a[2]);
             if (f == "smoothstep") {
@@ -1421,6 +1888,22 @@ private:
     // by 32. Narrow types are computed in 32 bits (sign- or zero-extended).
     std::string bit_field(bool insert, bool is_signed, char c, const std::vector<std::string>& values,
                           const std::string& offset, const std::string& bits) {
+        if (c == 'l') {
+            need_int64();
+            const auto at = convert('i', false, offset, c, false);
+            const auto n = convert('i', false, bits, c, false);
+            // Neither zero nor a full-width field should shift by 64.
+            const auto down = arithmetic("and", c, arithmetic("sub", c, "64", n), "63");
+            const auto up = arithmetic("and", c, arithmetic("sub", c, down, at), "63");
+            const auto empty = compare("eq", c, n, "0");
+            if (!insert) return select(c, empty, "0", arithmetic(is_signed ? "ashr" : "lshr", c,
+                                                                  arithmetic("shl", c, values[0], up), down));
+            const auto shift = arithmetic("and", c, at, "63");
+            const auto mask = arithmetic("shl", c, arithmetic("lshr", c, "-1", down), shift);
+            const auto keep = arithmetic("and", c, values[0], arithmetic("xor", c, mask, "-1"));
+            const auto part = arithmetic("and", c, mask, arithmetic("shl", c, values[1], shift));
+            return select(c, empty, values[0], arithmetic("or", c, keep, part));
+        }
         std::vector<std::string> x;
         for (const auto& v : values) x.push_back(to_i32(c, v, is_signed));
         std::string r;
@@ -1438,7 +1921,51 @@ private:
         }
         return from_i32(r, c);
     }
+    std::string integer64_math(const std::string& f, bool sign, const std::vector<std::string>& a) {
+        need_int64();
+        const auto& x = a.at(0);
+        const auto bin = [&](const char* op, const std::string& p, const std::string& q) { return arithmetic(op, 'l', p, q); };
+        if (f == "popcount" || f == "clz" || f == "ctz" || f == "reverse_bits" || f == "bswap") {
+            const auto words = bitcast('l', {x}, 'i', 2);
+            const auto lo = integer_math(f, false, 'i', {words[0]}), hi = integer_math(f, false, 'i', {words[1]});
+            if (f == "reverse_bits" || f == "bswap") return bitcast('i', {hi, lo}, 'l', 1)[0];
+            const auto n = f == "popcount" ? add(lo, hi) :
+                f == "clz" ? select('i', compare("eq", 'i', words[1], "0"), add("32", lo), hi) :
+                             select('i', compare("eq", 'i', words[0], "0"), add("32", hi), lo);
+            return convert('i', false, n, 'l', false);
+        }
+        if (f == "abs") return sign ? select('l', compare("slt", 'l', x, "0"), bin("sub", "0", x), x) : x;
+        if (a.size() < 2) return {};
+        const auto& y = a[1];
+        const auto extreme = [&](bool min, const std::string& p, const std::string& q) {
+            return select('l', compare(sign ? "slt" : "ult", 'l', p, q), min ? p : q, min ? q : p);
+        };
+        if (f == "min" || f == "max") return extreme(f == "min", x, y);
+        if (f == "clamp") return extreme(true, extreme(false, x, y), a.at(2));
+        if (f == "abs_diff") return bin("sub", extreme(false, x, y), extreme(true, x, y));
+        if (f == "hadd" || f == "rhadd") {
+            const auto half = bin(sign ? "ashr" : "lshr", bin("xor", x, y), "1");
+            return f == "hadd" ? bin("add", bin("and", x, y), half) : bin("sub", bin("or", x, y), half);
+        }
+        if (f == "rotate") return bin("or", bin("shl", x, bin("and", y, "63")),
+                                            bin("lshr", x, bin("and", bin("sub", "0", y), "63")));
+        if (f == "mad") return bin("add", bin("mul", x, y), a.at(2));
+        if (f == "mul_hi" || f == "mulhi" || f == "mad_hi") {
+            // Four 32x32 products. Each partial cross sum still fits in 64 bits.
+            const auto lo = [&](const std::string& p) { return bin("and", p, "4294967295"); };
+            const auto hi = [&](const std::string& p) { return bin("lshr", p, "32"); };
+            const auto xl = lo(x), xh = hi(x), yl = lo(y), yh = hi(y);
+            const auto u = bin("add", bin("mul", xh, yl), hi(bin("mul", xl, yl)));
+            const auto v = bin("add", bin("mul", xl, yh), lo(u));
+            auto r = bin("add", bin("mul", xh, yh), bin("add", hi(u), hi(v)));
+            if (sign) for (size_t k = 0; k < 2; ++k)
+                r = bin("sub", r, select('l', compare("slt", 'l', a[k], "0"), a[1-k], "0"));
+            return f == "mad_hi" ? bin("add", r, a.at(2)) : r;
+        }
+        return {};
+    }
     std::string integer_math(const std::string& f, bool is_signed, char c, const std::vector<std::string>& a) {
+        if (c == 'l') return integer64_math(f, is_signed, a);
         // i8 and the 16-bit forms are computed in 32 bits.
         std::vector<std::string> x;
         for (const auto& v : a) x.push_back(to_i32(c, v, is_signed));
@@ -1451,12 +1978,44 @@ private:
         else if (f == "reverse_bits") {
             r = unary(30, 'i', to_i32(c, a[0], false));
             if (scalar_size(c) < 4) r = shift_right(r, 32 - 8 * scalar_size(c));
-        } else if (f == "clz" && c == 'i') {
-            const auto index = op("unaryBits.i32", "i32", 33, Pure, "i32 " + x[0]);
-            r = select('i', compare("eq", 'i', x[0], "0"), "32", index);
-        } else if (f == "ctz" && c == 'i') {
-            const auto index = op("unaryBits.i32", "i32", 32, Pure, "i32 " + x[0]);
-            r = select('i', compare("eq", 'i', x[0], "0"), "32", index);
+        } else if ((f == "clz" || f == "ctz") && c != 'l') {
+            // Of the type's own width: a zero gives all of it.
+            const auto word = to_i32(c, a[0], false);
+            const unsigned width = 8 * scalar_size(c);
+            r = op("unaryBits.i32", "i32", f == "clz" ? 33 : 32, Pure, "i32 " + word);
+            if (f == "clz" && width < 32) r = arithmetic("sub", 'i', r, str(int64_t(32 - width)));
+            r = select('i', compare("eq", 'i', word, "0"), str(int64_t(width)), r);
+        } else if ((f == "min3" || f == "max3" || f == "median3") && x.size() == 3) {
+            const int least = is_signed ? 38 : 40, most = is_signed ? 37 : 39;
+            if (f == "median3") r = binary_op(most, 'i', binary_op(least, 'i', x[0], x[1]), binary_op(least, 'i', binary_op(most, 'i', x[0], x[1]), x[2]));
+            else r = binary_op(f == "min3" ? least : most, 'i', x[0], binary_op(f == "min3" ? least : most, 'i', x[1], x[2]));
+        } else if (f == "abs_diff") {
+            r = arithmetic("sub", 'i', binary_op(is_signed ? 37 : 39, 'i', x[0], x[1]), binary_op(is_signed ? 38 : 40, 'i', x[0], x[1]));
+        } else if (f == "hadd" || f == "rhadd") { // (x + y) >> 1, or rounded up, without the carry
+            const auto half = arithmetic(is_signed ? "ashr" : "lshr", 'i', arithmetic("xor", 'i', x[0], x[1]), "1");
+            r = f == "hadd" ? add(arithmetic("and", 'i', x[0], x[1]), half) : arithmetic("sub", 'i', arithmetic("or", 'i', x[0], x[1]), half);
+        } else if (f == "rotate" && c != 'l') { // to the left, by y bits
+            const unsigned width = 8 * scalar_size(c);
+            const auto word = to_i32(c, a[0], false), amount = arithmetic("and", 'i', to_i32(c, a[1], false), str(int64_t(width - 1)));
+            const auto back = arithmetic("and", 'i', arithmetic("sub", 'i', "0", amount), str(int64_t(width - 1)));
+            r = arithmetic("or", 'i', arithmetic("shl", 'i', word, amount), arithmetic("lshr", 'i', word, back));
+        } else if (f == "mul_hi" && c != 'l') {
+            const unsigned width = 8 * scalar_size(c);
+            if (width < 32) r = arithmetic(is_signed ? "ashr" : "lshr", 'i', arithmetic("mul", 'i', x[0], x[1]), str(int64_t(width)));
+            else { // in halves; a negative factor counts 2^32 too much of the other
+                const auto low = [&](const std::string& v) { return arithmetic("and", 'i', v, "65535"); };
+                const auto high = [&](const std::string& v) { return arithmetic("lshr", 'i', v, "16"); };
+                const auto times = [&](const std::string& p, const std::string& q) { return arithmetic("mul", 'i', p, q); };
+                const auto cross = times(low(x[0]), high(x[1])), other = times(high(x[0]), low(x[1]));
+                const auto middle = add(add(high(times(low(x[0]), low(x[1]))), low(cross)), low(other));
+                r = add(add(times(high(x[0]), high(x[1])), high(cross)), add(high(other), high(middle)));
+                if (is_signed) for (size_t k = 0; k < 2; ++k)
+                    r = arithmetic("sub", 'i', r, select('i', compare("slt", 'i', x[k], "0"), x[1 - k], "0"));
+            }
+        } else if (f == "bswap" && scalar_size(c) == 4) {
+            const auto odd = arithmetic("and", 'i', x[0], "16711935"), even = arithmetic("and", 'i', x[0], "-16711936");
+            const auto swapped = arithmetic("or", 'i', arithmetic("shl", 'i', odd, "8"), arithmetic("lshr", 'i', even, "8"));
+            r = arithmetic("or", 'i', arithmetic("shl", 'i', swapped, "16"), arithmetic("lshr", 'i', swapped, "16"));
         } else return {};
         return from_i32(r, c);
     }
@@ -1464,7 +2023,8 @@ private:
     Value llvm_intrinsic(const std::string& full, const Instruction& i, const std::vector<Value>& a) {
         static const std::map<std::string, std::pair<const char*, bool>> integers = {{"smax", {"max", true}}, {"smin", {"min", true}},
             {"umax", {"max", false}}, {"umin", {"min", false}}, {"abs", {"abs", true}}, {"ctpop", {"popcount", false}},
-            {"ctlz", {"clz", false}}, {"cttz", {"ctz", false}}, {"bitreverse", {"reverse_bits", false}}};
+            {"ctlz", {"clz", false}}, {"cttz", {"ctz", false}}, {"bitreverse", {"reverse_bits", false}},
+            {"bswap", {"bswap", false}}};
         static const std::map<std::string, const char*> floats = {{"fabs", "fabs"}, {"floor", "floor"}, {"ceil", "ceil"}, {"trunc", "trunc"},
             {"rint", "rint"}, {"round", "round"}, {"sqrt", "sqrt"}, {"minnum", "fmin"}, {"maxnum", "fmax"}, {"copysign", "copysign"},
             {"fma", "fma"}, {"fmuladd", "fma"}};
@@ -1505,11 +2065,13 @@ private:
             std::vector<std::string> lane;
             for (size_t n = 0; n < operands; ++n) lane.push_back(a[n].c.at(k));
             std::string r;
-            if (const auto it = integers.find(name); it != integers.end() && c != 'l') r = integer_math(it->second.first, it->second.second, c, lane);
+            if (const auto it = integers.find(name); it != integers.end()) r = integer_math(it->second.first, it->second.second, c, lane);
             else if (floats.contains(name)) r = math(floats.at(name), c, lane);
-            else if (name[0] == 'f' && c == 'i') { // two words shifted as one, one of them kept
+            else if (name[0] == 'f' && (c == 'i' || c == 'l')) { // two words shifted as one, one of them kept
+                if (c == 'l') need_int64();
                 const bool left = name == "fshl";
-                const auto amount = arithmetic("and", c, lane[2], "31"), rest = arithmetic("and", c, arithmetic("sub", c, "32", amount), "31");
+                const auto width = int_width(c);
+                const auto amount = arithmetic("and", c, lane[2], str(width - 1)), rest = arithmetic("and", c, arithmetic("sub", c, str(width), amount), str(width - 1));
                 const auto both = arithmetic("or", c, arithmetic("shl", c, lane[0], left ? amount : rest), arithmetic("lshr", c, lane[1], left ? rest : amount));
                 r = select(c, compare("eq", c, amount, "0"), lane[left ? 0 : 1], both);
             }
@@ -1591,7 +2153,50 @@ private:
         const auto v = mip_level(root, level);
         return handle(v, v.root);
     }
-    Value wave_intrinsic(const std::string& full, const std::vector<std::string>& parts, const Instruction& i,
+    // A TGSM fence alone does not rendezvous the subwaves of WARP.
+    // Strengthen a SIMD barrier only if every execution of it is paired
+    // one-to-one with the same subsequent threadgroup barrier. The region
+    // in between must have no other entry or exit and no opaque calls.
+    bool group_rendezvous(const Frame& frame, const Instruction& barrier) {
+        if (options_.partial_groups) return false;
+        const auto& blocks = frame.function->blocks;
+        std::vector<uint32_t> work{frame.block};
+        std::vector<bool> inside(blocks.size());
+        inside[frame.block] = true;
+        uint32_t end = kNone;
+        for (size_t n = 0; n < work.size(); ++n) {
+            const auto b = work[n];
+            const auto& block = blocks.at(b);
+            const auto first = n ? 0 : size_t(&barrier - block.code.data()) + 1;
+            for (size_t k = first; k < block.code.size(); ++k) {
+                const auto& call = block.code[k];
+                if (call.op != Op::Call) continue;
+                const auto& fn = m_.functions.at(size_t(m_.values.at(call.code).bits));
+                if (!fn.declaration) return false;
+                if (fn.name == "air.wg.barrier") {
+                    if (end != kNone) return false;
+                    end = b;
+                    break;
+                }
+            }
+            if (end == b) continue;
+            const auto next = successors(block);
+            if (next.empty()) return false;
+            for (auto to : next) {
+                if (!to || to == frame.block) return false;
+                if (!inside.at(to)) { inside[to] = true; work.push_back(to); }
+            }
+        }
+        if (end == kNone) return false;
+        for (size_t b = 0; b < blocks.size(); ++b) {
+            if (inside[b] && b != end) continue;
+            for (auto to : successors(blocks[b]))
+                if (inside.at(to) && to != frame.block) return false;
+        }
+        return true;
+    }
+
+    Value wave_intrinsic(const Frame& frame, const std::string& full, const std::vector<std::string>& parts, const Instruction& i,
                          const std::vector<Value>& a, const std::vector<uint32_t>& types) {
         const auto& name = parts[0];
         if (name == "simdgroup") { // simdgroup.barrier(mem_flags, scope)
@@ -1604,7 +2209,8 @@ private:
             const int mode = (flags & 5 ? 2 : 0) | (flags & 2 ? 8 : 0);
             if (!mode) return {};
             if (out_.stage != 'c') unsupported(full + " with memory flags outside a kernel");
-            op("barrier", "void", 80, Duplicate, "i32 " + str(mode));
+            const bool sync = (mode & 8) && group_rendezvous(frame, i);
+            op("barrier", "void", 80, Duplicate, "i32 " + str(mode | int(sync)));
             return {};
         }
         const bool quad = name.starts_with("quad_");
@@ -1743,18 +2349,190 @@ private:
         unsupported(full);
     }
 
-    Value intrinsic(const std::string& full, const Instruction& i, const std::vector<Value>& a, const std::vector<uint32_t>& types) {
+    // 21D61 metal_simdgroup_matrix uses a 64-element vector as storage.
+    // The public load/store API addresses a complete row-major tile. Some
+    // kernels also access thread_elements()[0..1] directly. In the latter
+    // ABI each lane contributes two adjacent columns. Both row pitches
+    // (16 and 32) in cnnConvArrayGeneralA14 use this same permutation:
+    // lane bits 4,2,1 select the row, bits 3,0 select the column pair.
+    void require_matrix_wave() {
+        const auto& g = options_.threadgroup;
+        if (out_.stage != 'c' || options_.compute_width != 32 || options_.partial_groups ||
+            (uint64_t(g[0]) * g[1] * g[2]) % 32)
+            unsupported("distributed 8x8 matrix without complete 32-lane waves");
+    }
+    void check_matrix_element(uint32_t type, const Value& index) {
+        if (!has_matrices_ || lanes(type) != 64 || !is_float(code(type))) return;
+        require_matrix_wave();
+        if (index.c.at(0) != "0" && index.c[0] != "1") unsupported("8x8 matrix thread element");
+    }
+    std::pair<std::string, std::string> matrix_position() {
+        const auto lane = lane_index();
+        return {add(shift_right(mask(lane, 6), 1), shift_right(mask(lane, 16), 2)),
+                add(multiply(mask(lane, 1), 2), shift_right(mask(lane, 8), 1))};
+    }
+    Value matrix_product(const std::vector<Value>& a, const std::vector<uint32_t>& types,
+                         char result, bool distributed) {
+        const auto component = [&](unsigned operand, unsigned index) {
+            return convert(code(types.at(operand)), false, a.at(operand).c.at(index), 'f', false);
+        };
+        Value v;
+        if (distributed) {
+            require_matrix_wave();
+            const auto lane = lane_index();
+            const auto row = mask(lane, 22), col = mask(lane, 9);
+            std::string left[2], right[2], sum[2];
+            for (unsigned j = 0; j < 2; ++j) {
+                left[j] = component(0, j);
+                right[j] = component(1, j);
+                sum[j] = a.size() == 3 ? component(2, j) : number('f', 0);
+            }
+            for (unsigned k = 0; k < 8; ++k) {
+                const auto x = add(row, str((k >> 1 & 1) | ((k & 4) << 1)));
+                const auto y = add(col, str(((k & 3) << 1) | ((k & 4) << 2)));
+                const auto l = read_lane('f', left[k & 1], x);
+                for (unsigned j = 0; j < 2; ++j)
+                    sum[j] = fma('f', l, read_lane('f', right[j], y), sum[j]);
+            }
+            for (const auto& s : sum) v.c.push_back(convert('f', false, s, result, false));
+        } else {
+            for (unsigned r = 0; r < 8; ++r) {
+                for (unsigned c = 0; c < 8; ++c) {
+                    auto sum = a.size() == 3 ? component(2, 8 * r + c) : number('f', 0);
+                    for (unsigned k = 0; k < 8; ++k)
+                        sum = fma('f', component(0, 8 * r + k), component(1, 8 * k + c), sum);
+                    v.c.push_back(convert('f', false, sum, result, false));
+                }
+            }
+        }
+        return v;
+    }
+    Value matrix(const std::string& name, const Instruction& i, const std::vector<Value>& a,
+                 const std::vector<uint32_t>& types) {
+        const bool store_tile = name == "store";
+        const auto type = store_tile ? types.at(0) : i.type;
+        const char c = code(type);
+        if (lanes(type) != 64 || !is_float(c) || out_.stage != 'c') unsupported("8x8 matrix type");
+        const bool distributed = options_.compute_width == 32 && !options_.partial_groups &&
+            (uint64_t(options_.threadgroup[0]) * options_.threadgroup[1] * options_.threadgroup[2]) % 32 == 0;
+        Value v;
+        if (name == "multiply" || name == "multiply_accumulate") {
+            if (a.size() != (name == "multiply" ? 2u : 3u)) unsupported("8x8 matrix product");
+            for (auto t : types) if (lanes(t) != 64 || !is_float(code(t))) unsupported("8x8 matrix operand");
+            v = matrix_product(a, types, c, distributed);
+        } else {
+            const bool init = name == "init_diag" || name == "init_filled";
+            if ((!init && !store_tile && name != "load") || a.size() != (init ? 1u : store_tile ? 5u : 4u))
+                unsupported("8x8 matrix " + name);
+            const auto [row, col] = distributed ? matrix_position() : std::pair<std::string, std::string>{};
+            const auto arg = unsigned(store_tile);
+            for (unsigned n = 0; n < (distributed ? 2u : 64u); ++n) {
+                const auto r = distributed ? row : str(n / 8), x = distributed ? add(col, str(n)) : str(n % 8);
+                if (init) {
+                    v.c.push_back(name == "init_filled" ? a[0].c.at(0) :
+                                  select(c, compare("eq", 'i', r, x), a[0].c.at(0), number(c, 0)));
+                    continue;
+                }
+                auto p = a[arg];
+                const auto pitch = to_i32('l', a[arg + 1].c.at(0), false);
+                const auto& origin = a[arg + 2].c;
+                const auto& transpose = a[arg + 3].c.at(0);
+                const auto u = add(to_i32('l', origin.at(0), false), select('i', transpose, r, x));
+                const auto y = add(to_i32('l', origin.at(1), false), select('i', transpose, x, r));
+                const auto element = add(arithmetic("mul", 'i', y, pitch), u);
+                p.dynamic = add(at(p), multiply(element, scalar_size(c)));
+                p.offset = 0;
+                if (store_tile) store(p, m_.types[type].element, {a[0].c.at(n)});
+                else v.c.push_back(load(p, m_.types[type].element).at(0));
+            }
+        }
+        if (!store_tile) v.c.resize(64, number(c, 0));
+        return v;
+    }
+
+    // 21D61 AIR: sizeof/alignof(T), destination (base, row and column
+    // strides, extent), source (same), signed source origin, clamp mode.
+    // cnnConvArrayGeneralA14 has both this transfer and a scalar fallback:
+    // the edge of the weights tile is zero padded, not edge replicated.
+    Value copy_tile(const std::string& full, const std::vector<Value>& a) {
+        if (out_.stage != 'c' || a.size() != 12 || a[0].c != a[1].c ||
+            (a[0].c.at(0) != "2" && a[0].c[0] != "4") || a[11].c.at(0) != "0" ||
+            memory(a[2]).kind != Root::Array || memory(a[2]).space != 3 ||
+            memory(a[6]).kind != Root::Buffer) unsupported(full + " layout or clamp mode");
+        const Root dst = memory(a[2]);
+        const bool half = a[0].c[0] == "2";
+        const char c = half ? 's' : 'i';
+        const auto size = scalar_size(c);
+        const auto word = [&](unsigned n, unsigned k = 0) { return to_i32('l', a[n].c.at(k), false); };
+        const auto width = word(5), height = word(5, 1);
+        const auto total = arithmetic("mul", 'i', width, height);
+        const auto index = name(), next = name();
+        const auto before = label_, loop = "copy" + index.substr(1), body = loop + "body", done = loop + "end";
+        line("br label %" + loop);
+        start(loop);
+        line(index + " = phi i32 [ 0, %" + before + " ], [ " + next + ", %" + loop + "write ]");
+        line("br i1 " + compare("ult", 'i', index, total) + ", label %" + body + ", label %" + done);
+        start(body);
+        const auto x = arithmetic("urem", 'i', index, width), y = arithmetic("udiv", 'i', index, width);
+        const auto offset = [&](unsigned arg, const std::string& col, const std::string& row) {
+            return multiply(add(arithmetic("mul", 'i', row, word(arg)),
+                                arithmetic("mul", 'i', col, word(arg + 1))), size);
+        };
+        need_int64();
+        const auto sx = arithmetic("add", 'l', cast("zext", 'i', x, 'l'), a[10].c.at(0));
+        const auto sy = arithmetic("add", 'l', cast("zext", 'i', y, 'l'), a[10].c.at(1));
+        const auto valid = arithmetic("and", 'b', compare("ult", 'l', sx, a[9].c.at(0)), compare("ult", 'l', sy, a[9].c.at(1)));
+        line("br i1 " + valid + ", label %" + loop + "read, label %" + loop + "write");
+        start(loop + "read");
+        const auto src = add(buffer_at(a[6]), offset(7, to_i32('l', sx, false), to_i32('l', sy, false)));
+        const auto value = raw_load(c, a[6].root, src, 1)[0];
+        line("br label %" + loop + "write");
+        start(loop + "write");
+        const auto padded = emit(std::string("phi ") + ll(c) + " [ 0, %" + body + " ], [ " + value + ", %" + loop + "read ]");
+        store_array(dst, c, add(at(a[2]), offset(3, x, y)), padded);
+        line(next + " = add i32 " + index + ", 1");
+        line("br label %" + loop);
+        start(done);
+        // Synchronous lowering. Each participating lane has completed
+        // its own copy. No group rendezvous in a SIMD-uniform branch.
+        return {};
+    }
+
+    Value intrinsic(const Frame& frame, const std::string& full, const Instruction& i,
+                    const std::vector<Value>& a, const std::vector<uint32_t>& types) {
+        exact_ = !i.fast;
+        // The two AGX Winograd operands use the same fragment ABI as
+        // thread_elements(): first matrix by spatial row, second by
+        // channel pair, then the accumulator in the output coordinates.
+        if (full == "llvm.agx2.f32matmad8x8.v2f32" || full == "llvm.agx2.f16matmad8x8.v2f16") {
+            const char c = full.starts_with("llvm.agx2.f32") ? 'f' : 'h';
+            if (a.size() != 3 || lanes(i.type) != 2 || code(i.type) != c) unsupported(full);
+            for (auto t : types) if (lanes(t) != 2 || code(t) != c) unsupported(full);
+            return matrix_product(a, types, c, true);
+        }
         if (full.starts_with("llvm.")) {
             if (full.starts_with("llvm.lifetime") || full.starts_with("llvm.dbg") || full.starts_with("llvm.assume")) return {};
             return llvm_intrinsic(full, i, a);
         }
         if (!full.starts_with("air.")) unsupported("function " + full);
+        if (options_.patch.type && full == "air.get_num_patch_control_points" && a.empty() && code(i.type) == 's')
+            return integers(i.type, {patch_count()});
+        if (full == "air.simdgroup_async_copy_2d.p3i8.p1i8") return copy_tile(full, a);
+        if (full == "air.is_null_simdgroup_event" && a.size() == 1 && a[0].root < 0) return {{"true"}};
+        if (full == "air.wait_simdgroup_events" && out_.stage == 'c' && a.size() == 2) {
+            op("barrier", "void", 80, Duplicate, "i32 8"); // TGSM fence, no group sync
+            return {};
+        }
         if (full == "air.is_function_constant_defined") {
             // Answered by specialization: whether the function constant has a value.
             uint32_t id = i.args.at(0);
             while (id < m_.values.size() && m_.values[id].kind == Constant::Cast) id = uint32_t(m_.values[id].items.at(0));
-            const auto it = id < m_.values.size() && m_.values[id].kind == Constant::Global
-                ? m_.constant_defined.find(uint32_t(m_.values[id].bits)) : m_.constant_defined.end();
+            uint32_t global = kNone;
+            if (id < m_.values.size() && m_.values[id].kind == Constant::Global) global = uint32_t(m_.values[id].bits);
+            // A reference passed to a function (21D61 MPSNeuralNetwork).
+            else if (id >= m_.values.size() && !a.empty())
+                for (const auto& [index, root] : global_roots_) if (root == a[0].root) global = index;
+            const auto it = m_.constant_defined.find(global);
             if (it == m_.constant_defined.end()) unsupported(full + " of a value that is no function constant");
             return {{it->second ? "true" : "false"}};
         }
@@ -1769,11 +2547,78 @@ private:
             at = end + 1;
         }
         const auto& name = parts[0];
+        if (name.starts_with("simdgroup_matrix_8x8_"))
+            return matrix(name.substr(sizeof("simdgroup_matrix_8x8_") - 1), i, a, types);
         if (name == "convert") { // convert.<to kind>.<to>.<from kind>.<from>
             if (parts.size() < 5) unsupported(full);
-            const char from = code(types.at(0)), to = code(i.type);
+            char from = code(types.at(0));
+            const char to = code(i.type);
+            // 21D61 promotes patch_control_point::size() from ushort to
+            // size_t before converting to float. The low word is the whole
+            // unsigned value only for a proven zero extension from <= 32 bits.
+            // The Int64Ops retry has real i64 operands, including this cast.
+            if (options_.patch.type && !wide_ && from == 'l' && parts[3] == "u" && is_float(to)) {
+                if (auto it = definitions_.find({frame.function, i.args.at(0)}); it != definitions_.end()) {
+                    const auto& def = *it->second;
+                    if (def.op == Op::Cast && def.code == 1 && scalar_size(code(value_type(&frame, def.args.at(0)))) <= 4)
+                        from = 'i';
+                }
+            }
             Value v;
             for (const auto& x : a[0].c) v.c.push_back(convert(from, parts[3] == "s", x, to, parts[1] == "s"));
+            return v;
+        }
+        // The packed colours, laid out as their pixel formats are in memory:
+        // RGB10A2Unorm with red in the low bits, B5G6R5Unorm with blue there.
+        if ((name == "pack" || name == "unpack") && parts.size() == 4 && parts[1] == "unorm" && (parts[2] == "rgb10a2" || parts[2] == "rgb565")) {
+            struct Field { unsigned at, width; };
+            static constexpr Field deep[] = {{0, 10}, {10, 10}, {20, 10}, {30, 2}}, small[] = {{11, 5}, {5, 6}, {0, 5}};
+            const std::span<const Field> fields = parts[2] == "rgb565" ? std::span<const Field>(small) : std::span<const Field>(deep);
+            const char from = code(types.at(0)), to = code(i.type);
+            const auto full_scale = [](const Field& f) { return double((1u << f.width) - 1); };
+            if (name == "unpack") {
+                if (is_float(from) || !is_float(to) || lanes(i.type) != fields.size()) unsupported(full);
+                const auto word = to_i32(from, a.at(0).c.at(0), false);
+                Value v;
+                for (const auto& f : fields) {
+                    const auto bits = mask(f.at ? arithmetic("lshr", 'i', word, str(int64_t(f.at))) : word, (1u << f.width) - 1);
+                    v.c.push_back(convert('f', true, arithmetic("fmul", 'f', convert('i', false, bits, 'f', true), number('f', 1.0 / full_scale(f))), to, true));
+                }
+                return v;
+            }
+            if (!is_float(from) || is_float(to) || a.at(0).c.size() != fields.size()) unsupported(full);
+            std::string word;
+            for (size_t k = 0; k < fields.size(); ++k) {
+                const auto& f = fields[k];
+                auto x = unary(7, 'f', convert(from, true, a[0].c[k], 'f', true));
+                x = convert('f', false, unary(26, 'f', arithmetic("fmul", 'f', x, number('f', full_scale(f)))), 'i', false);
+                if (f.at) x = arithmetic("shl", 'i', x, str(int64_t(f.at)));
+                word = word.empty() ? x : arithmetic("or", 'i', word, x);
+            }
+            return {{from_i32(word, to)}};
+        }
+        // T sincos(T x, thread T& cosine): the sine is the result.
+        if (name == "sincos" && a.size() == 2 && i.type != kNone && is_pointer(types.at(1))) {
+            const char c = code(i.type);
+            if (!is_float(c) || a[0].c.size() != lanes(i.type)) unsupported(full);
+            Value sine;
+            std::vector<std::string> cosine;
+            for (const auto& x : a[0].c) sine.c.push_back(unary(13, c, x)), cosine.push_back(unary(12, c, x));
+            store(a[1], i.type, cosine);
+            return sine;
+        }
+        // x times 2 to the k, in two steps: neither leaves the exponents of a float.
+        if (name == "ldexp" && a.size() == 2 && i.type != kNone && code(types.at(1)) == 'i' && a[1].c.size() == lanes(i.type)) {
+            const char c = code(i.type);
+            Value v;
+            for (size_t k = 0; k < a[0].c.size(); ++k) {
+                auto x = convert(c, true, a[0].c[k], 'f', true);
+                const auto power = binary_op(38, 'i', binary_op(37, 'i', a[1].c[k], "-252"), "254");
+                const auto half = arithmetic("ashr", 'i', power, "1");
+                for (const auto& part : {half, arithmetic("sub", 'i', power, half)})
+                    x = arithmetic("fmul", 'f', x, emit("bitcast i32 " + arithmetic("shl", 'i', add(part, "127"), "23") + " to float"));
+                v.c.push_back(convert('f', true, x, c, true));
+            }
             return v;
         }
         // Metal Shading Language §6.14 unpack_{unorm,snorm}{4x8,2x16}_to_float:
@@ -1826,10 +2671,19 @@ private:
         if (name == "dot") {
             const char c = code(i.type);
             const auto n = a[0].c.size();
-            if (n < 2 || n > 4 || !is_float(c)) unsupported(full);
+            if (n > 4 || !is_float(c)) unsupported(full);
+            if (n == 1) return {{fast("fmul", c, a[0].c[0], a[1].c[0])}}; // GLSL has it, and with it the system's GLSL compiler
             std::string arguments;
             for (const auto* v : {&a[0], &a[1]}) for (const auto& x : v->c) arguments += (arguments.empty() ? "" : ", ") + typed(c, x);
             return {{op(("dot" + str(int64_t(n)) + "." + overload(c)).c_str(), ll(c), int(52 + n), Pure, arguments)}};
+        }
+        // The GLSL compiler of the system calls it for textureProj (21D61
+        // libGLProgrammability 0x2182ddbec): one vector, of which the sample
+        // takes the first lanes and a comparison the third.
+        if (name == "projective_coordinates" && a.size() == 1 && i.type != kNone && is_float(code(i.type)) && a[0].c.size() > 1) {
+            Value v;
+            for (const auto& x : a[0].c) v.c.push_back(fast("fdiv", code(i.type), x, a[0].c.back()));
+            return v;
         }
         if (name == "any" || name == "all") {
             std::string r = a[0].c[0];
@@ -1852,7 +2706,7 @@ private:
             }
             return v;
         }
-        if (name.starts_with("simd_") || name.starts_with("quad_") || name == "simdgroup") return wave_intrinsic(full, parts, i, a, types);
+        if (name.starts_with("simd_") || name.starts_with("quad_") || name == "simdgroup") return wave_intrinsic(frame, full, parts, i, a, types);
         if (name == "wg" && parts.size() > 1 && parts[1] == "barrier") {
             // Metal mem_flags: device 1, threadgroup 2, texture 4. DXIL: sync 1, UAV 2, threadgroup memory 8.
             if (!literal(a[0].c[0])) unsupported("dynamic barrier flags");
@@ -1862,6 +2716,7 @@ private:
             return {};
         }
         if (name == "atomic") { // atomic.<global|local>.<operation>[.<sign>].<type>
+            if (parts.back() == "i64") unsupported("64-bit atomic operation " + full);
             if (parts.size() < 4 || parts.back() != "i32") unsupported(full);
             std::string operation = parts[2];
             if (operation == "load") return {load(a[0], i.type)};
@@ -1887,25 +2742,38 @@ private:
             return v;
         }
         if (name.starts_with("is_null_texture")) {
+            if (!a[0].choices.empty()) return chosen_call(full, name, i, a, types, 0);
             const auto& r = memory(a.at(0));
             if (r.kind != Root::Texture) unsupported(full + " without a texture argument");
             // A texture argument is bound by the client; this translation
             // cannot see a nil binding.
             return {{r.null_texture ? "true" : "false"}};
         }
+        // Metal Shading Language, fragment functions: the sample's place in the
+        // pixel from its upper left corner, and the samples of the attachments.
+        // D3D12 counts from the centre; its standard patterns are the default
+        // ones of the device (Metal.m getDefaultSamplePositions).
+        if (name == "get_sample_position") {
+            if (out_.stage != 'p' || a.empty() || lanes(i.type) != 2) unsupported(full);
+            types_["%dx.types.SamplePos"] = "%dx.types.SamplePos = type { float, float }\n";
+            const auto p = op("renderTargetGetSamplePosition", "%dx.types.SamplePos", 76, Reads, "i32 " + a[0].c.at(0));
+            Value v;
+            for (int k = 0; k < 2; ++k)
+                v.c.push_back(convert('f', true, emit("fadd float " + emit("extractvalue %dx.types.SamplePos " + p + ", " + str(k)) + ", 5.000000e-01"), code(i.type), true));
+            return v;
+        }
+        if (name == "get_num_samples") {
+            if (out_.stage != 'p') unsupported(full);
+            return {{op("renderTargetGetSampleCount", "i32", 77, Reads, "")}};
+        }
         if (name.find("_texture_") != std::string::npos || name.find("_depth_") != std::string::npos || name.starts_with("get_")) {
-            if (memory(a.at(0)).kind == Root::Texture && memory(a.at(0)).null_texture) {
-                if (name.starts_with("write_")) return {};
-                if (name.starts_with("get_")) return {{"0"}};
-                return zero(i.type);
-            }
             return texture_call(full, name, i, a, types);
         }
         if (name == "extract_bits" || name == "insert_bits") {
             const bool insert = name[0] == 'i';
             const size_t values = insert ? 2 : 1;
             const char c = code(i.type);
-            if (i.type == kNone || is_float(c) || c == 'l' || a.size() != values + 2) unsupported(full);
+            if (i.type == kNone || is_float(c) || a.size() != values + 2) unsupported(full);
             for (size_t k = 0; k < values; ++k) if (code(types.at(k)) != c || a[k].c.size() != lanes(i.type)) unsupported(full);
             const auto word = [&](size_t index, size_t lane) {
                 const auto& x = a.at(index).c;
@@ -1917,6 +2785,16 @@ private:
                 for (size_t n = 0; n < values; ++n) lane.push_back(a[n].c[k]);
                 v.c.push_back(bit_field(insert, parts.size() > 1 && parts[1] == "s", c, lane, word(values, k), word(values + 1, k)));
             }
+            return v;
+        }
+        // A hint: whether the compiler knows the value to be the same in every
+        // thread, so that MPSCore can take a shorter way. It never has to know.
+        if (name == "is_uniform") return {{"false"}};
+        if ((name == "clz" || name == "ctz") && a.size() == 2 && i.type != kNone && !is_pointer(types.at(1)) &&
+            m_.types.at(types[1]).kind == Type::Int && m_.types[types[1]].bits == 1) {
+            // Whether a zero may give anything. It gives the width here.
+            Value v;
+            for (const auto& x : a[0].c) v.c.push_back(integer_math(name, false, code(i.type), {x}));
             return v;
         }
         if (name == "isnan" || name == "isinf" || name == "isfinite") {
@@ -1956,13 +2834,12 @@ private:
             return fast_math ? fast(name, c, x, y) : arithmetic(name, c, x, y);
         }
         // The low half of a 64-bit result needs only the low halves of these
-        // operands. That covers address arithmetic, the use Metal code has for it.
-        if (c == 'l' && !(opcode <= 2 || opcode == 7 || opcode >= 10)) unsupported(std::string("64-bit ") + integers[opcode]);
-        if (c == 'l' && opcode == 7 && (!literal(y) || std::stoll(y) > 31)) unsupported("64-bit shift");
-        if (c == 'c') {
+        // operands. Keep the existing address arithmetic in 32 bits.
+        if (c == 'l' && !(opcode <= 2 || opcode >= 10 || (opcode == 7 && literal(y) && std::stoull(y) < 32))) need_int64();
+        if (const auto width = narrow(c)) {
             const bool is_signed = opcode == 4 || opcode == 6 || opcode == 9;
-            const auto r = arithmetic(integers[opcode], 'i', to_i32('c', x, is_signed), opcode == 9 ? y : to_i32('c', y, is_signed));
-            return opcode <= 2 || opcode == 7 || is_signed ? mask(r, 255) : r;
+            const auto r = arithmetic(integers[opcode], 'i', to_i32(c, x, is_signed), opcode == 9 ? y : to_i32(c, y, is_signed));
+            return opcode <= 2 || opcode == 7 || is_signed ? mask(r, low_bits(width)) : r;
         }
         return arithmetic(integers[opcode], c, x, y);
     }
@@ -1974,9 +2851,9 @@ private:
             return emit(std::string("fcmp ") + (fast_math ? "fast " : "") + floats[predicate] + " " + ll(c) + " " + x + ", " + y);
         }
         if (predicate < 32 || predicate > 41) unsupported("comparison predicate");
-        if (c == 'l') unsupported("64-bit comparison");
+        if (c == 'l') need_int64();
         const bool is_signed = predicate >= 38;
-        if (c == 'c') return compare(integers[predicate - 32], 'i', to_i32('c', x, is_signed), to_i32('c', y, is_signed));
+        if (narrow(c)) return compare(integers[predicate - 32], 'i', to_i32(c, x, is_signed), to_i32(c, y, is_signed));
         return compare(integers[predicate - 32], c, x, y);
     }
     size_t leaf_index(uint32_t type, const std::vector<uint32_t>& path, uint32_t& found) {
@@ -2027,6 +2904,7 @@ private:
             return v;
         }
         case Op::Gep: {
+            if (!get(0).choices.empty()) unsupported("address in a run-time choice of resources");
             std::vector<Value> indices;
             std::vector<uint32_t> types;
             for (size_t k = 1; k < i.args.size(); ++k) { indices.push_back(get(k)); types.push_back(type_of(k)); }
@@ -2037,6 +2915,30 @@ private:
             if (is_pointer(i.type)) {
                 if (condition.c[0] == "true") return x;
                 if (condition.c[0] == "false") return y;
+                if ((!x.choices.empty() || !y.choices.empty() || x.root != y.root) && whole_resource(x) && whole_resource(y)) {
+                    // 21D61 VideoStabilizationV2 fragmentTransformYYYY selects a
+                    // constexpr sampler by a function constant.
+                    add_choices(v.choices, y);
+                    add_choices(v.choices, x);
+                    v.root = v.choices[0];
+                    std::string text;
+                    const auto first = choice(x, v.choices, text), second = choice(y, v.choices, text);
+                    if (!text.empty()) code_.push_back(text);
+                    v.dynamic = emit("select i1 " + condition.c[0] + ", i32 " + first + ", i32 " + second);
+                    return v;
+                }
+                if ((!x.buffers.empty() || !y.buffers.empty() || x.root != y.root) && buffer_pointer(x) && buffer_pointer(y)) {
+                    add_buffers(v.buffers, x);
+                    add_buffers(v.buffers, y);
+                    v.root = v.buffers[0];
+                    std::string text;
+                    const auto first = buffer_choice(x, v.buffers, text), second = buffer_choice(y, v.buffers, text);
+                    if (!text.empty()) code_.push_back(text);
+                    v.which = emit("select i1 " + condition.c[0] + ", i32 " + first + ", i32 " + second);
+                    const auto from = at(x), other = at(y);
+                    v.dynamic = from == other ? from : emit("select i1 " + condition.c[0] + ", i32 " + from + ", i32 " + other);
+                    return v;
+                }
                 if (x.root != y.root || x.root < 0) unsupported("selection between different memory objects");
                 v.root = x.root;
                 v.dynamic = emit("select i1 " + condition.c[0] + ", i32 " + at(x) + ", i32 " + at(y));
@@ -2050,6 +2952,7 @@ private:
         }
         case Op::Extract: {
             const auto x = get(0), index = get(1);
+            check_matrix_element(type_of(0), index);
             if (literal(index.c[0])) {
                 const auto k = size_t(std::stoull(index.c[0]));
                 return {{k < x.c.size() ? x.c[k] : bits_literal(code(i.type), 0)}};
@@ -2062,6 +2965,7 @@ private:
         case Op::Insert: {
             auto x = get(0);
             const auto item = get(1), index = get(2);
+            check_matrix_element(i.type, index);
             if (literal(index.c[0])) {
                 const auto k = size_t(std::stoull(index.c[0]));
                 if (k < x.c.size()) x.c[k] = item.c[0];
@@ -2136,6 +3040,7 @@ private:
             const auto k = leaf_index(type_of(0), i.extra, found);
             const auto count = leaf_count(found);
             std::erase_if(x.pointers,[&](const auto& p) { return p.first >= k && p.first < k+count; });
+            if (!item.choices.empty() || !item.buffers.empty()) unsupported("run-time choice of resources inside an aggregate");
             if (is_pointer(found)) x.pointers[k] = {item.root,item.dynamic,item.offset};
             else {
                 std::copy(item.c.begin(), item.c.end(), x.c.begin() + ptrdiff_t(k));
@@ -2152,8 +3057,9 @@ private:
                 arguments.push_back(value(&frame, id));
                 types.push_back(value_type(&frame, id));
             }
+            if (i.code == control_function_) return control_point(i, arguments, types);
             if (!callee.declaration) return inline_call(callee, std::move(arguments));
-            return intrinsic(callee.name, i, arguments, types);
+            return intrinsic(frame, callee.name, i, arguments, types);
         }
         case Op::AtomicRmw: {
             static const char* names[] = {"xchg", "add", "sub", "and", "", "or", "xor", "max.s", "min.s", "max.u", "min.u"};
@@ -2195,7 +3101,7 @@ private:
         size_t count = f.first_constant - f.first_argument + f.constants.size();
         for (const auto& b : f.blocks) for (const auto& i : b.code) if (i.result != kNone) {
             count = std::max<size_t>(count, i.result - f.first_argument + 1);
-            result_types_[{&f, i.result}] = i.type;
+            definitions_[{&f, i.result}] = &i;
         }
         frame.values.resize(count);
         frame.known.resize(count);
@@ -2206,6 +3112,7 @@ private:
         std::vector<char> live(f.blocks.size());
         live.at(0) = 1;
         frame.done.assign(f.blocks.size(), 0);
+        frame.skipped.assign(f.blocks.size(), 0);
         const auto reach = [&](uint32_t from, uint32_t to) { live.at(to) = 1; ++frame.taken[{from, to}]; };
         const auto label = [&](uint32_t b) { return "b" + std::to_string(frame.id) + "_" + std::to_string(b); };
         const std::string finish = "r" + std::to_string(frame.id);
@@ -2215,7 +3122,7 @@ private:
         for (auto b : blocks) return_count += f.blocks[b].code.back().op == Op::Return;
         for (size_t position = 0; position < blocks.size(); ++position) {
             const auto b = blocks[position];
-            if (!live[b]) continue;
+            if (!live[b]) { frame.skipped[b] = 1; continue; }
             frame.block = b;
             if (b) start(label(b));
             for (const auto& i : f.blocks[b].code) {
@@ -2230,7 +3137,9 @@ private:
                     if (return_count > 1 || position + 1 != blocks.size()) line("br label %" + finish);
                     continue;
                 }
-                if (i.op == Op::Unreachable) { line("unreachable"); continue; }
+                // Such as the default of a switch over every value (RenderBox
+                // uber_fragment). DXIL has no unreachable: it returns.
+                if (i.op == Op::Unreachable) { line("ret void"); continue; }
                 if (i.op == Op::Branch) {
                     const auto condition = i.args.empty() ? std::string("true") : value(&frame, i.args[0]).c[0];
                     if (condition == "true" || condition == "false") {
@@ -2248,7 +3157,7 @@ private:
                 }
                 if (i.op == Op::Switch) {
                     const char c = code(i.code);
-                    if (c == 'l') unsupported("64-bit switch");
+                    if (c == 'l') need_int64();
                     const auto selector = value(&frame, i.args[0]).c[0];
                     if (const auto known = int_literal(c, selector)) { // a literal selector takes one edge
                         uint32_t target = i.extra[0];
@@ -2289,7 +3198,23 @@ private:
                 std::string operand;
                 if (is_pointer(p.instruction->type)) {
                     const auto& own = frame.values[p.instruction->result - f.first_argument];
-                    if (v.root != own.root) unsupported("pointer to different memory objects");
+                    if (!own.choices.empty()) {
+                        std::string found;
+                        const auto at = choice(v, own.choices, found);
+                        // Found at the end of the predecessor, before its terminator.
+                        if (!found.empty()) code_.at(frame.exit_chunks.at(from)).insert(0, found);
+                        text += (text.empty() ? "[ " : ", [ ") + at + ", %" + frame.exits.at(from) + " ]";
+                        continue;
+                    }
+                    if (!own.buffers.empty() && p.component) {
+                        if (!buffer_pointer(v)) unsupported("pointer to different memory objects");
+                        std::string found;
+                        const auto at = buffer_choice(v, own.buffers, found);
+                        if (!found.empty()) code_.at(frame.exit_chunks.at(from)).insert(0, found);
+                        text += (text.empty() ? "[ " : ", [ ") + at + ", %" + frame.exits.at(from) + " ]";
+                        continue;
+                    }
+                    if (own.buffers.empty() && (v.root != own.root || !v.buffers.empty())) unsupported("pointer to different memory objects");
                     operand = v.dynamic.empty() ? str(v.offset) : v.dynamic;
                     if (v.offset && !v.dynamic.empty()) {
                         // The sum is made at the end of the predecessor, before its terminator.
@@ -2333,6 +3258,24 @@ private:
         for (size_t k = 0; k < i.args.size(); ++k) if (frame.may_take(i.extra.at(k))) incoming.push_back(k);
         // Only one edge runs: its value, defined in a block translated before.
         if (incoming.size() == 1 && frame.done.at(i.extra[incoming[0]])) return value(&frame, i.args[incoming[0]]);
+        // Every edge that may run comes from a block translated before and
+        // brings the same literals (a function constant loaded on each path,
+        // 21D61 MPSImage lanczosVerticalScale): the phi is that constant, so
+        // branches on it fold and the code they skip is not translated.
+        if (!incoming.empty() && !has_pointer(i.type)) {
+            bool same = true;
+            Value first;
+            for (size_t n = 0; n < incoming.size() && same; ++n) {
+                if (!frame.done.at(i.extra[incoming[n]])) { same = false; break; }
+                auto c = value(&frame, i.args[incoming[n]]);
+                same = !c.c.empty() && c.root < 0 && c.dynamic.empty() &&
+                       std::all_of(c.c.begin(), c.c.end(), [](const std::string& s) { return literal(s); });
+                if (!same) break;
+                if (n == 0) first = std::move(c);
+                else same = c.c == first.c;
+            }
+            if (same) return first;
+        }
         const auto place = [&](const char* type, size_t component) {
             const auto result = name();
             phis.push_back({code_.size(), &i, component, type, frame.block});
@@ -2340,13 +3283,46 @@ private:
             return result;
         };
         if (is_pointer(i.type)) {
+            // Every operand a whole texture or sampler: the phi picks one.
+            std::vector<int> choices;
+            bool whole = !incoming.empty();
             for (auto k : incoming) {
                 const auto id = i.args[k];
                 const auto index = id - frame.function->first_argument;
-                if (as_constant(&frame, id) || (index < frame.known.size() && frame.known[index])) v.root = value(&frame, id).root;
-                if (v.root >= 0) break;
+                if (!as_constant(&frame, id) && !(index < frame.known.size() && frame.known[index])) { whole = false; break; }
+                const auto c = value(&frame, id);
+                if (!whole_resource(c)) { whole = false; break; }
+                add_choices(choices, c);
             }
-            if (v.root < 0) unsupported("pointer phi");
+            if (whole) {
+                v.root = choices[0];
+                if (choices.size() == 1) return v;
+                v.choices = std::move(choices);
+                v.dynamic = place("i32", 0); // the position in `choices`, see the operands
+                return v;
+            }
+            // The buffers of the operands known so far; one from a loop's back
+            // edge must be among them (checked with the operands).
+            std::vector<int> buffers;
+            bool known = false;
+            for (auto k : incoming) {
+                const auto id = i.args[k];
+                const auto index = id - frame.function->first_argument;
+                if (!as_constant(&frame, id) && !(index < frame.known.size() && frame.known[index])) continue;
+                const auto c = value(&frame, id);
+                known = true;
+                if (v.root < 0) v.root = c.root;
+                if (buffer_pointer(c)) add_buffers(buffers, c);
+            }
+            // Specialization can leave just null pointers in a loop's
+            // inactive streams. Keep their null root: the pending phi
+            // still checks every back edge and memory() rejects access.
+            if (!known) unsupported("pointer phi");
+            if (buffers.size() > 1) {
+                v.root = buffers[0];
+                v.buffers = std::move(buffers);
+                v.which = place("i32", 1);
+            }
             v.dynamic = place("i32", 0); // the whole byte offset, see the operands
             return v;
         }
@@ -2404,26 +3380,183 @@ private:
         return name.starts_with("u") || name.starts_with("bool") ? 'u' : 'i';
     }
     std::string constant_word(unsigned index, unsigned words) {
-        constants_size_ = std::max(constants_size_, words * 4);
-        if (constants_handle_.empty()) {
-            constants_handle_ = "%constants";
+        if (!constants_size_) {
             if (!options_.wave_size) {
                 legacy_handles_ += "  %constants = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 0, i32 0, i1 false)\n";
                 declarations_["createHandle"] = "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #1\n";
             }
-            prologue_ += "  %constant_row = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %constants, i32 0)\n";
             declarations_["cbufferLoadLegacy.i32"] = "declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #1\n";
             types_["%dx.types.CBufRet.i32"] = "%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }\n";
         }
-        if (index < 4) return emit("extractvalue %dx.types.CBufRet.i32 %constant_row, " + str(index));
-        auto row = emit("call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %constants, i32 " + str(index / 4) + ")");
-        return emit("extractvalue %dx.types.CBufRet.i32 " + row + ", " + str(index % 4));
+        constants_size_ = std::max(constants_size_, words * 4);
+        // Root constants are fixed for the invocation. Emit only referenced
+        // rows and words in the entry block so they dominate every use.
+        auto& word = constant_words_.at(index);
+        if (word.empty()) {
+            auto& row = constant_rows_[index / 4];
+            if (row.empty())
+                row = emit_entry("call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %constants, i32 " + str(index / 4) + ")");
+            word = emit_entry("extractvalue %dx.types.CBufRet.i32 " + row + ", " + str(index % 4));
+        }
+        return word;
+    }
+    // The number of the vertex or instance that the function runs for. Metal
+    // counts from the base vertex and base instance, D3D12 from zero.
+    std::string run_number(bool vertex, unsigned rate = 1) {
+        out_.base_ids = true;
+        const auto base = constant_word(vertex ? 0 : 1, 2);
+        const unsigned semantic = vertex ? 1 : 2;
+        size_t k = 0;
+        while (k < inputs_.size() && inputs_[k].semantic != semantic) ++k;
+        if (k == inputs_.size()) inputs_.push_back({vertex ? "SV_VertexID" : "SV_InstanceID", 0, 'u', semantic, 0, 1, int(k)});
+        auto number = load_input(k, 0);
+        if (rate > 1) number = arithmetic("udiv", 'i', number, str(int64_t(rate)));
+        return add(number, base);
+    }
+    // The lanes of an attribute that D3D12's input assembler cannot read. Lanes
+    // that the format lacks are 0, the fourth 1, as the input assembler's are.
+    Value fetched_attribute(const FetchedAttribute& a, int buffer, uint32_t type) {
+        Value p;
+        p.root = buffer;
+        p.offset = a.offset & ~3u;
+        if (a.step == 1) p.dynamic = multiply(run_number(true), a.stride);
+        else if (a.step == 2) p.dynamic = multiply(run_number(false, a.rate), a.stride);
+        else if (a.step) unsupported("MTLVertexStepFunction " + str(int64_t(a.step)));
+        std::map<unsigned, std::string> words;
+        const auto field = [&](unsigned at, unsigned bytes) {
+            // The binding bias is a multiple of four. With a word stride,
+            // the byte lane within each fetched word is known even for an
+            // unaligned attribute (e.g. three bytes starting at byte one).
+            at += a.offset % 4;
+            if ((!a.step || a.stride % 4 == 0) && at % 4 + bytes <= 4) {
+                auto& word = words[at / 4];
+                if (word.empty()) word = raw_load('i', p.root, buffer_at(p, at & ~3u), 1)[0];
+                return bytes == 4 ? word : mask(shift_right(word, at % 4 * 8), (1u << 8 * bytes) - 1);
+            }
+            const auto offset = buffer_at(p, at);
+            const auto word = raw_load('i', p.root, mask(offset, ~3u), 1)[0];
+            const auto shift = multiply(mask(offset, 3), 8);
+            const auto moved = literal(shift) ? shift_right(word, unsigned(std::stoll(shift))) : arithmetic("lshr", 'i', word, shift);
+            return bytes == 4 ? moved : mask(moved, (1u << 8 * bytes) - 1);
+        };
+        const auto extended = [&](const std::string& x, unsigned bits) { // the low bits as a signed number
+            const auto up = str(int64_t(32 - bits));
+            return arithmetic("ashr", 'i', arithmetic("shl", 'i', x, up), up);
+        };
+        const auto scaled = [&](const std::string& x, unsigned bits, bool is_signed) { // to [0, 1] or [-1, 1]
+            const auto r = arithmetic("fdiv", 'f', convert('i', is_signed, is_signed ? extended(x, bits) : x, 'f', true),
+                                      number('f', double((1u << (bits - is_signed)) - 1)));
+            return is_signed ? binary_op(35, 'f', r, number('f', -1)) : r;
+        };
+        std::vector<std::string> list;
+        const char c = code(type);
+        const bool whole = (ipa_whole_vertex_format(a.format) && !is_float(c)) || a.format == 43 || a.format == 44;
+        // UChar, Char, both normalized, UShort, Short, both normalized, Half:
+        // two to four lanes from 1 on, one lane from 45 on.
+        const bool one = a.format >= 45 && a.format <= 53;
+        if (a.format <= 27 || one) {
+            const unsigned family = one ? a.format - 45 : (a.format - 1) / 3, count = one ? 1 : (a.format - 1) % 3 + 2;
+            const unsigned bytes = family < 4 ? 1 : 2, kind = family == 8 ? 4 : family % 4;
+            for (unsigned k = 0; k < count; ++k) {
+                const auto x = field(k * bytes, bytes);
+                list.push_back(kind == 4 ? op("legacyF16ToF32", "float", 131, Pure, "i32 " + x) : kind == 0 ? x :
+                               kind == 1 ? extended(x, 8 * bytes) : scaled(x, 8 * bytes, kind == 3));
+            }
+            if (!whole && kind < 2) for (auto& x : list) x = convert('i', kind == 1, x, 'f', true);
+        } else if (a.format >= 32 && a.format <= 39) { // Int, UInt
+            for (unsigned k = 0; k <= a.format % 4; ++k) list.push_back(whole ? field(4 * k, 4) : convert('i', a.format < 36, field(4 * k, 4), 'f', true));
+        } else {
+            const auto word = field(0, 4);
+            const auto bits = [&](unsigned at, unsigned count) { return mask(shift_right(word, at), (1u << count) - 1); };
+            if (a.format == 40) { // Int1010102Normalized, x in the low bits
+                for (unsigned k = 0; k < 4; ++k) list.push_back(scaled(bits(10 * k, k < 3 ? 10 : 2), k < 3 ? 10 : 2, true));
+            } else if (a.format == 55) { // FloatRGB9E5: 9-bit mantissas times 2^(exponent - 24)
+                const auto power = bitcast('i', {arithmetic("shl", 'i', add(bits(27, 5), "103"), "23")}, 'f', 1)[0];
+                for (unsigned k = 0; k < 3; ++k) list.push_back(arithmetic("fmul", 'f', convert('i', false, bits(9 * k, 9), 'f', true), power));
+            } else if (a.format == 43 || a.format == 44) { // UInt_VertexID, UInt_InstanceID
+                list.push_back(word);
+            } else unsupported("MTLVertexFormat " + str(int64_t(a.format)));
+        }
+        if (whole == is_float(c)) unsupported("MTLVertexFormat " + str(int64_t(a.format)) + " for an attribute of another kind");
+        Value v;
+        for (unsigned k = 0; k < lanes(type); ++k) {
+            const auto x = k < list.size() ? list[k] : whole ? (k == 3 ? "1" : "0") : number('f', k == 3);
+            v.c.push_back(whole ? from_i32(x, c) : convert('f', true, x, c, true));
+        }
+        return v;
     }
     Value integers(uint32_t type, const std::vector<std::string>& v) { // i32 values as the argument's type
         Value out;
         for (uint64_t k = 0; k < lanes(type); ++k) out.c.push_back(from_i32(k < v.size() ? v[size_t(k)] : "0", code(type)));
         return out;
     }
+    // The domain stage has b0 space3 for the viewport, and b0 space5
+    // for the patch draw. Like constant_word, hoist loads out of branches.
+    std::string patch_word(unsigned index) {
+        auto& word = patch_words_.at(index);
+        if (word.empty()) {
+            auto& row = patch_rows_[index / 4];
+            if (row.empty())
+                row = emit_entry("call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %draw, i32 " + str(index / 4) + ")");
+            word = emit_entry("extractvalue %dx.types.CBufRet.i32 " + row + ", " + str(index % 4));
+        }
+        return word;
+    }
+    int patch_buffer(unsigned slot) {
+        for (size_t i = 0; i < roots_.size(); ++i)
+            if (roots_[i].kind == Root::Buffer && roots_[i].space == 5 && roots_[i].slot == slot) return int(i);
+        Root r{Root::Buffer, slot};
+        r.space = 5;
+        roots_.push_back(std::move(r));
+        return int(roots_.size() - 1);
+    }
+    std::string patch_count() {
+        return options_.patch.points == kNone ? patch_word(8) : str(options_.patch.points);
+    }
+    std::string patch_id(unsigned lane = 0) { return load_input(0, lane, true); }
+    const FetchedAttribute& patch_attribute(const Metadata& n, unsigned step, uint32_t type) {
+        const auto loc = number_after(n, "air.location_index");
+        const auto& list = options_.fetched;
+        const auto it = std::find_if(list.begin(), list.end(), [&](const auto& a) { return a.location == loc; });
+        if (it == list.end() || loc >= 31 || it->slot >= 31 || it->step != step || it->rate != 1)
+            throw LinkError("missing patch attribute or incompatible step function/rate at " + std::to_string(loc));
+        const auto& a = *it;
+        // Match metal_tessellation.py attribute_load: exact 32-bit lanes.
+        const unsigned count = 1 + a.format % 4;
+        const std::string base = a.format < 32 ? "float" : a.format < 36 ? "int" : "uint";
+        if (a.format < 28 || a.format > 39 || a.offset % 4 || a.stride % 4 || a.stride > 2048 ||
+            uint64_t(a.offset) + count * 4 > a.stride || lanes(type) != count || code(type) != (a.format < 32 ? 'f' : 'i') ||
+            attribute(n, "air.arg_type_name") != base + (count == 1 ? "" : str(count)))
+            throw LinkError("unsupported patch attribute format, type or layout at " + str(a.location));
+        return a;
+    }
+    Value patch_load(const FetchedAttribute& a, const std::string& index) {
+        const auto bias = mask(shift_right(patch_word(9 + a.slot / 16), 2 * (a.slot % 16)), 3);
+        const auto at = add(add(multiply(index, a.stride), str(a.offset)), multiply(bias, 4));
+        return {raw_load(a.format < 32 ? 'f' : 'i', patch_buffer(2 + a.slot), at, 1 + a.format % 4)};
+    }
+    Value control_point(const Instruction& i, const std::vector<Value>& args, const std::vector<uint32_t>& types) {
+        const auto& result = m_.types.at(i.type);
+        if (args.size() != 2 || code(types[0]) != 'i' || lanes(types[0]) != 1 || !is_pointer(types[1]) ||
+            args[1].root < 0 || roots_.at(args[1].root).kind != Root::Control || args[1].offset ||
+            !args[1].dynamic.empty() || !args[1].choices.empty() || !args[1].buffers.empty() ||
+            result.kind != Type::Struct || result.members.size() != control_fields_.size())
+            unsupported("patch control point accessor signature or pointer");
+        auto cp = add(arithmetic("mul", 'i', patch_id(), patch_count()), args[0].c.at(0));
+        if (options_.control_index) {
+            const bool half = options_.control_index == 1;
+            const auto at = add(patch_word(5), multiply(cp, half ? 2 : 4));
+            cp = raw_load('i', patch_buffer(1), mask(at, ~3u), 1)[0];
+            if (half) cp = mask(arithmetic("lshr", 'i', cp, multiply(mask(at, 2), 8)), 65535);
+        }
+        Value v;
+        for (const auto* field : control_fields_) {
+            const auto part = patch_load(*field, cp);
+            v.c.insert(v.c.end(), part.c.begin(), part.c.end());
+        }
+        return v;
+    }
+    Value patch_argument(const Metadata& n, uint32_t type);
     Value argument(const Metadata& n, uint32_t type);
     std::string point_geometry(const std::vector<Element>& vertex_outputs, size_t size_slot);
     std::string finish_module(const std::string& resources, const std::string& entry, const std::string& stage, unsigned minor);
@@ -2437,6 +3570,29 @@ private:
         if (std::none_of(inputs_.begin(), inputs_.end(), [](const Element& e) { return e.semantic == 12; }))
             inputs_.push_back({"SV_SampleIndex", 0, 'u', 12, 1, 1, -1});
         return op("sampleIndex.i32", "i32", 90, Pure, "");
+    }
+    // A function constant may determine [[texture(n)]], [[sampler(n)]],
+    // [[buffer(n)]] or [[color(n)]], and the length of an array_ref of them
+    // (MPSImage does both). In 21D61 AIR the number is then a pointer
+    // to the i32 in addrspace(2) written by llvm.global_ctors, not its id.
+    uint32_t location_number(const Metadata& n, size_t at) const {
+        const auto& c = m_.values.at(m_.value(n, at));
+        if (c.kind != Constant::Global) return uint32_t(m_.integer(n, at));
+        const auto& g = m_.globals.at(size_t(c.bits));
+        const auto& t = m_.types.at(g.type);
+        if (!m_.specialized || g.address_space != 2 || t.kind != Type::Int || t.bits != 32) unsupported("nonliteral location");
+        const auto it = m_.global_bytes.find(uint32_t(c.bits));
+        if (it == m_.global_bytes.end() || it->second.size() != sizeof(uint32_t)) unsupported("unresolved location");
+        uint32_t number;
+        std::memcpy(&number, it->second.data(), sizeof number);
+        return number;
+    }
+    // [[color(n)]] of an output, or of an argument that reads the attachment.
+    unsigned color_slot(const Metadata& n, size_t at) const {
+        const auto slot = location_number(n, at);
+        if (slot > 7 && m_.values.at(m_.value(n, at)).kind == Constant::Global)
+            throw LinkError("specialized color attachment outside the eight there are");
+        return unsigned(slot);
     }
     // An argument or output whose function constant predicate is false (air_constants.cpp).
     bool disabled(const Metadata& n) const { return m_.disabled.contains(uint32_t(&n - m_.metadata.data())); }
@@ -2477,7 +3633,16 @@ std::vector<std::pair<const Metadata*, uint32_t>> Translator::output_list(const 
 std::vector<Varying> Translator::varyings(const Metadata& entry, uint32_t result) {
     std::vector<Varying> list;
     for (const auto& [n, type] : output_list(entry, result)) {
-        if (m_.text(*n, 0) != "air.vertex_output" || disabled(*n)) continue;
+        if (disabled(*n)) continue;
+        const auto kind = m_.text(*n, 0);
+        // MSL 5.10: the fragment sees the original viewport index even if
+        // rasterization clamps it. Link both indices as flat uint varyings,
+        // independent of the placement of the D3D system semantics.
+        if (kind == "air.viewport_array_index" || kind == "air.render_target_array_index") {
+            list.push_back({std::string(kind), 'u', 1});
+            continue;
+        }
+        if (kind != "air.vertex_output") continue;
         if (m_.types[type].kind == Type::Array || m_.types[type].kind == Type::Struct) unsupported("array or structure varying");
         list.push_back({std::string(m_.text(*n, 1)), numeric_kind(type, *n), unsigned(lanes(type))});
     }
@@ -2494,13 +3659,62 @@ std::vector<Varying> Translator::inputs(const Metadata& entry, const Function& f
     return list;
 }
 
+Value Translator::patch_argument(const Metadata& n, uint32_t type) {
+    const auto kind = m_.text(n, 1);
+    if (kind == "air.position_in_patch") {
+        Value value;
+        const unsigned count = options_.patch.type == 1 ? 3 : 2;
+        if (lanes(type) != count || code(type) != 'f') unsupported("position_in_patch type");
+        for (unsigned k = 0; k < count; ++k)
+            value.c.push_back(op("domainLocation.f32", "float", 105, Pure, "i8 " + str(k)));
+        return value;
+    }
+    if (kind == "air.patch_id" || kind == "air.instance_id" || kind == "air.base_instance") {
+        if (lanes(type) != 1 || (code(type) != 'i' && code(type) != 's')) unsupported("patch ID type");
+        return integers(type, {patch_id(kind == "air.patch_id" ? 0 : kind == "air.instance_id" ? 1 : 2)});
+    }
+    const auto field = [&](const Metadata& node, size_t at, unsigned step, uint32_t t) -> const FetchedAttribute& {
+        if (m_.text(node, at) != "air.location_index" || m_.integer(node, at + 2) != 1)
+            unsupported("patch attribute array or location");
+        const auto& a = patch_attribute(node, step, t);
+        if (patch_locations_ & (1u << a.location)) unsupported("duplicate patch attribute");
+        patch_locations_ |= 1u << a.location;
+        return a;
+    };
+    if (kind == "air.patch_input") return patch_load(field(n, 2, 3, type), patch_id());
+    if (kind == "air.patch_control_point_input") {
+        // The compiler supplies the accessor as a function reference. Its
+        // mangled name and the name of the control-point type are immaterial.
+        const auto& accessor = m_.node(n.items.at(2));
+        if (!is_pointer(type) || !options_.patch.points || m_.text(accessor, 0) != "air.patch_control_point_function" ||
+            accessor.items.size() != 2 || control_function_ != kNone) unsupported("patch control point input");
+        const auto id = m_.value(accessor, 1);
+        const auto& c = m_.values.at(id);
+        if (c.kind != Constant::Function || !m_.functions.at(size_t(c.bits)).declaration)
+            unsupported("patch control point function definition");
+        const auto& result = m_.types.at(m_.types.at(m_.functions.at(size_t(c.bits)).type).element);
+        if (result.kind != Type::Struct || result.members.size() + 3 != n.items.size())
+            unsupported("patch control point field list");
+        for (size_t k = 0; k < result.members.size(); ++k)
+            control_fields_.push_back(&field(m_.node(n.items[k + 3]), 0, 4, result.members[k]));
+        control_function_ = id;
+        Value value;
+        value.root = int(roots_.size());
+        roots_.push_back({Root::Control});
+        return value;
+    }
+    unsupported("domain shader argument " + std::string(kind));
+}
+
 Value Translator::argument(const Metadata& n, uint32_t type) {
+    if (options_.patch.type) return patch_argument(n, type);
     const auto kind = std::string(m_.text(n, 1));
     const auto root = [&](Root r) {
         r.group = argument_group_;
         r.group_offset = argument_group_ < 0 ? 0 : argument_offset_;
         for (size_t k = 0; k < roots_.size(); ++k) {
             const auto& old = roots_[k];
+            if (r.slot == kNone) break; // disabled arguments do not alias one another
             if (old.kind != r.kind || old.slot != r.slot || old.name != r.name || old.group != r.group || old.range != r.range || old.mip_of != r.mip_of) continue;
             if (old.writable != r.writable || old.shape.kind != r.shape.kind || old.component != r.component)
                 throw LinkError("incompatible declarations for the same resource binding");
@@ -2508,23 +3722,38 @@ Value Translator::argument(const Metadata& n, uint32_t type) {
         }
         roots_.push_back(std::move(r)); Value v; v.root = int(roots_.size() - 1); return v;
     };
+    const auto location_index = [&](size_t at) -> unsigned {
+        // No slot, also when the initializer stores -1 or when an argument in
+        // use has the same one (one texture slot for each kind of source).
+        if (m_.specialized && disabled(n)) return kNone;
+        const auto& c = m_.values.at(m_.value(n, at));
+        if (c.kind != Constant::Global) return unsigned(m_.integer(n, at));
+        if (kind != "air.texture" && kind != "air.sampler" && kind != "air.buffer") unsupported("nonliteral resource location");
+        const uint32_t slot = location_number(n, at);
+        const unsigned limit = kind == "air.texture" ? 128 : kind == "air.sampler" ? 16 : 31;
+        const auto count = location_number(n, at + 1);
+        if (slot >= limit || !count || count > limit - slot)
+            throw LinkError("specialized resource location outside binding range");
+        return slot;
+    };
     const auto location = [&] {
         for (size_t i = 0; i + 2 < n.items.size(); ++i) if (m_.text(n, i) == "air.location_index") {
             if (argument_group_ >= 0) return unsigned(m_.integer(n, i + 1)) + argument_element_; // one element of a member
-            if (m_.integer(n, i + 2) != 1) unsupported("array of resources");
-            return unsigned(m_.integer(n, i + 1));
+            if (!disabled(n) && location_number(n, i + 2) != 1) unsupported("array of resources");
+            return location_index(i + 1);
         }
         throw std::runtime_error("AIR resource without a location");
     };
     // array<T, N> [[texture(n)]] / [[sampler(n)]] bound directly: N registers.
     const auto direct_array = [&]() -> unsigned {
-        if (argument_group_ >= 0) return 1;
+        if (argument_group_ >= 0) return argument_count_;
         for (size_t i = 0; i + 2 < n.items.size(); ++i)
-            if (m_.text(n, i) == "air.location_index") return unsigned(m_.integer(n, i + 2));
+            if (m_.text(n, i) == "air.location_index") return m_.specialized && disabled(n) ? 1 : unsigned(location_number(n, i + 2));
         return 1;
     };
     const auto first_location = [&] {
-        for (size_t i = 0; i + 2 < n.items.size(); ++i) if (m_.text(n, i) == "air.location_index") return unsigned(m_.integer(n, i + 1));
+        if (argument_group_ >= 0) return location();
+        for (size_t i = 0; i + 2 < n.items.size(); ++i) if (m_.text(n, i) == "air.location_index") return location_index(i + 1);
         throw std::runtime_error("AIR resource without a location");
     };
     const bool writable = has(n, "air.read_write") || has(n, "air.write");
@@ -2533,6 +3762,11 @@ Value Translator::argument(const Metadata& n, uint32_t type) {
     if (has(n, "air.raster_order_group")) unsupported("raster order group");
     if (kind == "air.buffer") {
         if (m_.types.at(type).bits == 3) {
+            // MPSNeuralNetwork 21D61 removes scratch memory through a
+            // function constant (convolution) or air.arg_unused (pooling).
+            // Neither needs a length. As with disabled device buffers,
+            // any surviving access still fails in buffer_handle().
+            if (disabled(n) || has(n, "air.arg_unused")) return root({Root::Buffer, kNone, writable});
             // [[threadgroup(n)]]: memory of the length the encoder set with
             // setThreadgroupMemoryLength:atIndex: (MTLComputeCommandEncoder.h),
             // shared by the group. DXIL declares groupshared memory with a
@@ -2544,14 +3778,17 @@ Value Translator::argument(const Metadata& n, uint32_t type) {
             if (!bytes) unsupported("threadgroup memory argument " + str(index) + " without a length");
             // An opaque pointer names no element: bytes.
             auto element = m_.types.at(type).element;
-            if (element == kNone) element = m_.integer_type(8);
+            if (short_cells_ & (1u << index)) element = m_.integer_type(16);
+            else if (element == kNone) element = m_.integer_type(8);
             if (!m_.size(element)) unsupported("threadgroup memory argument element type");
             if (auto it = threadgroup_arguments_.find(index); it != threadgroup_arguments_.end()) {
                 Value v; v.root = it->second; return v;
             }
             const int id = new_array(element, 3, (bytes + m_.size(element) - 1) / m_.size(element));
             const auto& r = roots_[id];
-            globals_ += r.name + " = external addrspace(3) global " + array_type(r) + ", align " + str(scalar_size(r.cell)) + "\n";
+            // A kernel that never touches the memory (21D61 MPSImage
+            // MinFilter2Radius0) declares none: DXIL rejects the unused one.
+            constant_globals_.emplace_back(r.name, r.name + " = external addrspace(3) global " + array_type(r) + ", align " + str(scalar_size(r.cell)) + "\n");
             threadgroup_arguments_[index] = id;
             Value v; v.root = id; return v;
         }
@@ -2565,42 +3802,27 @@ Value Translator::argument(const Metadata& n, uint32_t type) {
         if (argument_group_ >= 0) unsupported("argument buffer inside an argument buffer");
         const auto v = root({Root::Buffer, location(), writable});
         auto& members = indirect_[v.root];
-        for (size_t i = 0; i + 1 < n.items.size(); ++i) {
-            if (m_.text(n, i) != "air.struct_type_info") continue;
-            const auto& info = m_.node(n.items[i + 1]);
-            for (size_t k = 0; k + 1 < info.items.size(); ++k) {
-                if (m_.text(info, k) != "air.indirect_argument") continue;
-                if (k < 5) unsupported("argument buffer layout");
-                IndirectMember member{&m_.node(info.items[k + 1])};
-                for (size_t j = 0; j + 2 < member.node->items.size(); ++j) // [[id]], elements
-                    if (m_.text(*member.node, j) == "air.location_index") member.count = std::max<uint64_t>(1, m_.integer(*member.node, j + 2));
-                members[m_.integer(info, k - 5)] = std::move(member);
-            }
-        }
+        for (size_t i = 0; i + 1 < n.items.size(); ++i)
+            if (m_.text(n, i) == "air.struct_type_info") indirect_members(m_.node(n.items[i + 1]), 0, 0, members);
         return v;
     }
     if (kind == "air.texture") {
         auto name = attribute(n, "air.arg_type_name");
         const unsigned count = direct_array();
         if (name.starts_with("array<") && name.rfind(',') != std::string::npos) name = name.substr(6, name.rfind(',') - 6);
-        if (count > 1) {
-            if (writable) unsupported("array of writable textures");
-            Root r{Root::Texture, first_location(), false};
-            r.shape = shape_of(name);
-            const auto element = name.substr(name.find('<') + 1);
-            r.component = element.starts_with("int") || element.starts_with("short") ? 'i' :
-                          element.starts_with("uint") || element.starts_with("ushort") ? 'u' : 'f';
-            r.range = count;
-            const auto v = root(std::move(r));
-            resource_arrays_[v.root] = &n;
-            return v;
-        }
-        Root r{Root::Texture, location(), writable};
-        r.shape = shape_of(name);
+        else if (name.starts_with("array_ref<") && name.ends_with('>')) name = name.substr(10, name.size() - 11);
+        Root r{Root::Texture, count > 1 ? first_location() : location(), writable};
+        if (count > 1 && writable && (argument_group_ >= 0 || out_.stage != 'c' ||
+            r.slot >= 128 || count > 128 - r.slot)) unsupported("writable texture array binding");
+        r.range = count;
+        r.write_only = has(n, "air.write") && !has(n, "air.read_write");
+        r.shape = writable ? writable_shape(shape_of(name)) : shape_of(name);
         const auto element = name.substr(name.find('<') + 1);
         r.component = element.starts_with("int") || element.starts_with("short") ? 'i' :
                       element.starts_with("uint") || element.starts_with("ushort") ? 'u' : 'f';
-        return root(std::move(r));
+        const auto v = root(std::move(r));
+        if (count > 1) resource_arrays_[v.root] = &n;
+        return v;
     }
     if (kind == "air.sampler") {
         if (const unsigned count = direct_array(); count > 1) {
@@ -2613,6 +3835,9 @@ Value Translator::argument(const Metadata& n, uint32_t type) {
         return root({Root::Sampler, location()});
     }
     if (kind == "air.vertex_input") {
+        for (const auto& a : options_.fetched) if (a.location == location()) {
+            return fetched_attribute(a, root({Root::Buffer, a.slot, false}).root, type);
+        }
         Element e{"ATTR", location(), numeric_kind(type, n), 0, 0, unsigned(lanes(type)), int(inputs_.size())};
         inputs_.push_back(e);
         Value v;
@@ -2624,13 +3849,14 @@ Value Translator::argument(const Metadata& n, uint32_t type) {
         return v;
     }
     if (kind == "air.vertex_id" || kind == "air.instance_id" || kind == "air.base_vertex" || kind == "air.base_instance") {
-        // Metal counts from the base vertex and base instance, D3D12 from zero.
         const bool vertex = kind.find("vertex") != std::string::npos;
+        if (kind.find("base") == std::string::npos) {
+            for (const auto& a : options_.fetched) if (a.format == (vertex ? 43u : 44u))
+                return fetched_attribute(a, root({Root::Buffer, a.slot, false}).root, type);
+            return integers(type, {run_number(vertex)});
+        }
         out_.base_ids = true;
-        const auto base = constant_word(vertex ? 0 : 1, 2);
-        if (kind.find("base") != std::string::npos) return integers(type, {base});
-        inputs_.push_back({vertex ? "SV_VertexID" : "SV_InstanceID", 0, 'u', vertex ? 1u : 2u, 0, 1, int(inputs_.size())});
-        return integers(type, {add(load_input(inputs_.size() - 1, 0), base)});
+        return integers(type, {constant_word(vertex ? 0 : 1, 2)});
     }
     if (kind == "air.position") {
         auto p = fragment_position();
@@ -2646,6 +3872,15 @@ Value Translator::argument(const Metadata& n, uint32_t type) {
         Value v;
         for (uint64_t k = 0; k < lanes(type); ++k) v.c.push_back(convert('f', true, p[size_t(k)], code(type), true));
         return v;
+    }
+    if (out_.stage == 'p' && (kind == "air.viewport_array_index" || kind == "air.render_target_array_index")) {
+        const auto& list = *options_.vertex_outputs;
+        for (size_t i = 0; i < list.size(); ++i) if (list[i].name == kind) {
+            inputs_[1+i].used = true;
+            return integers(type, {load_input(1+i, 0)});
+        }
+        if (kind == "air.viewport_array_index") return integers(type, {"0"});
+        throw LinkError("fragment render target index is not written by the vertex function");
     }
     if (kind == "air.point_coord") {
         if (out_.stage != 'p' || lanes(type) != 2) unsupported("point coordinate type");
@@ -2683,20 +3918,27 @@ Value Translator::argument(const Metadata& n, uint32_t type) {
         // With a multisample pipeline it is the colour of the sample being
         // shaded; reading SV_SampleIndex runs the function once per sample,
         // as Metal does for a function that reads its multisample attachment.
-        const auto slot = unsigned(m_.integer(n, 2));
-        const bool multisample = options_.samples > 1;
+        // An ordered view holds the same colour and takes the colour written
+        // here too (TranslateOptions::ordered_attachments).
+        const auto slot = color_slot(n, 2);
+        const bool multisample = options_.samples > 1, ordered = slot < 8 && (out_.ordered_slots >> slot & 1);
         Root r{Root::Texture, slot};
         r.shape = shape_of(multisample ? "texture2d_ms<float>" : "texture2d<float>");
         const char c = code(type);
         r.component = numeric_kind(type, n);
         r.name = "attachment";
+        r.writable = r.ordered = ordered;
         roots_.push_back(r);
         const int id = int(roots_.size() - 1);
         const auto& p = fragment_position();
         const auto x = cast("fptosi", 'f', p[0], 'i'), y = cast("fptosi", 'f', p[1], 'i');
         const char component = r.component == 'f' ? 'f' : 'i';
         const auto result = result_type(component);
-        const auto level_or_sample = multisample ? sample_index() : std::string("0");
+        const auto level_or_sample = ordered ? std::string("undef") : multisample ? sample_index() : std::string("0");
+        if (ordered) {
+            loads_uav_ = true;
+            ordered_roots_[slot] = {id, x, y};
+        }
         const auto sample = op((std::string("textureLoad.") + overload(component)).c_str(), result, 66, Reads, handle(id) +
                                ", i32 " + level_or_sample + ", i32 " + x + ", i32 " + y + ", i32 undef, i32 undef, i32 undef, i32 undef");
         Value v;
@@ -2731,15 +3973,18 @@ Value Translator::argument(const Metadata& n, uint32_t type) {
             return integers(type, {groups("4")});
     }
     if (out_.stage == 'c') {
-        const auto vector = [&](const char* function, int opcode) {
+        const auto vector = [&](unsigned opcode) {
             std::vector<std::string> v;
-            for (uint64_t k = 0; k < lanes(type); ++k) v.push_back(op(function, "i32", opcode, Pure, "i32 " + str(int64_t(k))));
+            for (uint64_t k = 0; k < lanes(type); ++k) {
+                if (opcode == 93 && k < grid_ids_.size() && !grid_ids_[k].empty()) v.push_back(grid_ids_[k]);
+                else v.push_back(position(opcode, unsigned(k)));
+            }
             return integers(type, v);
         };
         const auto& g = options_.threadgroup;
-        if (kind == "air.thread_position_in_grid") return vector("threadId.i32", 93);
-        if (kind == "air.threadgroup_position_in_grid") return vector("groupId.i32", 94);
-        if (kind == "air.thread_position_in_threadgroup") return vector("threadIdInGroup.i32", 95);
+        if (kind == "air.thread_position_in_grid") return vector(93);
+        if (kind == "air.threadgroup_position_in_grid") return vector(94);
+        if (kind == "air.thread_position_in_threadgroup") return vector(95);
         if (kind == "air.thread_index_in_threadgroup") return integers(type, {op("flattenedThreadIdInGroup.i32", "i32", 96, Pure, "")});
         if (kind == "air.threads_per_threadgroup" || (kind == "air.dispatch_threads_per_threadgroup"))
             return integers(type, {str(g[0]), str(g[1]), str(g[2])});
@@ -2756,6 +4001,15 @@ Value Translator::argument(const Metadata& n, uint32_t type) {
 
 Translation Translator::run() {
     const auto [entry, stage] = entry_of(m_);
+    for (const auto& f : m_.functions)
+        if (f.name.starts_with("air.simdgroup_matrix_8x8_")) has_matrices_ = true;
+    const auto patch = options_.patch;
+    if (stage == 'v' ? vertex_patch(m_) != patch : patch.type != 0)
+        throw LinkError("AIR patch domain or control point count disagrees with the pipeline");
+    if (patch.type) {
+        if (options_.control_index > 2 || options_.wave_size) unsupported("patch index type or wave size");
+        inputs_.push_back({"IPA_IDS", 0, 'u', 0, 1, 3, 0});
+    }
     out_.stage = stage;
     out_.shader_minor = options_.wave_size ? 6 : 2;
     const auto& f = entry_function(m_, *entry);
@@ -2770,6 +4024,7 @@ Translation Translator::run() {
         else if (text.empty() && m_.metadata.at(entry->items[i]).kind == Metadata::Node) {
             const auto& n = m_.node(entry->items[i]);
             const auto key = m_.text(n, 0);
+            if (patch.type && key == "air.patch") continue;
             if (key == "air.max_work_group_size") out_.max_total_threads = unsigned(m_.integer(n, 1));
             else if ((key == "air.early_fragment_tests" || key == "early_fragment_tests") && n.items.size() == 1) flags |= 8;
             else unsupported("function attribute " + std::string(key));
@@ -2794,15 +4049,53 @@ Translation Translator::run() {
             break;
         }
     }
+    std::string outside;
+    auto physical = options_.threadgroup;
+    if (stage == 'c' && (physical[1] > 1 || physical[2] > 1)) {
+        for (const auto& fn : m_.functions)
+            if (fn.name.starts_with("air.simd") || fn.name.starts_with("air.quad_") ||
+                fn.name.starts_with("llvm.agx2.")) linear_group_ = true;
+        for (auto id : m_.node(entry->items.at(2)).items) {
+            const auto kind = m_.text(m_.node(id), 1);
+            if (kind.ends_with("_in_simdgroup") || kind.ends_with("_in_quadgroup") ||
+                kind == "air.simdgroup_index_in_threadgroup" || kind == "air.quadgroup_index_in_threadgroup")
+                linear_group_ = true;
+        }
+        if (linear_group_) physical = {physical[0] * physical[1] * physical[2], 1, 1};
+    }
     if (stage == 'c' && options_.partial_groups) {
-        // Threads outside the grid of a dispatchThreads call do not run.
-        std::string outside;
+        // Metal.m recordGrid dispatches ceil(grid / group) groups per axis.
+        // An axis with one thread per group never has excess lanes.
         for (unsigned k = 0; k < 3; ++k) {
-            const auto beyond = compare("uge", 'i', op("threadId.i32", "i32", 93, Pure, "i32 " + str(k)), constant_word(k, 3));
+            if (options_.threadgroup[k] == 1) continue;
+            grid_ids_[k] = position(93, k);
+            const auto beyond = compare("uge", 'i', grid_ids_[k], constant_word(k, 3));
             outside = outside.empty() ? beyond : emit("or i1 " + outside + ", " + beyond);
         }
+    }
+    if (!outside.empty()) {
         line("br i1 " + outside + ", label %done, label %inside");
         start("inside");
+    }
+    const auto result_id = m_.types.at(f.type).element;
+    const auto outputs = output_list(*entry, result_id);
+    if (stage == 'p' && options_.ordered_attachments && options_.samples == 1) {
+        // The attachments read and written. A coverage mask decides after the
+        // function which pixels take the colour; an ordered write cannot.
+        unsigned read = 0, written = 0;
+        bool masked = false;
+        for (auto id : m_.node(entry->items.at(2)).items) {
+            const auto& n = m_.node(id);
+            if (m_.text(n, 1) == "air.render_target" && !disabled(n)) if (const auto slot = color_slot(n, 2); slot < 8) read |= 1u << slot;
+        }
+        for (const auto& [n, type] : outputs) {
+            if (disabled(*n)) continue;
+            const auto kind = m_.text(*n, 0);
+            if (kind == "air.render_target") { if (const auto slot = color_slot(*n, 1); slot < 8) written |= 1u << slot; }
+            else if (kind == "air.sample_mask") masked = true;
+            else if (kind == "air.depth" || kind == "air.stencil") out_.ordered_late = true;
+        }
+        if (!masked) out_.ordered_slots = read & written;
     }
     // Arguments, by parameter index.
     const auto parameters = m_.types.at(f.type).members;
@@ -2814,7 +4107,9 @@ Translation Translator::run() {
         // A disabled input does not exist: the function only reads it under
         // its predicate, so the value is never used. A disabled resource keeps
         // its declaration so that such unreachable code still translates; the
-        // client binds nothing there.
+        // client binds nothing there. A disabled imageblock is no resource
+        // either (21D61 MPSImage lanczosVerticalScale: [[imageblock_data]]
+        // only when isLossyCompressed): like an input, it does not exist.
         if (disabled(n) && kind != "air.buffer" && kind != "air.texture" && kind != "air.sampler")
             arguments.at(index) = zero(parameters.at(index));
         else arguments.at(index) = argument(n, parameters.at(index));
@@ -2826,8 +4121,8 @@ Translation Translator::run() {
                 if (std::find(i.args.begin(), i.args.end(), value) != i.args.end()) out_.window_depth = true;
         }
     }
-    const auto result_id = m_.types.at(f.type).element;
-    const auto outputs = output_list(*entry, result_id);
+    if (patch.type && size_t(std::popcount(patch_locations_)) != options_.fetched.size())
+        throw LinkError("unused or duplicate patch attribute descriptor");
     size_t point_size_slot = 0;
     if (stage == 'v') {
         out_.outputs = varyings(*entry, result_id);
@@ -2837,6 +4132,7 @@ Translation Translator::run() {
             outputs_.push_back({"USR", unsigned(i), v.type, 0, v.type == 'f' ? 2u : 1u, v.components, int(i + 1)});
         }
         for (const auto& [n, type] : outputs) if (m_.text(*n, 0) == "air.point_size" && !disabled(*n)) {
+            if (patch.type) unsupported("point size on a patch");
             if (lanes(type) != 1) unsupported("point size type");
             point_size_slot = outputs_.size();
             outputs_.push_back({"POINTSIZE", 0, 'f', 0, 2, 1, int(point_size_slot)});
@@ -2865,8 +4161,8 @@ Translation Translator::run() {
         if (stage == 'v') {
             if (kind == "air.position") {
                 // A Metal viewport may map depth with znear > zfar and may have a
-                // negative height. Where D3D12 cannot, the draw orders the depth
-                // range and makes the height positive, and sets bits in word 2
+                // negative height or width. Where D3D12 cannot, the draw orders the
+                // depth range and makes the size positive, and sets bits in word 2
                 // of b0, space3 for the same window coordinates:
                 //   1: z' = w - z (zfar + (1 - z/w)(znear - zfar) = znear + z/w (zfar - znear))
                 //   2: y' = -y   (top + h + |h|(1 - y)/2 = top + h(1 + y)/2 with h < 0)
@@ -2874,16 +4170,19 @@ Translation Translator::run() {
                 //      OpenGL clip space (-w <= z <= w). With b = 1/2 the depth
                 //      range is 2 znear - zfar to zfar; with b = znear/zfar it is
                 //      0 to zfar (d3d12_draw.cpp).
+                //   8: x' = -x   (left + w + |w|(1 + x)/2 = left + w(1 - x)/2 with w < 0)
                 position = true;
                 std::vector<std::string> p;
                 for (unsigned k = 0; k < 4; ++k) p.push_back(convert(code(type), true, v.at(k), 'f', true));
                 const auto flags = constant_word(2, 4);
                 const auto flip_z = compare("ne", 'i', mask(flags, 1), "0"), flip_y = compare("ne", 'i', mask(flags, 2), "0");
+                const auto flip_x = compare("ne", 'i', mask(flags, 8), "0");
                 const auto gl_z = compare("ne", 'i', mask(flags, 4), "0");
                 const auto blend = bitcast('i', {constant_word(3, 4)}, 'f', 1)[0];
-                p[2] = select('f', gl_z, fast("fadd", 'f', p[2], fast("fmul", 'f', blend, fast("fsub", 'f', p[3], p[2]))), p[2]);
-                p[2] = select('f', flip_z, fast("fsub", 'f', p[3], p[2]), p[2]);
-                p[1] = select('f', flip_y, fast("fsub", 'f', number('f', 0), p[1]), p[1]);
+                p[2] = select('f', gl_z, arithmetic("fadd", 'f', p[2], arithmetic("fmul", 'f', blend, arithmetic("fsub", 'f', p[3], p[2]))), p[2]);
+                p[2] = select('f', flip_z, arithmetic("fsub", 'f', p[3], p[2]), p[2]);
+                p[1] = select('f', flip_y, arithmetic("fsub", 'f', number('f', 0), p[1]), p[1]);
+                p[0] = select('f', flip_x, arithmetic("fsub", 'f', number('f', 0), p[0]), p[0]);
                 for (unsigned k = 0; k < 4; ++k) store_output(0, k, p[k]);
                 out_.viewport_flips = true;
             }
@@ -2900,13 +4199,32 @@ Translation Translator::run() {
             } else if (kind == "air.render_target_array_index" || kind == "air.viewport_array_index") {
                 const bool target = kind == "air.render_target_array_index";
                 flags |= 0x200;
-                declare({target ? "SV_RenderTargetArrayIndex" : "SV_ViewportArrayIndex", 0, 'u', target ? 4u : 5u, 1, 1, int(outputs_.size())});
+                put(1 + varying++);
+                auto index = to_i32(code(type), v.at(0), false);
+                // MSL 5.2.3 and 5.10: invalid layer -> 0, viewport -> last.
+                // The fragment input above retains the unclamped value.
+                const auto bounds = constant_word(2, 4);
+                const auto last = target ? shift_right(bounds, 8) : mask(shift_right(bounds, 4), 15);
+                index = select('i', compare("ugt", 'i', index, last), target ? "0" : last, index);
+                outputs_.push_back({target ? "SV_RenderTargetArrayIndex" : "SV_ViewportArrayIndex", 0, 'u',
+                                    target ? 4u : 5u, 1, 1, int(outputs_.size())});
+                store_output(outputs_.size() - 1, 0, index);
             } else unsupported("vertex output " + std::string(kind));
         } else if (stage == 'p') {
             if (kind == "air.render_target") {
-                const auto slot = unsigned(m_.integer(*n, 1));
+                const auto slot = color_slot(*n, 1);
                 if (slot > 7 || has(*n, "air.index")) unsupported("fragment output index");
                 declare({"SV_Target", slot, numeric_kind(type, *n), 16, 0, unsigned(lanes(type)), int(slot)});
+                if (const auto ordered = ordered_roots_.find(slot); ordered != ordered_roots_.end()) {
+                    const auto& view = ordered->second;
+                    const char component = roots_[view.root].component == 'f' ? 'f' : 'i';
+                    std::string values;
+                    for (size_t k = 0; k < 4; ++k)
+                        values += ", " + typed(component, k < lanes(type) ? convert(code(type), true, v.at(k), component, true)
+                                                                         : bits_literal(component, 0));
+                    op((std::string("textureStore.") + overload(component)).c_str(), "void", 67, Writes, handle(view.root) +
+                       ", i32 " + view.x + ", i32 " + view.y + ", i32 undef" + values + ", i8 15");
+                }
             } else if (kind == "air.depth") {
                 const auto qualifier = attribute(*n, "air.depth_qualifier");
                 // depth_argument(less) and (greater) promise a direction so that
@@ -2922,10 +4240,18 @@ Translation Translator::run() {
             else unsupported("fragment output " + std::string(kind));
         } else unsupported("kernel output");
     }
+    if (patch.type && !position) unsupported("domain shader without a position");
     if (stage == 'v' && !position) for (unsigned k = 0; k < 4; ++k) store_output(0, k, number('f', 0));
-    if (stage == 'c' && options_.partial_groups) { line("br label %done"); start("done"); }
+    if (!outside.empty()) { line("br label %done"); start("done"); }
     line("ret void");
     if (stage == 'p') inputs_[0].used = !position_.empty();
+    if (out_.ordered_slots) {
+        // A fragment that fails the depth or stencil test must not write its
+        // ordered view. Test first, unless the function has a say in it.
+        flags |= 0x40000;
+        out_.ordered_late = !(flags & 8) && (out_.ordered_late || declarations_.contains("discard"));
+        if (!out_.ordered_late) flags |= 8;
+    }
 
     // Members of argument buffers take the registers that the function's own
     // arguments leave free. The renderer fills them from the handles stored
@@ -2937,10 +4263,13 @@ Translation Translator::run() {
             if (r.kind <= Root::Sampler && r.group < 0 && r.mip_of < 0 && r.name != "attachment" && !(r.kind == Root::Sampler && r.space))
                 for (unsigned k = r.slot; k < r.slot + r.range && k < 128; ++k) taken[r.kind][k] = true;
         for (auto& r : roots_) if (r.kind <= Root::Sampler && r.group >= 0) {
-            unsigned slot = 0;
-            while (slot < limits[r.kind] && taken[r.kind][slot]) ++slot;
-            if (slot == limits[r.kind]) unsupported("argument buffer members beyond the binding registers of a stage");
-            taken[r.kind][slot] = true;
+            unsigned slot = 0, free = 0; // the first run of r.range free registers
+            for (unsigned k = 0; k < limits[r.kind] && free < r.range; ++k) {
+                free = taken[r.kind][k] ? 0 : free + 1;
+                if (free == 1) slot = k;
+            }
+            if (free < r.range) unsupported("argument buffer members beyond the binding registers of a stage");
+            for (unsigned k = 0; k < r.range; ++k) taken[r.kind][slot + k] = true;
             r.slot = slot;
         }
     }
@@ -2967,21 +4296,30 @@ Translation Translator::run() {
                 types_[type] = type + " = type { i32 }\n";
             } else {
                 type = texture_type(r);
+                if (r.ordered) {
+                    const auto unordered = types_.at(type);
+                    const auto name = "%\"class.RasterizerOrdered" + type.substr(std::strlen("%\"class.RW"));
+                    types_[name] = name + unordered.substr(type.size());
+                    type = name;
+                }
                 tags = node("!{i32 0, i32 " + str(r.component == 'f' ? 9 : r.component == 'i' ? 4 : 5) + "}");
             }
             // A range is declared through an array symbol, as DXC does for an array of resources.
             const auto symbol = r.range > 1 ? "[" + str(int64_t(r.range)) + " x " + type + "]" : type;
             ids += (i ? ", " : "") + node("!{i32 " + str(int64_t(i)) + ", " + symbol + "* undef, !\"\", i32 " + str(space_of(r)) +
                 ", i32 " + str(r.slot) + ", i32 " + str(int64_t(r.range)) + ", i32 " + str(buffer ? 11 : int(r.shape.kind)) +
-                (writable ? ", i1 false, i1 false, i1 false, " : ", i32 0, ") + tags + "}");
+                (writable ? std::string(", i1 false, i1 false, i1 ") + (r.ordered ? "true, " : "false, ") : ", i32 0, ") + tags + "}");
+            if (buffer && r.space == 5) continue; // bound by tessellation::encode
             Resource resource{attachment ? Resource::Attachment : buffer ? Resource::Buffer : Resource::Texture, r.slot, writable, false,
                               buffer ? 0u : r.shape.dimension(), srgb_capable(r)};
             resource.argument_buffer = r.group;
             resource.argument_offset = r.group_offset;
+            if (r.write_only && srgb_capable(r)) resource.configuration = "write_only";
             for (unsigned k = 0; k < r.range; ++k) {
                 auto element = resource;
                 element.slot = r.mip_of >= 0 ? unsigned(r.mip_of) : r.slot + k;
                 if (r.mip_of >= 0) element.level = int(k);
+                else if (r.group >= 0 && r.range > 1) element.element = true, element.argument_offset += 8 * k;
                 out_.resources.push_back(element);
             }
         }
@@ -2991,7 +4329,13 @@ Translation Translator::run() {
     std::string cbvs = "null", samplers = "null";
     if (constants_size_) {
         types_["%constants"] = "%constants = type { [" + str(constants_size_ / 4) + " x i32] }\n";
-        cbvs = node("!{" + node("!{i32 0, %constants* undef, !\"\", i32 3, i32 0, i32 1, i32 " + str(constants_size_) + ", null}") + "}");
+        auto ids = node("!{i32 0, %constants* undef, !\"\", i32 3, i32 0, i32 1, i32 " + str(constants_size_) + ", null}");
+        if (patch.type && std::any_of(patch_rows_.begin(), patch_rows_.end(), [](const auto& row) { return !row.empty(); })) {
+            types_["%patch"] = "%patch = type { [11 x i32] }\n";
+            ids += ", " + node("!{i32 1, %patch* undef, !\"\", i32 5, i32 0, i32 1, i32 44, null}");
+            legacy_handles_ += "  %draw = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 1, i32 0, i1 false)\n";
+        }
+        cbvs = node("!{" + ids + "}");
     }
     if (!samplers_.empty()) {
         std::string ids;
@@ -3002,11 +4346,16 @@ Translation Translator::run() {
             const auto symbol = r.range > 1 ? "[" + str(int64_t(r.range)) + " x " + type + "]" : type;
             ids += (i ? ", " : "") + node("!{i32 " + str(int64_t(i)) + ", " + symbol + "* undef, !\"\", i32 " + str(space_of(r)) + ", i32 " + str(r.slot) +
                 ", i32 " + str(int64_t(r.range)) + ", i32 " + str(r.comparison) + ", null}");
-            Resource resource{r.sampler_state.empty() ? Resource::Sampler : Resource::ConstantSampler, r.slot, false, r.comparison, 0, false, r.integer_sampler};
+            Resource resource{r.sampler_state.empty() ? Resource::Sampler : Resource::ConstantSampler, r.slot, false, r.comparison, 0, false, r.integer_sampler ? r.float_sampler ? 2u : 1u : 0u};
             resource.configuration = r.sampler_state;
             resource.argument_buffer = r.group;
             resource.argument_offset = r.group_offset;
-            for (unsigned k = 0; k < r.range; ++k) { auto element = resource; element.slot = r.slot + k; out_.resources.push_back(element); }
+            for (unsigned k = 0; k < r.range; ++k) {
+                auto element = resource;
+                element.slot = r.slot + k;
+                if (r.group >= 0 && r.range > 1) element.element = true, element.argument_offset += 8 * k;
+                out_.resources.push_back(element);
+            }
         }
         samplers = node("!{" + ids + "}");
     }
@@ -3016,7 +4365,15 @@ Translation Translator::run() {
     // in advance is a literal and needs none.
     for (const auto& [function, text] : declarations_)
         if (function.starts_with("wave") || function.starts_with("quad")) flags |= 0x80000;
-    if (uses_half_) flags |= 0x800020;
+    // The validator counts what is left: a value whose uses all folded is not there.
+    // So does a local variable that nothing reads or writes.
+    const auto narrow = [](const std::string& text) {
+        return (text.find("half") != std::string::npos || text.find("i16") != std::string::npos) && text.find(" = alloca ") == std::string::npos;
+    };
+    if (uses_half_ && (narrow(prologue_) || std::any_of(code_.begin(), code_.end(), narrow))) flags |= 0x800020;
+    // DXIL ShaderFlags::Int64Ops (distinct from the container's SFI0).
+    if (wide_ && std::any_of(code_.begin(), code_.end(), [](const auto& s) { return s.find("i64") != std::string::npos; }))
+        flags |= 0x100000;
     if (loads_uav_) flags |= 0x2000;
     // More than 8 UAV registers, ranges counted whole (per-level texture views).
     unsigned uav_registers = 0;
@@ -3026,10 +4383,26 @@ Translation Translator::run() {
     const bool any = !srvs_.empty() || !uavs_.empty() || constants_size_ || !samplers_.empty();
     const auto resources = any ? node("!{" + srvs + ", " + uavs + ", " + cbvs + ", " + samplers + "}") : std::string("null");
     const auto in = signature(inputs_), out = signature(outputs_);
-    const auto signatures = stage == 'c' ? std::string("null") : node("!{" + in + ", " + out + ", null}");
+    std::string factors = "null";
+    if (patch.type) {
+        // Match the HS patch-constant signature generated by metal_tessellation.py.
+        const auto edge = patch.type + 2;
+        const auto factor = [&](unsigned id, const char* name, unsigned rows, unsigned first) {
+            std::string indices = "i32 0";
+            for (unsigned k = 1; k < rows; ++k) indices += ", i32 " + str(k);
+            return node("!{i32 " + str(id) + ", !\"" + name + "\", i8 9, i8 " + str(25 + id) +
+                        ", " + node("!{" + indices + "}") + ", i8 0, i32 " + str(rows) + ", i8 1, i32 " +
+                        str(first) + ", i8 " + str(rows == 1 ? 0 : 3) + ", null}");
+        };
+        factors = node("!{" + factor(0, "SV_TessFactor", edge, 0) + ", " +
+                       factor(1, "SV_InsideTessFactor", patch.type, edge) + "}");
+    }
+    const auto signatures = stage == 'c' ? std::string("null") : node("!{" + in + ", " + out + ", " + factors + "}");
     std::string properties = flags ? "i32 0, i64 " + std::to_string(flags) : "";
+    if (patch.type) properties += (flags ? ", " : "") + std::string("i32 2, ") +
+        node("!{i32 " + str(patch.type + 1) + ", i32 1}"); // DS state: domain, one identity
     if (stage == 'c') properties += (flags ? ", " : "") + std::string("i32 4, ") +
-        node("!{i32 " + str(options_.threadgroup[0]) + ", i32 " + str(options_.threadgroup[1]) + ", i32 " + str(options_.threadgroup[2]) + "}");
+        node("!{i32 " + str(physical[0]) + ", i32 " + str(physical[1]) + ", i32 " + str(physical[2]) + "}");
     if (out_.shader_minor >= 6) {
         // DXIL 1.6 entry property 11 constrains the wave of this exact PSO.
         // That shader model creates handles from bindings and annotates them
@@ -3052,13 +4425,13 @@ Translation Translator::run() {
                 const bool buffer = r.kind == Root::Buffer;
                 const unsigned kind = buffer ? 11u : r.shape.kind;
                 const unsigned component = r.component == 'f' ? 9u : r.component == 'i' ? 4u : 5u;
-                bind(out, name, r.slot, r.range, space_of(r), r.writable ? 1 : 0, index, non_uniform, kind | (r.writable ? 0x1000 : 0),
+                bind(out, name, r.slot, r.range, space_of(r), r.writable ? 1 : 0, index, non_uniform, kind | (r.writable ? 0x1000 : 0) | (r.ordered ? 0x2000 : 0),
                      buffer ? 0 : component | (4u << 8));
             }
         };
         for (const auto& r : roots_) if (!r.handle.empty()) bind_root(handles, r.handle, r, str(r.slot), false);
         for (auto& e : element_handles_) {
-            std::string text;
+            std::string text = element_register(e);
             bind_root(text, e.name, roots_[e.root], e.index, !literal(e.index));
             e.marker = "  " + e.marker + "\n";
             for (auto& chunk : code_) if (chunk == e.marker) { chunk = text; break; }
@@ -3081,10 +4454,11 @@ Translation Translator::run() {
                            str(int64_t(i)) + ", i32 " + str(r.slot) + ", i1 false)\n";
             }
         // Elements of resource arrays, where they are used.
-        for (const auto& e : element_handles_) {
+        for (auto& e : element_handles_) {
             const auto& r = roots_[e.root];
             const int cls = r.kind == Root::Sampler ? 3 : r.writable ? 1 : 0;
-            const auto text = "  " + e.name + " = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 " + str(cls) + ", i32 " +
+            const auto first = element_register(e);
+            const auto text = first + "  " + e.name + " = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 " + str(cls) + ", i32 " +
                               str(int64_t(r.range_id)) + ", i32 " + e.index + ", i1 " + (literal(e.index) ? "false" : "true") + ")\n";
             for (auto& chunk : code_) if (chunk == "  " + e.marker + "\n") { chunk = text; break; }
         }
@@ -3092,7 +4466,7 @@ Translation Translator::run() {
     }
     const auto entry_id = node("!{void ()* @main, !\"main\", " + signatures + ", " + resources + ", " +
                                (properties.empty() ? "null" : node("!{" + properties + "}")) + "}");
-    out_.text = finish_module(any ? resources : "", entry_id, stage == 'v' ? "vs" : stage == 'p' ? "ps" : "cs", out_.shader_minor);
+    out_.text = finish_module(any ? resources : "", entry_id, patch.type ? "ds" : stage == 'v' ? "vs" : stage == 'p' ? "ps" : "cs", out_.shader_minor);
     if (point_size_slot) out_.point_geometry = Translator(m_, {}).point_geometry(outputs_, point_size_slot);
     return std::move(out_);
 }
@@ -3108,8 +4482,9 @@ std::string Translator::finish_module(const std::string& resources, const std::s
     for (const auto& [key, definition] : types_) text += definition;
     std::string body = prologue_;
     for (const auto& chunk : code_) body += chunk;
-    // Constant globals whose loads all folded to literals are left out: the
-    // validator rejects unused internal declarations.
+    // Constant globals whose loads all folded to literals, and groupshared
+    // memory nothing uses, are left out: the validator rejects unused
+    // internal declarations.
     for (const auto& [name, declaration] : constant_globals_) {
         bool used = false;
         for (size_t at = body.find(name); at != std::string::npos && !used; at = body.find(name, at + 1)) {
@@ -3181,57 +4556,121 @@ std::string Translator::point_geometry(const std::vector<Element>& vertex_output
 }
 } // namespace
 
-Translation translate(Module& module, const TranslateOptions& options) { return Translator(module, options).run(); }
-char stage_of(const Module& module) { return entry_of(module).second; }
-std::optional<ArgumentLayout> argument_buffer_layout(const Module& m, unsigned buffer_index) {
-    const auto entry = entry_of(m).first;
-    const auto find = [&](const Metadata& n, std::string_view key) -> size_t {
-        for (size_t i = 0; i < n.items.size(); ++i) if (m.text(n, i) == key) return i;
-        return n.items.size();
+bool reads_lanes(const Module& module) {
+    const auto any = [&](auto... prefixes) {
+        return std::any_of(module.functions.begin(), module.functions.end(), [&](const auto& f) { return (f.name.starts_with(prefixes) || ...); });
     };
-    for (auto id : m.node(entry->items.at(2)).items) {
-        const auto& n = m.node(id);
-        if (n.items.size() < 2 || m.text(n, 1) != "air.indirect_buffer") continue;
-        const auto at = find(n, "air.location_index"), info_at = find(n, "air.struct_type_info");
-        if (at + 1 >= n.items.size() || m.integer(n, at + 1) != buffer_index) continue;
-        if (info_at + 1 >= n.items.size()) throw std::runtime_error("AIR argument buffer without a structure");
-        ArgumentLayout layout;
-        const auto size_at = find(n, "air.arg_type_size"), align_at = find(n, "air.arg_type_align_size");
-        if (size_at + 1 >= n.items.size() || align_at + 1 >= n.items.size()) throw std::runtime_error("AIR argument buffer without a size");
-        layout.length = m.integer(n, size_at + 1);
-        layout.alignment = m.integer(n, align_at + 1);
-        const auto& info = m.node(n.items[info_at + 1]);
-        for (size_t k = 5; k + 1 < info.items.size(); ++k) {
-            if (m.text(info, k) != "air.indirect_argument") continue;
-            const auto& node = m.node(info.items[k + 1]);
-            const auto kind = m.text(node, 1);
-            ArgumentMember member;
-            if (kind == "air.buffer") member.kind = ArgumentMember::Buffer;
-            else if (kind == "air.texture") member.kind = ArgumentMember::Texture;
-            else if (kind == "air.sampler") member.kind = ArgumentMember::Sampler;
-            else if (kind == "air.indirect_constant") member.kind = ArgumentMember::Constant;
-            else unsupported("argument buffer member " + std::string(kind));
-            const auto where = find(node, "air.location_index");
-            if (where + 2 >= node.items.size()) throw std::runtime_error("AIR argument buffer member without an id");
-            member.id = unsigned(m.integer(node, where + 1));
-            member.count = unsigned(std::max<uint64_t>(1, m.integer(node, where + 2)));
-            member.offset = m.integer(info, k - 5);
-            member.size = m.integer(info, k - 4);
-            layout.members.push_back(member);
-        }
-        return layout;
-    }
-    return {};
+    if (any("air.simdgroup_matrix_8x8_", "llvm.agx2.")) return false;
+    if (any("air.simd", "air.quad_")) return true;
+    const auto [entry, stage] = entry_of(module);
+    if (stage != 'c') return false;
+    for (auto id : module.node(entry->items.at(2)).items)
+        if (const auto kind = module.text(module.node(id), 1); kind.find("simdgroup") != std::string::npos || kind.find("quadgroup") != std::string::npos)
+            return true;
+    return false;
 }
+
+Translation translate(Module& module, const TranslateOptions& given) {
+    auto options = given;
+    if (options.narrow_wave_size && reads_lanes(module))
+        options.compute_width = options.wave_size = options.narrow_wave_size;
+    bool wide = false;
+    uint32_t short_cells = 0;
+    for (;;) {
+        try { return Translator(module, options, wide, short_cells).run(); }
+        catch (const NeedInt64&) { wide = true; }
+        catch (const NeedShortCells& need) { short_cells |= 1u << need.slot; }
+    }
+}
+// 21D61 MTLCompiler (metal_frontend_probe.m): a fourth operand of
+// !air.vertex, even for an entry with no parameters at all.
+Patch vertex_patch(const Module& m) {
+    const auto [entry, stage] = entry_of(m);
+    if (stage != 'v') throw LinkError("expected an AIR vertex function");
+    Patch result;
+    for (size_t i = 3; i < entry->items.size(); ++i) {
+        if (m.metadata.at(entry->items[i]).kind != Metadata::Node) continue;
+        const auto& n = m.node(entry->items[i]);
+        if (m.text(n, 0) != "air.patch") continue;
+        const auto domain = m.text(n, 1);
+        if (result.type || (domain != "triangle" && domain != "quad")) unsupported("patch domain");
+        result.type = domain == "triangle" ? 1 : 2;
+        if (n.items.size() == 2) continue;
+        if (n.items.size() != 4 || m.text(n, 2) != "air.patch_control_point" || m.integer(n, 3) > 32)
+            unsupported("patch control point count");
+        result.points = unsigned(m.integer(n, 3));
+    }
+    for (const auto& [name, ids] : m.named)
+        if (name.starts_with("air.patch") || name.starts_with("air.tessellation")) unsupported("named " + name);
+    for (const auto& n : m.metadata) if (n.kind == Metadata::String) {
+        const auto& key = n.text;
+        if (key.starts_with("air.tessellation") || key == "air.control_point_id" ||
+            (!result.type && (key.starts_with("air.patch") || key == "air.position_in_patch")))
+            unsupported("unexpected patch metadata " + key);
+    }
+    return result;
+}
+char stage_of(const Module& module) { return entry_of(module).second; }
 namespace {
-std::vector<StructMember> struct_members(const Module& m, const Metadata& n) {
-    std::vector<StructMember> out, nested;
-    bool structure = false;
+size_t find_key(const Module& m, const Metadata& n, std::string_view key) {
+    for (size_t i = 0; i < n.items.size(); ++i) if (m.text(n, i) == key) return i;
+    return n.items.size();
+}
+std::vector<StructMember> struct_members(const Module& m, const Metadata& n, unsigned first_id = 0);
+
+// A buffer, texture or sampler, of the entry point or in an argument buffer.
+std::optional<DeclaredArgument> declared_resource(const Module& m, const Metadata& n) {
+    const auto find = [&](std::string_view key) { return find_key(m, n, key); };
+    const auto kind = m.text(n, 1);
+    DeclaredArgument a;
+    if (kind == "air.buffer" || kind == "air.indirect_buffer") {
+        const auto space = find("air.address_space");
+        a.kind = space + 1 < n.items.size() && m.integer(n, space + 1) == 3 ? "threadgroup" : "buffer";
+        a.indirect = kind == "air.indirect_buffer";
+    } else if (kind == "air.texture") {
+        a.kind = "texture";
+    } else if (kind == "air.sampler") {
+        a.kind = "sampler";
+    } else if (kind.find("function_table") != std::string_view::npos ||
+               kind.find("acceleration_structure") != std::string_view::npos ||
+               kind.find("imageblock") != std::string_view::npos) {
+        unsupported("reflection of " + std::string(kind));
+    } else {
+        return {}; // stage inputs and built-in values are no resources
+    }
+    const auto at = find("air.location_index");
+    if (at + 2 >= n.items.size()) throw std::runtime_error("AIR resource without a location");
+    a.index = unsigned(m.integer(n, at + 1));
+    a.count = unsigned(std::max<uint64_t>(1, m.integer(n, at + 2)));
+    if (const auto name = find("air.arg_name"); name + 1 < n.items.size()) a.name = m.text(n, name + 1);
+    if (const auto type = find("air.arg_type_name"); type + 1 < n.items.size()) a.type_name = m.text(n, type + 1);
+    a.access = find("air.read_write") < n.items.size() ? "read_write" : find("air.write") < n.items.size() ? "write_only" : "read_only";
+    a.active = find("air.arg_unused") == n.items.size();
+    if (a.kind == "buffer" || a.kind == "threadgroup") {
+        if (const auto size = find("air.arg_type_size"); size + 1 < n.items.size()) a.size = m.integer(n, size + 1);
+        if (const auto align = find("air.arg_type_align_size"); align + 1 < n.items.size()) a.alignment = m.integer(n, align + 1);
+    }
+    if (a.kind == "buffer") {
+        const auto space = find("air.address_space");
+        a.constant = space + 1 < n.items.size() && m.integer(n, space + 1) == 2;
+        if (const auto info = find("air.struct_type_info"); info + 1 < n.items.size()) {
+            a.structure = true;
+            a.members = struct_members(m, m.node(n.items[info + 1]));
+        }
+    }
+    return a;
+}
+
+// "air.indirect_argument" follows the five fields of a member of an argument
+// buffer: with a node that describes the member, or, of a member that is a
+// structure (metal::array is one), with the [[id]] its own members count from.
+std::vector<StructMember> struct_members(const Module& m, const Metadata& n, unsigned first_id) {
+    std::vector<StructMember> out;
+    const Metadata* nested = nullptr;
     for (size_t i = 0; i < n.items.size();) {
         const auto key = m.text(n, i);
         if (key == "air.struct_type_info" && i + 1 < n.items.size()) {
-            nested = struct_members(m, m.node(n.items[i + 1]));
-            structure = true;
+            nested = &m.node(n.items[i + 1]);
             i += 2;
             continue;
         }
@@ -3243,63 +4682,92 @@ std::vector<StructMember> struct_members(const Module& m, const Metadata& n) {
         s.count = m.integer(n, i + 2);
         s.type_name = m.text(n, i + 3);
         s.name = m.text(n, i + 4);
-        s.structure = structure;
-        s.members = std::move(nested);
-        nested.clear();
-        structure = false;
-        out.push_back(std::move(s));
+        s.structure = nested != nullptr;
         i += 5;
+        if (i + 1 < n.items.size() && m.text(n, i) == "air.indirect_argument") {
+            s.indirect = true;
+            const uint32_t described = n.items[i + 1];
+            i += 2;
+            if (described < m.metadata.size() && m.metadata[described].kind == Metadata::Node) {
+                const auto& node = m.node(described);
+                const auto where = find_key(m, node, "air.location_index");
+                if (where + 2 >= node.items.size()) throw std::runtime_error("AIR argument buffer member without an id");
+                s.id = first_id + unsigned(m.integer(node, where + 1));
+                s.count = std::max(s.count, m.integer(node, where + 2) > 1 ? m.integer(node, where + 2) : 0);
+                if (m.text(node, 1) != "air.indirect_constant") {
+                    auto resource = declared_resource(m, node);
+                    if (!resource) unsupported("argument buffer member " + std::string(m.text(node, 1)));
+                    s.argument.push_back(std::move(*resource));
+                }
+            } else {
+                s.id = first_id + unsigned(m.integer(n, i - 1));
+            }
+        }
+        if (nested) s.members = struct_members(m, *nested, s.id);
+        nested = nullptr;
+        out.push_back(std::move(s));
     }
     return out;
 }
+
+// The members a MTLArgumentEncoder can set; returns the id after the last.
+unsigned argument_members(const std::vector<StructMember>& members, uint64_t offset, unsigned shift, std::vector<ArgumentMember>& out) {
+    unsigned next = 0;
+    for (const auto& s : members) {
+        if (!s.indirect) continue;
+        const unsigned count = unsigned(std::max<uint64_t>(1, s.count));
+        // Constant data may be a structure too, whose members have no ids.
+        if (std::none_of(s.members.begin(), s.members.end(), [](const StructMember& inner) { return inner.indirect; })) {
+            ArgumentMember member;
+            const std::string kind = s.argument.empty() ? "constant" : s.argument.front().kind;
+            member.kind = kind == "constant" ? ArgumentMember::Constant : kind == "texture" ? ArgumentMember::Texture :
+                          kind == "sampler" ? ArgumentMember::Sampler : ArgumentMember::Buffer;
+            member.id = s.id + shift;
+            member.count = count;
+            member.offset = offset + s.offset;
+            member.size = s.size;
+            out.push_back(member);
+            next = std::max(next, member.id + count);
+            continue;
+        }
+        // An array of structures: the ids of each element follow the last's.
+        unsigned ids = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned end = argument_members(s.members, offset + s.offset + i * s.size, shift + i * ids, out);
+            if (!i) ids = end > s.id + shift ? end - s.id - shift : 0;
+            next = std::max(next, end);
+        }
+    }
+    return next;
+}
+} // namespace
+
+std::optional<ArgumentLayout> argument_buffer_layout(const Module& m, unsigned buffer_index) {
+    const auto entry = entry_of(m).first;
+    for (auto id : m.node(entry->items.at(2)).items) {
+        const auto& n = m.node(id);
+        if (n.items.size() < 2 || m.text(n, 1) != "air.indirect_buffer") continue;
+        const auto at = find_key(m, n, "air.location_index"), info = find_key(m, n, "air.struct_type_info");
+        if (at + 1 >= n.items.size() || m.integer(n, at + 1) != buffer_index) continue;
+        if (info + 1 >= n.items.size()) throw std::runtime_error("AIR argument buffer without a structure");
+        ArgumentLayout layout;
+        const auto size = find_key(m, n, "air.arg_type_size"), align = find_key(m, n, "air.arg_type_align_size");
+        if (size + 1 >= n.items.size() || align + 1 >= n.items.size()) throw std::runtime_error("AIR argument buffer without a size");
+        layout.length = m.integer(n, size + 1);
+        layout.alignment = m.integer(n, align + 1);
+        argument_members(struct_members(m, m.node(n.items[info + 1])), 0, 0, layout.members);
+        return layout;
+    }
+    return {};
 }
 
 std::vector<DeclaredArgument> declared_arguments(const Module& m) {
     const auto entry = entry_of(m).first;
-    const auto find = [&](const Metadata& n, std::string_view key) -> size_t {
-        for (size_t i = 0; i < n.items.size(); ++i) if (m.text(n, i) == key) return i;
-        return n.items.size();
-    };
     std::vector<DeclaredArgument> out;
     for (auto id : m.node(entry->items.at(2)).items) {
         const auto& n = m.node(id);
         if (n.items.size() < 2) continue;
-        const auto kind = m.text(n, 1);
-        DeclaredArgument a;
-        if (kind == "air.buffer" || kind == "air.indirect_buffer") {
-            const auto space = find(n, "air.address_space");
-            a.kind = space + 1 < n.items.size() && m.integer(n, space + 1) == 3 ? "threadgroup" : "buffer";
-        } else if (kind == "air.texture") {
-            a.kind = "texture";
-        } else if (kind == "air.sampler") {
-            a.kind = "sampler";
-        } else if (kind.find("function_table") != std::string_view::npos ||
-                   kind.find("acceleration_structure") != std::string_view::npos ||
-                   kind.find("imageblock") != std::string_view::npos) {
-            unsupported("reflection of " + std::string(kind));
-        } else {
-            continue; // stage inputs and built-in values are no resources
-        }
-        const auto at = find(n, "air.location_index");
-        if (at + 2 >= n.items.size()) throw std::runtime_error("AIR resource without a location");
-        a.index = unsigned(m.integer(n, at + 1));
-        a.count = unsigned(std::max<uint64_t>(1, m.integer(n, at + 2)));
-        if (const auto name = find(n, "air.arg_name"); name + 1 < n.items.size()) a.name = m.text(n, name + 1);
-        if (const auto type = find(n, "air.arg_type_name"); type + 1 < n.items.size()) a.type_name = m.text(n, type + 1);
-        a.access = find(n, "air.read_write") < n.items.size() ? "read_write" :
-                   find(n, "air.write") < n.items.size() ? "write_only" : "read_only";
-        a.active = find(n, "air.arg_unused") == n.items.size();
-        if (a.kind == "buffer") {
-            if (const auto size = find(n, "air.arg_type_size"); size + 1 < n.items.size()) a.size = m.integer(n, size + 1);
-            if (const auto align = find(n, "air.arg_type_align_size"); align + 1 < n.items.size()) a.alignment = m.integer(n, align + 1);
-            const auto space = find(n, "air.address_space");
-            a.constant = space + 1 < n.items.size() && m.integer(n, space + 1) == 2;
-            if (const auto info = find(n, "air.struct_type_info"); info + 1 < n.items.size()) {
-                a.structure = true;
-                a.members = struct_members(m, m.node(n.items[info + 1]));
-            }
-        }
-        out.push_back(std::move(a));
+        if (auto a = declared_resource(m, n)) out.push_back(std::move(*a));
     }
     return out;
 }

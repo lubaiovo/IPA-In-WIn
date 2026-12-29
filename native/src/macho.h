@@ -31,6 +31,8 @@ enum : uint32_t {
     LC_REEXPORT_DYLIB = 0x1f | LC_REQ_DYLD,
     LC_LOAD_UPWARD_DYLIB = 0x23 | LC_REQ_DYLD,
     LC_RPATH = 0x1c | LC_REQ_DYLD,
+    LC_FUNCTION_STARTS = 0x26,
+    LC_DATA_IN_CODE = 0x29,
     LC_DYLD_INFO = 0x22,
     LC_DYLD_INFO_ONLY = 0x22 | LC_REQ_DYLD,
     LC_VERSION_MIN_IPHONEOS = 0x25,
@@ -99,7 +101,7 @@ struct Image {
     Range symtab_syms, symtab_strs;  // symoff/nsyms*16, stroff/strsize
     uint32_t nsyms = 0;
     bool encrypted = false;
-    Range code_signature;
+    Range code_signature, function_starts, data_in_code;
     uint32_t platform = 0, minos = 0, sdk = 0;
 
     const uint8_t* data(uint32_t off) const { return file.data() + slice_off + off; }
@@ -120,7 +122,7 @@ struct ParseResult {
 // `slice` names the fat slice by its file offset (fsignatures_t.fs_file_start
 // of F_ADDFILESIGS); a thin file must then start at offset 0.
 ParseResult parse(std::span<const uint8_t> file, bool allow_arm64e = false,
-                  std::optional<uint64_t> slice = std::nullopt);
+                  std::optional<uint64_t> slice = std::nullopt, bool prefer_arm64e = false);
 
 // Export trie lookup and enumeration.
 struct ExportInfo {

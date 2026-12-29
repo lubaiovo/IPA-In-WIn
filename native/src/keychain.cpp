@@ -4,7 +4,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <dpapi.h>
-#include <winsqlite/winsqlite3.h>
+#include "state_database.h"
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -19,9 +19,8 @@ struct KeychainDatabase {
     explicit KeychainDatabase(const std::filesystem::path& state) {
         if (state.empty()) throw std::runtime_error("no device state directory");
         std::filesystem::create_directories(state);
-        const auto file = (state / "keychain.sqlite3").u8string();
         try {
-            check(sqlite3_open_v2(reinterpret_cast<const char*>(file.c_str()), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr));
+            check(open_state_database(state / "keychain.sqlite3", &db));
             check(sqlite3_busy_timeout(db, 10000));
             run("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; BEGIN IMMEDIATE;"
                 "CREATE TABLE IF NOT EXISTS master(protected BLOB NOT NULL);"
@@ -197,7 +196,7 @@ void keychain_call(Cpu& c, uint64_t op) {
     const auto& state = c.proc.opts.device_state;
     if (!c.proc.shim_attached) throw std::runtime_error("shim not attached");
     const auto failed = [&](const std::exception& e) { // the guest reports errSecIO
-        std::fprintf(stderr, "[keychain] %s: %s\n", (state / "keychain.sqlite3").string().c_str(), e.what());
+        std::fprintf(stderr, "[keychain] %s: %s\n", reinterpret_cast<const char*>((state / "keychain.sqlite3").u8string().c_str()), e.what());
         c.set_x(0, uint64_t(-1));
     };
     if (op == IPAKeychainLoad) {

@@ -13,7 +13,7 @@ QString pluginFolder(const Library &lib, const Entry &entry) {
     if (!QFileInfo(entry.path).isDir() ||
         readObject(slot + "/install.json").value("app").toString() != QFileInfo(entry.path).fileName() ||
         QFileInfo::exists(lib.removalRecord(slot)))
-        fail("此安装目录不可用，请刷新应用库。");
+        fail("此安装目录不可用，请刷新应用库后再试。");
     const QString parent = entry.path + "/PlugIns";
     const QString folder = parent + "/IPAStudioDebug";
     requirePlainPath(parent);
@@ -36,7 +36,7 @@ void Library::addDebugLibrary(const Entry &entry, const QString &source) const {
     const QString folder = pluginFolder(*this, entry);
     const auto current = inspectPackage(entry.path, false);
     if (!current.error.isEmpty() || current.id != entry.id)
-        fail("此安装目录的应用标识已改变，请刷新应用库。");
+        fail("此安装目录的应用标识已改变，请刷新应用库后再试。");
     const QString name = QFileInfo(source).fileName();
     if (!isLibraryName(name))
         fail("请选择 .dylib 文件。");
@@ -48,41 +48,41 @@ void Library::addDebugLibrary(const Entry &entry, const QString &source) const {
         fail(file.errorString());
     const qint64 length = file.size();
     if (length <= 0)
-        fail("动态库文件为空。");
+        fail("动态库文件为空，请换一个文件。");
     std::vector<uint8_t> bytes(static_cast<size_t>(length));
     if (file.read(reinterpret_cast<char *>(bytes.data()), length) != length)
-        fail("无法完整读取动态库。");
+        fail("无法完整读取动态库，请确认文件没有被占用后再试。");
     const auto parsed = ipa::macho::parse(bytes, true);
     if (!parsed.image || parsed.image->filetype != ipa::macho::MH_DYLIB || parsed.image->platform != 2 || parsed.image->encrypted)
-        fail("请选择未加密的 iPhone 设备版 ARM64 Mach-O 动态库。");
+        fail("请选择未加密、适用于 iPhone 的 ARM64 动态库（.dylib）。");
     if (!QDir().mkpath(folder))
-        fail("无法创建调试插件目录。");
+        fail("无法创建动态库目录，请关闭应用后再试。");
     QTemporaryFile out(folder + "/.adding-XXXXXX");
     if (!out.open() || out.write(reinterpret_cast<const char *>(bytes.data()), length) != length || !out.flush())
-        fail("无法写入动态库：" + out.errorString());
+        fail("无法写入动态库，请检查文件夹权限和磁盘空间：" + out.errorString());
     out.close();
     if (!out.rename(dest))
-        fail("无法保存动态库：" + out.errorString());
+        fail("无法保存动态库，请检查文件夹权限和磁盘空间：" + out.errorString());
     out.setAutoRemove(false);
 }
 
 void Library::removeDebugLibrary(const Entry &entry, const QString &name) const {
     auto lease = appLease(entry.id, true);
     if (!isLibraryName(name))
-        fail("动态库文件名无效。");
+        fail("动态库文件名无效，请换一个文件名。");
     const QString path = pluginFolder(*this, entry) + "/" + name;
     requirePlainPath(path);
     QFile file(path);
     if (!file.remove())
-        fail("无法移除动态库：" + file.errorString());
+        fail("无法移除动态库，请关闭应用后再试：" + file.errorString());
 }
 
 void Studio::debugSettings(const Entry &entry) {
-    Dialog dialog(this, "注入设置", 520);
-    dialog.setWindowTitle("注入设置，" + entry.title);
+    Dialog dialog(this, "注入动态库", 520);
+    dialog.setWindowTitle("注入动态库，" + entry.title);
     const auto current = inspectPackage(entry.path, false);
     const bool supported = current.error.isEmpty() && current.id == entry.id;
-    dialog.say(supported ? "下面的动态库会在 " + entry.title + " 下次启动时加载。新增或移除前，先关闭这个应用。"
+    dialog.say(supported ? "下面的动态库会在 " + entry.title + " 下次打开时加载。新增或移除前，先关闭这个应用。"
                          : "这个安装目录用不了。关闭此窗口，再刷新应用库。");
     auto *list = new QListWidget;
     list->setObjectName("libraries");
@@ -117,9 +117,10 @@ void Studio::debugSettings(const Entry &entry) {
         }
     };
     connect(add, &QAbstractButton::clicked, &dialog, [&] {
-        auto paths = QFileDialog::getOpenFileNames(&dialog, "添加调试动态库", {}, "iOS 动态库 (*.dylib)");
+        auto paths = QFileDialog::getOpenFileNames(&dialog, "添加动态库", {}, "iOS 动态库 (*.dylib)");
         if (paths.isEmpty())
             return;
+        stopPreparation(entry.id);
         add->setEnabled(false);
         remove->setEnabled(false);
         add->setText("正在添加…");
@@ -149,6 +150,7 @@ void Studio::debugSettings(const Entry &entry) {
         if (!list->currentItem())
             return;
         try {
+            stopPreparation(entry.id);
             lib.removeDebugLibrary(entry, list->currentItem()->text());
             reload();
         } catch (const std::exception &e) {

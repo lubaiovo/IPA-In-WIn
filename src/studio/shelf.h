@@ -10,9 +10,9 @@ class Shelf final : public QListWidget {
     bool compact = false;
     double zoom = 1;
     const QVector<Entry> &apps;
-    const QSet<QString> &running;
+    const RunningVersions &running;
     std::function<std::shared_ptr<Artwork>(const Entry &)> artwork;
-    Shelf(const QVector<Entry> &a, const QSet<QString> &r) : apps(a), running(r) {
+    Shelf(const QVector<Entry> &a, const RunningVersions &r) : apps(a), running(r) {
         setFrameShape(QFrame::NoFrame);
         setViewportMargins(indent, 0, 0, 0);
         setViewMode(QListView::IconMode);
@@ -88,7 +88,8 @@ class Shelf final : public QListWidget {
             const Entry &a = shelf->apps[i];
             const auto art = shelf->artwork(a);
             const bool chosen = o.state & QStyle::State_Selected, saved = index.data(Qt::UserRole + 1).toBool();
-            const bool active = shelf->running.contains(a.key());
+            const auto live = shelf->running.constFind(a.key());
+            const bool active = live != shelf->running.cend() && live->path == a.path;
             const double over = shelf->lift.value(index.row());
             QPainter &p = *painter;
             p.save();
@@ -102,7 +103,9 @@ class Shelf final : public QListWidget {
                 p.setBrush(Qt::NoBrush);
                 p.drawRoundedRect(r.adjusted(.6, .6, -.6, -.6), 16, 16);
             }
-            const QString detail = a.error.isEmpty() ? formatSize(a.bytes) : "无法读取";
+            // Versions of one application look the same but for this line; the list has a column for it.
+            const bool versions = index.data(Qt::UserRole + 2).toBool() && !a.version.isEmpty() && !shelf->compact;
+            const QString detail = !a.error.isEmpty() ? "不能打开" : versions ? "版本 " + a.version : formatSize(a.bytes);
             const QColor detailInk = a.error.isEmpty() ? t.soft : t.danger;
             QRectF icon;
             const auto text = [&](const QRectF &box, int flags, const QString &words) {

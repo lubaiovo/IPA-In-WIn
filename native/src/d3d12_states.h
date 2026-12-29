@@ -19,6 +19,8 @@ struct SubresourceRange {
 // returns to it in finish(), for the parts of the list that do not use this.
 class ResourceStates {
 public:
+    // finish() adds the resources to `touched` (Submission::touched of the list).
+    explicit ResourceStates(std::vector<ID3D12Resource*>* touched = nullptr) : touched_(touched) {}
     void use(ID3D12Resource* resource, const SubresourceRange& range, D3D12_RESOURCE_STATES state) {
         auto& e = entries_[resource];
         if (!range.levels && e.each.empty()) {
@@ -56,6 +58,7 @@ public:
     }
     void finish(ID3D12GraphicsCommandList* list) {
         for (const auto& [resource, e] : entries_) {
+            if (touched_) touched_->push_back(resource);
             if (e.each.empty()) barrier(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, e.state, D3D12_RESOURCE_STATE_COMMON);
             else for (UINT i = 0; i < e.each.size(); ++i) barrier(resource, i, e.each[i], D3D12_RESOURCE_STATE_COMMON);
         }
@@ -82,5 +85,6 @@ private:
     }
     std::unordered_map<ID3D12Resource*, Entry> entries_;
     std::vector<D3D12_RESOURCE_BARRIER> barriers_;
+    std::vector<ID3D12Resource*>* touched_;
 };
 } // namespace ipa

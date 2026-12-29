@@ -90,7 +90,7 @@ void Studio::checkDebugPlugins(const QString &fixtures) {
             return;
         auto *list = dialog->findChild<QListWidget *>();
         if (list && list->count() == 2) {
-            if (!dialog->grab().save(lib.workspace + "/.build/reports/injection-settings.png"))
+            if (!dialog->grab().save(fixtures + "/injection-settings.png"))
                 throw std::runtime_error("cannot save settings screenshot");
             const auto timing = list->findItems("Timing.dylib", Qt::MatchExactly);
             if (timing.size() == 1) {
@@ -101,7 +101,7 @@ void Studio::checkDebugPlugins(const QString &fixtures) {
                         break;
                     }
                 }
-                dialogOK = dialog->windowTitle().contains("注入设置") && list->count() == 1 &&
+                dialogOK = dialog->windowTitle().contains("注入动态库") && list->count() == 1 &&
                            list->item(0)->text() == "Layout.dylib";
             }
         }

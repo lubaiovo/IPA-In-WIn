@@ -19,8 +19,15 @@ void KernelFiles::release_file_locks(OpenFile& file, const void* owner) {
 void KernelFiles::Namespace::finish_close(std::shared_ptr<OpenFile> file) {
     // vfs_vnops.c vn_closefile: the last reference to an open file drops the
     // locks that open file owns.
-    if (file.use_count() != 1 || !file->node) return;
-    if (std::erase_if(file->node->locks, [&](const FileLock& held) { return held.owner == file.get(); }))
+    if (file->pipe && file->pipe->exported) {
+        file->close_exported_pipe();
+        return;
+    }
+    if (file.use_count() != 1) return;
+    if (file->pipe) { // sys_pipe.c pipeclose, of an end that was last in a message
+        file->pipe->close_end(file->flags);
+    }
+    if (file->node && std::erase_if(file->node->locks, [&](const FileLock& held) { return held.owner == file.get(); }))
         changed.notify_all();
 }
 
@@ -32,9 +39,69 @@ void KernelFiles::finish_retired() {
         retired.swap(namespace_->retired);
     }
     for (auto& file : retired) namespace_->finish_close(std::move(file));
+    retired.clear();
+    ++readiness_generation_;
+    file_locks_changed_.notify_all();
 }
 
-int KernelFiles::fileport_reference(int fd, std::shared_ptr<void>& file, std::shared_ptr<void>& space,
+void KernelFiles::close_descriptors() {
+    // kern_exit.c proc_exit -> fdt_invalidate: closef_locked for each descriptor, whether or not it is guarded.
+    std::lock_guard lock(mutex_);
+    while (!descriptors_.empty()) {
+        auto& [fd, descriptor] = *descriptors_.begin();
+        auto& file = descriptor.file;
+        if (volume_ && file->node && file->node->data_volume && (file->flags & 3)) flush_volume(file->node.get(), false);
+        descriptor.pipe_token.reset();
+        if (file->pipe && file->pipe->exported) {
+            descriptor.pipe_fds.reset();
+            file->close_exported_pipe();
+        } else if (file->pipe && !(file->in_flight && *file->in_flight) &&
+            std::none_of(std::next(descriptors_.begin()), descriptors_.end(), [&](const auto& other) { return other.second.file == file; }))
+            file->pipe->close_end(file->flags);
+        release_file_locks(*file, this);
+        if (file.use_count() == 1) release_file_locks(*file, file.get());
+        descriptors_.erase(descriptors_.begin());
+    }
+    ++readiness_generation_;
+    file_locks_changed_.notify_all();
+}
+
+KernelFiles::PassedFile::PassedFile(std::shared_ptr<OpenFile> passed, std::weak_ptr<Namespace> of, std::weak_ptr<HostNetwork> events)
+    : file(std::move(passed)), names(std::move(of)), network(std::move(events)) {
+    if (!file->in_flight) {
+        file->in_flight = std::make_shared<std::atomic<uint32_t>>(0);
+        file->self = file;
+    }
+    ++*file->in_flight;
+}
+
+KernelFiles::PassedFile::~PassedFile() {
+    --*file->in_flight;
+    // The lock of the files may be held here: the next call finishes the close, or the thread of the network events
+    // does. A thread that already waits for the other end to close makes no next call.
+    if (const auto space = names.lock()) {
+        std::lock_guard lock(space->retired_mutex);
+        const bool pipe = file->pipe && !file->pipe->fifo;
+        space->retired.push_back(std::move(file));
+        space->has_retired = true;
+        if (pipe && !space->pipe_workers.empty()) {
+            space->pipe_events = true;
+            for (auto& weak : space->pipe_workers) if (auto worker = weak.lock()) worker->wake();
+        }
+    }
+    if (const auto events = network.lock()) events->wake();
+}
+
+void KernelFiles::register_pipe_worker(Process& process) {
+    ensure_network(process); // event service only, no socket
+    std::lock_guard guard(namespace_->retired_mutex);
+    auto& workers = namespace_->pipe_workers;
+    std::erase_if(workers, [](const auto& w) { return w.expired(); });
+    for (const auto& w : workers) if (w.lock() == network_) return;
+    workers.emplace_back(network_);
+}
+
+int KernelFiles::fileport_reference(Process& process, int fd, std::shared_ptr<void>& file, std::shared_ptr<void>& space,
                                     std::string& unsupported) {
     // sys_fileport_makeport: fp_lookup, fg_sendable (EINVAL), then the
     // GUARD_FILEPORT (1 << 3) check, then fg_ref.
@@ -44,9 +111,17 @@ int KernelFiles::fileport_reference(int fd, std::shared_ptr<void>& file, std::sh
     const auto& open = it->second.file;
     if (open->queue || open->semaphore || open->confined) return 22; // not sendable, or FG_CONFINED
     if (it->second.guard_flags & 8) return -1;
-    // Sockets, pipes, shared memory and NECP descriptors are sendable too;
-    // their state here belongs to one task.
-    if (!open->node || open->pipe || open->socket || open->shm || open->necp) {
+    // xnu-10002.81.5 kern_descrip.c fg_sendable: DTYPE_PIPE.
+    // All tasks sharing the namespace already use the same pipe lock.
+    if (open->pipe && !open->pipe->fifo && !open->output_stream) {
+        register_pipe_worker(process);
+        open->pipe->exported = true;
+        // Like SCM_RIGHTS, every copy of this right keeps the same
+        // in-flight reference until the last sender / copyin goes away.
+        file = std::shared_ptr<void>(std::make_shared<PassedFile>(open, namespace_, network_), open.get());
+        space = namespace_;
+        return 0;
+    } else if (!open->node || open->pipe || open->socket || open->shm || open->necp) {
         unsupported = "fileport of a descriptor that is not a vnode";
         return 0;
     }
@@ -55,7 +130,7 @@ int KernelFiles::fileport_reference(int fd, std::shared_ptr<void>& file, std::sh
     return 0;
 }
 
-int KernelFiles::fileport_descriptor(const std::shared_ptr<void>& file, const std::shared_ptr<void>& space, int& fd,
+int KernelFiles::fileport_descriptor(Process& process, const std::shared_ptr<void>& file, const std::shared_ptr<void>& space, int& fd,
                                      std::string& unsupported) {
     // fileport_makefd: a new descriptor for the same fileglob, FP_CLOEXEC.
     if (space != std::shared_ptr<void>(namespace_)) {
@@ -63,7 +138,12 @@ int KernelFiles::fileport_descriptor(const std::shared_ptr<void>& file, const st
         return 0;
     }
     std::lock_guard lock(mutex_);
-    fd = allocate_fd({std::static_pointer_cast<OpenFile>(file), 1});
+    auto open = std::static_pointer_cast<OpenFile>(file);
+    if (open->pipe) {
+        register_pipe_worker(process);
+        open = open->self.lock(); // a descriptor holds the fileglob, not the port
+    }
+    fd = allocate_fd({open, 1});
     return fd < 0 ? 24 : 0;
 }
 
@@ -71,6 +151,7 @@ void KernelFiles::fileport_release(std::shared_ptr<void> file, const std::shared
     auto names = std::static_pointer_cast<Namespace>(space);
     auto open = std::static_pointer_cast<OpenFile>(std::move(file));
     if (!names || !open) return;
+    if (open->pipe) return; // ~PassedFile queues the close without taking the file lock
     if (std::unique_lock lock(names->mutex, std::try_to_lock); lock.owns_lock()) {
         names->finish_close(std::move(open));
         return;
@@ -84,7 +165,7 @@ int KernelFiles::whole_file_lock(Cpu& c, OpenFile& file, uint32_t operation, std
     // xnu-10002.81.5 kern_descrip.c sys_flock: LOCK_SH 1, LOCK_EX 2, LOCK_NB 4,
     // LOCK_UN 8. The open description owns the lock, whatever its access mode.
     constexpr int16_t read_lock = 1, write_lock = 3;
-    if (!file.node) return 45; // ENOTSUP
+    if (!file.node || file.node->fifo) return 45; // ENOTSUP, also of fifo_advlock
     auto& locks = file.node->locks;
     if (operation & 8) {
         release_file_locks(file, &file);
@@ -101,10 +182,11 @@ int KernelFiles::whole_file_lock(Cpu& c, OpenFile& file, uint32_t operation, std
         if (operation & 4) return 35; // EWOULDBLOCK
         // A change of the type gives up the old lock while it waits.
         release_file_locks(file, &file);
-        if (!file_locks_changed_.wait(lock, file_wait_stop_.get_token(), available)) return 4;
+        if (const int error = sleep(c, file_locks_changed_, lock, std::chrono::steady_clock::time_point::max(), available)) return error;
     }
     std::erase_if(locks, [&](const FileLock& held) { return held.owner == &file; });
-    locks.push_back({0, UINT64_MAX, &file, int32_t(c.proc.pid), type});
+    // kern_lockf.c lf_advlock leaves lf_owner null for F_FLOCK.
+    locks.push_back({0, UINT64_MAX, &file, -1, type, true});
     std::stable_sort(locks.begin(), locks.end(), [](const FileLock& a, const FileLock& b) { return a.begin < b.begin; });
     file_locks_changed_.notify_all();
     return 0;
@@ -114,9 +196,13 @@ int KernelFiles::record_lock(Cpu& c, OpenFile& file, int command, std::unique_lo
     constexpr int16_t read_lock = 1, unlock = 2, write_lock = 3;
     // F_GETLK 7, F_SETLK 8, F_SETLKW 9, F_SETLKWTIMEOUT 10: the process owns these.
     const bool posix = command < 90;
-    const bool query = command == 92 || command == 7;
+    // xnu-10002.81.5 kern_descrip.c maps F_OFD_GETLKPID to F_GETLKPID
+    // with the fileglob as owner. lf_getblock filters record locks only.
+    const bool by_pid = command == 66 || command == 94;
+    const bool query = by_pid || command == 92 || command == 7;
     const void* owner = posix ? static_cast<const void*>(this) : &file;
     if (!file.node) return 9;
+    if (file.node->fifo) return 45;
     auto request = c.proc.mem.load<GuestFlock>(c.x(2));
     if (!request) return 14;
     auto& fl = *request;
@@ -179,6 +265,7 @@ int KernelFiles::record_lock(Cpu& c, OpenFile& file, int command, std::unique_lo
     if (query || fl.type != unlock) {
         auto conflicting = [&] {
             return std::find_if(locks.begin(), locks.end(), [&](const FileLock& held) {
+                if (by_pid && fl.pid != -1 && !held.flock && fl.pid != held.pid) return false;
                 return held.owner != owner && end > held.begin && begin < held.end &&
                        (fl.type == write_lock || held.type == write_lock);
             });
@@ -199,13 +286,9 @@ int KernelFiles::record_lock(Cpu& c, OpenFile& file, int command, std::unique_lo
         }
         if (conflicting() != locks.end()) {
             if (command == 90 || command == 8) return 35; // nonblocking, EAGAIN
-            auto stop = file_wait_stop_.get_token();
-            auto available = [&] { return conflicting() == locks.end(); };
-            bool ready = deadline == Clock::time_point::max() ?
-                file_locks_changed_.wait(lock, stop, available) :
-                file_locks_changed_.wait_until(lock, stop, deadline, available);
             // kern_lockf.c::lf_setlock converts EWOULDBLOCK to ETIMEDOUT.
-            if (!ready) return stop.stop_requested() ? 4 : 60;
+            if (const int error = sleep(c, file_locks_changed_, lock, deadline, [&] { return conflicting() == locks.end(); }))
+                return error == 35 ? 60 : error;
         }
     }
     // lf_setlock / lf_clearlock / lf_coalesce_adjacent. Replace only this
@@ -216,13 +299,13 @@ int KernelFiles::record_lock(Cpu& c, OpenFile& file, int command, std::unique_lo
             next.push_back(held);
             continue;
         }
-        if (held.begin < begin) next.push_back({held.begin, begin, held.owner, held.pid, held.type});
-        if (held.end > end) next.push_back({end, held.end, held.owner, held.pid, held.type});
+        if (held.begin < begin) next.push_back({held.begin, begin, held.owner, held.pid, held.type, held.flock});
+        if (held.end > end) next.push_back({end, held.end, held.owner, held.pid, held.type, held.flock});
     }
     if (fl.type != unlock) {
         int32_t pid = posix || file.confined ? int32_t(c.proc.pid) : -1;
         std::erase_if(next, [&](const FileLock& held) {
-            if (held.owner != owner || held.type != fl.type) return false;
+            if (held.owner != owner || held.type != fl.type || held.flock) return false;
             if (held.end == begin) { begin = held.begin; return true; }
             if (held.begin == end) { end = held.end; return true; }
             return false;

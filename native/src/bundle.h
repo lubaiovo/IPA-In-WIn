@@ -6,11 +6,19 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <filesystem>
 #include <span>
 #include <vector>
 
 namespace ipa {
+
+// Studio stores names Windows cannot represent next to the installed .app.
+// Each line after the header is one UTF-8 component. The first is number 1.
+// Only names found on disk can become host paths, never manifest contents.
+inline constexpr char bundle_names_file[] = "bundle-names.v1";
+inline constexpr char bundle_alias_prefix[] = "__ipa_resource_";
+inline constexpr char bundle_names_magic[] = "IPAStudio names 1";
 
 class Bundle {
 public:
@@ -32,8 +40,17 @@ public:
     static std::unique_ptr<Bundle> open(const std::string& path, std::string& error, const std::filesystem::path& cache = {});
 };
 
-// Minimal XML / binary plist reader for Info.plist string values.
+// Minimal XML / binary plist reader for Info.plist string values. Whole numbers in arrays are given as text.
 using PlistStringArrays = std::map<std::string, std::vector<std::string>>;
-std::map<std::string, std::string> read_info_plist(const std::vector<uint8_t>& data, PlistStringArrays* arrays = nullptr);
+std::map<std::string, std::string> read_info_plist(const std::vector<uint8_t>& data, PlistStringArrays* arrays = nullptr,
+                                                std::span<const std::string_view> array_keys = {});
+
+// Only the ordinary icon declaration fields in a binary Info.plist.
+// Callers resolve these names against existing bundle files, not host paths.
+struct InfoIconNames {
+    std::vector<std::string> primary, legacy;
+    std::string legacy_file;
+};
+InfoIconNames read_binary_info_icon_names(std::span<const uint8_t> plist);
 
 }  // namespace ipa

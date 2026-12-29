@@ -33,9 +33,16 @@
     self.window.rootViewController = controller;
     [self.window makeKeyAndVisible];
 
-    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:[NSURL fileURLWithPath:path]];
+    NSURL *url = [NSURL fileURLWithPath:path];
+#ifdef VIDEO_CLIP_PROBE
+    if ([path hasPrefix:@"http://127.0.0.1:"]) url = [NSURL URLWithString:path];
+#endif
+    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
     self.player = [AVPlayer playerWithPlayerItem:item];
     self.player.muted = YES;
+#ifdef VIDEO_CLIP_PROBE
+    if (environment[@"VIDEO_AUDIO"]) self.player.muted = NO;
+#endif
     if ([mode isEqualToString:@"layer"]) {
         AVPlayerLayer *layer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         layer.frame = controller.view.bounds;
@@ -66,22 +73,49 @@
             CVPixelBufferRef buffer = [self.output copyPixelBufferForItemTime:time itemTimeForDisplay:NULL];
             if (buffer) {
                 if (!self.frames++) [self describe:buffer];
+#ifdef VIDEO_CLIP_PROBE
+                [self summarize:buffer];
+#else
                 if (self.frames == 1 || self.frames == 60) [self summarize:buffer];
+#endif
                 CVPixelBufferRelease(buffer);
             }
         }
     }
-    if (item.status == AVPlayerItemStatusFailed || CACurrentMediaTime() - self.started > 6) {
+#ifdef VIDEO_CLIP_PROBE
+    // The bundled sample has a six-second media timeline. Startup time
+    // varies with the load on the host and is not part of that timeline.
+    BOOL done = CMTimeGetSeconds(item.currentTime) >= 5.95 || CACurrentMediaTime() - self.started > 20;
+#else
+    BOOL done = CACurrentMediaTime() - self.started > 6;
+#endif
+    if (item.status == AVPlayerItemStatusFailed || done) {
         [self.link invalidate];
+        NSError *error = item.error;
         printf("item status %ld error %s %ld\n", (long)item.status,
-               item.error ? item.error.domain.UTF8String : "none", (long)item.error.code);
+               error ? error.domain.UTF8String : "none", (long)error.code);
+        // AVErrorUnknown wraps the media server's OSStatus. Bound the walk
+        // even if a provider returns a cyclic or malformed error chain.
+        for (int depth = 0; error && depth < 8; ++depth) {
+            error = error.userInfo[NSUnderlyingErrorKey];
+            if (![error isKindOfClass:NSError.class]) break;
+            printf("underlying %s %ld\n", error.domain.UTF8String, (long)error.code);
+        }
         printf("presentation %.0fx%.0f time %.2f rate %.1f\n", item.presentationSize.width,
                item.presentationSize.height, CMTimeGetSeconds(item.currentTime), self.player.rate);
         if (self.output) printf("frames %d\n", self.frames);
         if (getenv("VIDEO_TREE")) [self dump:self.window.layer depth:0];
         fflush(stdout);
         // The last frame stays on screen for the capture.
+#if defined(VIDEO_CLIP_PROBE) && defined(VIDEO_EXTRA_HOLD_SECONDS)
+        // Independent variable for service lifetime tests. The runner's
+        // launchd deadline and the player's media timeline are unchanged.
+        printf("extra hold %d seconds\n", VIDEO_EXTRA_HOLD_SECONDS);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (1 + VIDEO_EXTRA_HOLD_SECONDS) * (int64_t)NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{ exit(0); });
+#else
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ exit(0); });
+#endif
     }
 }
 

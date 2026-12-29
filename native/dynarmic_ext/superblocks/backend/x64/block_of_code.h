@@ -37,6 +37,8 @@ struct RunCodeCallbacks {
     std::unique_ptr<Callback> AddTicks;
     std::unique_ptr<Callback> GetTicksRemaining;
     bool enable_cycle_counting;
+    size_t state_bias = 0;
+    u64 constant_base = 0;  // nonzero only with a reserved R14
 };
 
 class BlockOfCode final : public Xbyak::CodeGenerator {
@@ -58,6 +60,10 @@ public:
     size_t SpaceRemaining() const;
     /// Ensure at least codesize bytes of code cache memory are committed at the current code_ptr.
     void EnsureMemoryCommitted(size_t codesize);
+    /// Commits the pages of [begin, end), offsets from the start of the buffer, wherever the code pointers are.
+    void CommitRange(size_t begin, size_t end);
+    /// What lies below the code pointers of both regions is committed by CommitRange from now on.
+    void CommittedUpToPositions();
 
     /// Runs emulated code from code_ptr.
     HaltReason RunCode(void* jit_state, CodePtr code_ptr) const;
@@ -91,8 +97,12 @@ public:
         static_assert(std::is_pointer_v<FunctionPointer> && std::is_function_v<std::remove_pointer_t<FunctionPointer>>,
                       "Supplied type must be a pointer to a function");
 
+        // The home space of the callee would be the newest return addresses of the guest, see returns_on_stack.
+        const bool below = returns_on_stack && ABI_SHADOW_SPACE != 0;
+        if (below) lea(rsp, ptr[rsp - ABI_SHADOW_SPACE]);
         // Through a table beside the code, so that stored code can be loaded again.
         call(qword[rip + static_cast<const void*>(call_table + HostCallIndex(reinterpret_cast<u64>(fn)))]);
+        if (below) lea(rsp, ptr[rsp + ABI_SHADOW_SPACE]);
     }
 
     /// Code emitter: Calls the lambda. Lambda must not have any captures.
@@ -153,6 +163,7 @@ public:
     /// Host functions called by the code, in table order.
     const std::vector<u64>& HostCalls() const { return host_calls; }
     void AddHostCall(u64 address);
+    void TruncateHostCalls(size_t count);
     ConstantPool& Constants() { return constant_pool; }
     const ConstantPool& Constants() const { return constant_pool; }
     HostFeature HostFeatures() const { return host_features; }
@@ -185,11 +196,55 @@ public:
     static const std::array<Xbyak::Reg64, ABI_PARAM_COUNT> ABI_PARAMS;
 #endif
 
+    // BZHI uses only bits 7:0 of R14. The upper bits center a window
+    // immediately above the range MOV r32, imm32 already covers. A LEA
+    // there saves three bytes over MOVABS and also preserves flags.
+    void InitConstantBase() { mov(r14, cb.constant_base); }
+    void LoadImmediate64(Xbyak::Reg64 dst, u64 value) {
+        const u64 delta = value - cb.constant_base, far_delta = delta - cb.constant_base;
+        if (cb.constant_base && delta == u64(s64(s32(delta)))) {
+            lea(dst, ptr[r14 + delta]);
+        } else if (cb.constant_base && value > 0xFFFFFFFF && far_delta == u64(s64(s32(far_delta)))) {
+            lea(dst, ptr[r14 + r14 + far_delta]);  // the window after it, one byte more
+        } else {
+            mov(dst, value);
+        }
+    }
+
+    /// Whether LoadImmediate64 takes four bytes. All its other forms have five and more.
+    bool HasShortImmediate64(u64 value) const {
+        const u64 delta = value - cb.constant_base;
+        return cb.constant_base && delta == u64(s64(s8(delta)));
+    }
+
+    /// Unbiased JitState base. Field offsets (including JitStateInfo and
+    /// ArgCallback) are always relative to the start of the C++ object.
+    Xbyak::RegExp State() const { return r15 - cb.state_bias; }
+
     JitStateInfo GetJitStateInfo() const { return jsi; }
 
     bool HasHostFeature(HostFeature feature) const {
         return (host_features & feature) == feature;
     }
+
+    /// Set by the entry prelude (the constructor's `rcp`) of a guest whose calls and returns
+    /// are host CALLs and RETs (A64): translated code then runs with the return addresses of
+    /// the guest's callers on the stack, below the frame of RunCode, and reaches that frame
+    /// through R12. Each entry is 16 bytes, so RSP stays aligned for host calls.
+    bool returns_on_stack = false;
+    /// Even an invalid guest PC can match the bottom key. Give it a real
+    /// continuation in the prelude, without another test on every RET.
+    Xbyak::Label return_sentinel;
+    void PushReturnSentinel() {
+        push(u32(-1));
+        lea(rcx, ptr[rip + return_sentinel]);
+        push(rcx);
+    }
+    /// The frame of RunCode (the home space, then StackLayout) as translated code addresses it.
+    Xbyak::Reg64 Frame() const { return returns_on_stack ? r12 : rsp; }
+    /// Where the fifth argument of a host function goes, from RSP: CallFunction lowers RSP
+    /// by the home space, so the caller's own home space holds the stack arguments.
+    size_t StackArguments() const { return returns_on_stack ? 0 : ABI_SHADOW_SPACE; }
 
 private:
     RunCodeCallbacks cb;

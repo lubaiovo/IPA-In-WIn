@@ -1,13 +1,19 @@
-// Editing stays on the settings page. Only a saved scheme is used on the next launch.
+// Studio and the application window share saved schemes. Keep unfinished edits in Studio.
 #include "key_scheme.h"
 #include "pages.h"
 #include "window.h"
 #include <windows.h>
 #include <Xinput.h>
 
+struct KeyDraft {
+    Scheme items;
+    int index = -1;
+    QString name;
+};
+
 namespace {
 const QStringList directions{"上", "左", "下", "右"};
-const QList<QPair<QString, QString>> kinds{{"tap", "点按"}, {"stick", "摇杆"}, {"swipe", "滑动"}, {"look", "视角区"}};
+const QList<QPair<QString, QString>> kinds{{"tap", "点按"}, {"stick", "摇杆"}, {"swipe", "滑动"}, {"look", "视角区"}, {"drag", "拖放"}};
 
 QSize pictureSize(const Library &lib, const Entry &app) {
     const auto screen = currentScreen(lib, app.id);
@@ -39,19 +45,14 @@ QStringList padState() {
     return keys;
 }
 
-struct Draft {
-    Scheme items;
-    int index = -1;
-    QString name;
-};
-
 class Canvas final : public QWidget {
   public:
-    Draft draft;
-    QList<Draft> history;
+    KeyDraft draft;
+    QList<KeyDraft> history;
     std::function<void(const QString &)> changed;
     std::function<void(const QString &)> warning;
     int direction = -1;
+    int lastSlot = 0;
 
     explicit Canvas(QSize screen) : sizePoints(screen) {
         setObjectName("keyCanvas");
@@ -103,9 +104,9 @@ class Canvas final : public QWidget {
         if (kind == "look" && std::any_of(draft.items.cbegin(), draft.items.cend(), [](const Gesture &g) { return g.kind == "look"; }))
             return warning("只能放一个视角区。");
         Gesture g{kind};
-        const QString preferred = kind == "stick" ? "WASD" : kind == "swipe" ? "E" : kind == "look" ? "Q" : "JKL";
+        const QString preferred = kind == "stick" ? "WASD" : kind == "swipe" ? "E" : kind == "look" ? "Q" : kind == "drag" ? "R" : "JKL";
         const int count = kind == "stick" ? 4 : 1;
-        g.keys = freeKeys(draft.items, preferred).mid(0, count);
+        g.keys = freeKeys(draft.items, preferred, kind == "tap").mid(0, count);
         if (g.keys.size() != count)
             return warning("没有足够的空闲按键，请先删除不用的手势。");
         if (kind == "stick") {
@@ -120,6 +121,8 @@ class Canvas final : public QWidget {
             g.last = {.91, .52};
             g.value = 1;
         } else {
+            if (kind == "drag")
+                g.value = 1;
             // Keep newly added circles clear of each other when there is room.
             g.first = {.78, .77};
             for (int i = 0; i < 24; ++i) {
@@ -135,6 +138,8 @@ class Canvas final : public QWidget {
         select(int(draft.items.size()) - 1, 0);
     }
     void select(int index, int slot) {
+        if (index != draft.index || slot >= 0 || index < 0 || lastSlot >= draft.items.at(index).keys.size())
+            lastSlot = std::max(slot, 0);
         draft.index = index;
         direction = slot;
         if (slot >= 0) {
@@ -170,6 +175,8 @@ class Canvas final : public QWidget {
         direction = direction + 1 < g.keys.size() ? direction + 1 : -1;
         if (direction < 0)
             poll.stop();
+        else
+            lastSlot = direction;
         refresh();
     }
 
@@ -181,6 +188,10 @@ class Canvas final : public QWidget {
         QWidget::focusOutEvent(e);
     }
     bool event(QEvent *e) override {
+        if (direction >= 0 && e->type() == QEvent::ShortcutOverride) {
+            e->accept(); // F5 belongs to the binding, not the library refresh shortcut.
+            return true;
+        }
         if (e->type() == QEvent::KeyPress && direction >= 0 && static_cast<QKeyEvent *>(e)->key() == Qt::Key_Tab) {
             bind("Tab");
             return true;
@@ -199,24 +210,39 @@ class Canvas final : public QWidget {
         modifier = 0;
         if (e->matches(QKeySequence::Undo))
             return undo();
-        if (e->key() == Qt::Key_Delete)
+        if (direction < 0 && e->key() == Qt::Key_Delete)
             return remove();
         if (direction < 0)
             return QWidget::keyPressEvent(e);
-        if (e->key() == Qt::Key_Control || e->key() == Qt::Key_Shift) {
+        if (e->key() == Qt::Key_Control || e->key() == Qt::Key_Shift || e->key() == Qt::Key_Alt) {
             modifier = e->key(); // Distinguish Ctrl alone from Ctrl+Z.
             return;
         }
-        // Match the runner's Windows virtual letters even on a non-Latin layout.
-        const auto vk = e->nativeVirtualKey();
-        const auto key = keyboardName((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') ? int(vk) : e->key());
-        if (key.isEmpty() || (e->modifiers() & Qt::KeypadModifier && e->key() != Qt::Key_Enter))
-            return warning("不支持这个键。请按字母、主键盘数字、空格、方向键或手柄键。");
+        if (e->key() == Qt::Key_F1 || e->key() == Qt::Key_F2)
+            return warning("F1 和 F2 留给应用窗口使用，请换一个键。");
+        const auto key = keyboardName(e->key(), e->nativeVirtualKey(), e->modifiers().testFlag(Qt::KeypadModifier));
+        if (key.isEmpty())
+            return warning("不支持这个键，请换一个键。");
         bind(key);
     }
+    void wheelEvent(QWheelEvent *e) override {
+        if (direction < 0 || !e->angleDelta().y())
+            return QWidget::wheelEvent(e);
+        e->accept();
+        bind(e->angleDelta().y() > 0 ? "WheelUp" : "WheelDown");
+    }
     void mousePressEvent(QMouseEvent *e) override {
-        if (e->button() != Qt::LeftButton)
+        if (e->button() != Qt::LeftButton) {
+            if (e->button() == Qt::RightButton)
+                bind("MouseRight");
+            else if (e->button() == Qt::MiddleButton)
+                bind("MouseMiddle");
+            else if (e->button() == Qt::BackButton)
+                bind("MouseX1");
+            else if (e->button() == Qt::ForwardButton)
+                bind("MouseX2");
             return;
+        }
         original = {};
         const auto here = e->position();
         int best = -1;
@@ -358,7 +384,7 @@ class Canvas final : public QWidget {
     QStringList held;
     int modifier = 0;
     enum Handle { Move, Start, End } handle = Move;
-    Draft original;
+    KeyDraft original;
     QPointF anchor;
     QRectF ring(const Gesture &g) const {
         const double radius = g.value * std::min(picture().width(), picture().height());
@@ -371,7 +397,8 @@ class Editor final : public QWidget {
   public:
     bool landscape() const { return canvas->landscape(); }
 
-    Editor(const Library &library, const Entry &app) : lib(library), id(app.id), canvas(new Canvas(pictureSize(lib, app))) {
+    Editor(const Library &library, const Entry &app, std::shared_ptr<KeyDraft> pending)
+        : lib(library), id(app.id), canvas(new Canvas(pictureSize(lib, app))), pending(std::move(pending)) {
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(16, 14, 16, 14);
         layout->setSpacing(10);
@@ -393,7 +420,10 @@ class Editor final : public QWidget {
         connect(example, &Button::clicked, this, [this, example] { menu(example, true); });
         connect(save, &Button::clicked, this, [this] { activate(true); });
         connect(stop, &Button::clicked, this, [this] { activate(false); });
-        connect(name, &QLineEdit::textEdited, this, [this](const QString &s) { canvas->draft.name = s; });
+        connect(name, &QLineEdit::textEdited, this, [this](const QString &s) {
+            canvas->draft.name = s;
+            keepDraft();
+        });
 
         auto *line = new QHBoxLayout;
         line->setSpacing(16);
@@ -414,8 +444,20 @@ class Editor final : public QWidget {
         }
         undo->setFixedWidth(112);
         remove->setFixedWidth(112);
-        actions->addWidget(undo, 2, 0);
-        actions->addWidget(remove, 2, 1);
+        mouseKeys->setFixedWidth(112);
+        actions->addWidget(mouseKeys, 2, 1);
+        connect(mouseKeys, &Button::clicked, this, [this] {
+            QMenu menu(this);
+            for (const QString key : {"MouseLeft", "MouseRight", "MouseMiddle", "MouseX1", "MouseX2"})
+                menu.addAction(key, this, [this, key] {
+                    canvas->select(canvas->draft.index, canvas->lastSlot);
+                    canvas->bind(key);
+                });
+            menu.exec(mouseKeys->mapToGlobal(QPoint(0, mouseKeys->height())));
+        });
+        mouseKeys->setToolTip("鼠标左键只在锁定视角时生效");
+        actions->addWidget(undo, 3, 0);
+        actions->addWidget(remove, 3, 1);
         connect(undo, &Button::clicked, canvas, &Canvas::undo);
         connect(remove, &Button::clicked, canvas, &Canvas::remove);
         tools->addSpacing(4);
@@ -446,6 +488,16 @@ class Editor final : public QWidget {
             keys << button;
             grid->addWidget(button, i / 2, i % 2);
         }
+        mode->setAccessibleName("视角控制");
+        mode->setFixedWidth(112);
+        grid->addWidget(mode, 0, 1);
+        mode->changed = [this](const QString &value) {
+            canvas->remember();
+            auto &g = canvas->draft.items[canvas->draft.index];
+            g.toggle = value == "toggle";
+            g.explicitToggle = true;
+            canvas->refresh();
+        };
         auto *adjust = new QHBoxLayout;
         tools->addLayout(adjust);
         adjust->addWidget(unit, 1);
@@ -461,6 +513,8 @@ class Editor final : public QWidget {
             auto next = canvas->draft.items;
             auto &g = next[index];
             g.value = number->text().toDouble() / (g.kind == "stick" ? 100 : 1);
+            if (g.kind != "stick")
+                g.explicitValue = true;
             if (const auto why = problem(next); !why.isEmpty()) {
                 canvas->refresh();
                 return warn(why);
@@ -472,14 +526,32 @@ class Editor final : public QWidget {
         tools->addStretch();
         layout->insertWidget(1, hint);
         hint->setAccessibleName("编辑提示");
-        canvas->changed = [this](const QString &message) { updateTools(message); };
+        canvas->changed = [this](const QString &message) {
+            keepDraft();
+            updateTools(message);
+        };
         canvas->warning = [this](const QString &message) { warn(message); };
-        const auto active = lib.activeKeyMap(id);
-        stop->setEnabled(!active.isEmpty());
-        canvas->draft.name = active.isEmpty() ? "我的方案" : active;
-        canvas->refresh();
-        if (!active.isEmpty())
-            load(lib.keyMapPath(id, active), active, false);
+        auto *footer = new QHBoxLayout;
+        layout->addLayout(footer);
+        if (lib.runnerKnows("--key-map-folder")) {
+            auto *help = words("画面内编辑", 13, 400, "soft");
+            help->setToolTip("打开应用后按 F2，直接在画面上摆放按键。");
+            help->setAccessibleDescription(help->toolTip());
+            canvas->setToolTip(help->toolTip());
+            footer->addWidget(help);
+        }
+        footer->addStretch();
+        footer->addWidget(words(hints->accessibleName(), 13));
+        footer->addWidget(hints);
+        connect(hints, &Toggle::clicked, this, [this](bool on) {
+            try {
+                setSelection("hints", on);
+            } catch (const std::exception &e) {
+                hints->setChecked(!on);
+                warn(QString::fromUtf8(e.what()));
+            }
+        });
+        reload(true);
     }
 
   private:
@@ -491,7 +563,70 @@ class Editor final : public QWidget {
     Button *save = new Button("保存并启用", Button::Primary), *stop = new Button("停用");
     Button *undo = new Button("撤销"), *remove = new Button("删除", Button::Danger, "trash");
     QList<Button *> arrows, keys;
+    Button *mouseKeys = new Button("鼠标键");
+    Segments *mode = new Segments({{"hold", "按住"}, {"toggle", "切换"}}, "hold");
+    Toggle *hints = new Toggle("游戏里显示键名", true);
+    std::shared_ptr<KeyDraft> pending;
+    KeyDraft baseline;
     QString loaded;
+    Scheme source;
+
+    void keepDraft() {
+        const auto &draft = canvas->draft;
+        *pending = draft.name == baseline.name && draft.items == baseline.items ? KeyDraft{} : draft;
+    }
+    bool event(QEvent *event) override {
+        if (event->type() == QEvent::WindowActivate && isVisible() && !QApplication::activeModalWidget())
+            reload(false);
+        return QWidget::event(event);
+    }
+    void reload(bool initial) {
+        const auto folder = lib.keyMapFolder(id);
+        const auto record = readRecord(folder + "/selection.json");
+        hints->setChecked(record.value("hints").toBool(true));
+        const QString title = record.value("name").toString();
+        const auto path = lib.keyMapPath(id, title);
+        stop->setEnabled(!path.isEmpty());
+        KeyDraft disk{{}, -1, path.isEmpty() ? QString("我的方案") : title};
+        QString error;
+        if (!path.isEmpty()) {
+            try {
+                disk.items = readScheme(path);
+                disk.index = 0;
+            } catch (const std::exception &e) {
+                error = "打不开方案。" + QString::fromUtf8(e.what());
+            }
+        }
+        if (!initial && disk.name == baseline.name && disk.items == baseline.items && error.isEmpty())
+            return;
+        const bool edited = !pending->name.isNull() || !pending->items.isEmpty() || number->isModified();
+        if (initial || !edited) {
+            baseline = disk;
+            loaded = edited || !error.isEmpty() ? QString() : path;
+            source = disk.items;
+            canvas->history.clear();
+            canvas->draft = edited ? *pending : disk;
+            canvas->select(canvas->draft.index, -1);
+        }
+        if (!error.isEmpty())
+            warn(error);
+        else if (edited)
+            warn("已保留未保存的改动。可从“方案”打开磁盘上的版本。");
+    }
+    void setSelection(const QString &field, const QJsonValue &value) {
+        const auto folder = lib.keyMapFolder(id);
+        const auto path = folder + "/selection.json";
+        requirePlainPath(QFileInfo(folder).absolutePath());
+        requirePlainPath(folder);
+        requirePlainPath(path);
+        if (!QDir().mkpath(folder))
+            throw std::runtime_error("无法创建方案文件夹。");
+        auto record = readObject(path);
+        record[field] = value;
+        saveObject(path, record);
+        hints->setChecked(record.value("hints").toBool(true));
+        stop->setEnabled(!lib.keyMapPath(id, record.value("name").toString()).isEmpty());
+    }
 
     void warn(const QString &message) {
         hint->setStyleSheet("color:" + theme().danger.name());
@@ -504,6 +639,7 @@ class Editor final : public QWidget {
             name->setText(draft.name);
         undo->setEnabled(!canvas->history.isEmpty());
         remove->setEnabled(has);
+        mouseKeys->setEnabled(has);
         save->setEnabled(!draft.items.isEmpty());
         for (auto *b : arrows)
             b->setEnabled(draft.items.size() > 1 || (!has && !draft.items.isEmpty()));
@@ -514,6 +650,8 @@ class Editor final : public QWidget {
                 title = kind.second;
         selected->setText(has ? QString("%1  %2 / %3").arg(title).arg(draft.index + 1).arg(draft.items.size()) : "选择手势");
         const bool stick = g.kind == "stick";
+        mode->setVisible(g.kind == "look");
+        mode->choose(g.toggle ? "toggle" : "hold", false);
         for (int i = 0; i < keys.size(); ++i) {
             auto *button = keys[i];
             button->setVisible(i < g.keys.size());
@@ -522,7 +660,7 @@ class Editor final : public QWidget {
             const bool shortKey = QFontMetrics(type(14, 600)).horizontalAdvance(button->text()) < button->width() - 30;
             button->setGlyph(canvas->direction == i && shortKey ? "check" : QString());
             button->setAccessibleName("绑定" + prefix + g.keys.value(i));
-            button->setToolTip("点按后，按一下键盘或手柄键");
+            button->setToolTip("点按后，按键盘、鼠标或手柄键");
         }
         const bool parameter = has && g.kind != "tap";
         unit->setVisible(parameter);
@@ -534,27 +672,31 @@ class Editor final : public QWidget {
         }
         if (message.isEmpty()) {
             if (canvas->direction >= 0)
-                message = (stick ? "向" + directions[canvas->direction] + "移动，" : QString()) + "请按一下键盘或手柄键。";
+                message = (stick ? "向" + directions[canvas->direction] + "移动，" : QString()) + "请按键盘、手柄或画布上的鼠标键。";
             else if (!has)
-                message = draft.items.isEmpty() ? "在右边添加手势，或打开示例试一试。" : "点选画面上的手势，再按一下键盘或手柄键。";
+                message = draft.items.isEmpty() ? "在右边添加手势，或打开示例试一试。" : "点选画面上的手势，再按键盘、鼠标或手柄键。";
             else
                 message = "点选画面上的手势或右边的按键，就能重新绑定。";
             if (g.kind == "swipe")
                 message += "拖动两端改变滑动方向，拖中间移动整条线。";
             else if (g.kind == "look")
-                message += "拖动边角调整范围。游戏中按住绑定键，再移动鼠标。";
+                message += g.toggle ? "按一下锁住视角，再按一下放开。" : "按住绑定键，移动鼠标转视角。";
+            else if (g.kind == "drag")
+                message += "按住并移动鼠标，松开时抬指。";
+            else if (g.kind == "tap" && canvas->direction >= 0)
+                message += "也可以滚动一格。";
             else if (has)
                 message += "拖动圆点调整位置。";
         }
         hint->setStyleSheet({});
         hint->setText(message);
     }
-    void load(const QString &path, const QString &title, bool remember = true) {
+    void load(const QString &path, const QString &title) {
         try {
             const auto scheme = readScheme(path);
-            if (remember)
-                canvas->remember();
+            canvas->remember();
             loaded = path;
+            source = scheme;
             canvas->draft = {scheme, 0, title.left(40)};
             canvas->select(0, -1);
         } catch (const std::exception &e) {
@@ -615,7 +757,15 @@ class Editor final : public QWidget {
                 if (!QDir().mkpath(folder))
                     return warn("无法创建方案文件夹。");
                 requirePlainPath(path);
-                if (QFileInfo::exists(path) && loaded != path) {
+                bool replace = QFileInfo::exists(path);
+                if (replace && loaded == path) {
+                    try {
+                        replace = readScheme(path) != source;
+                    } catch (const std::exception &) {
+                        // A damaged or unreadable replacement also needs confirmation.
+                    }
+                }
+                if (replace) {
                     Dialog ask(this, "替换同名方案？");
                     ask.say("保存后会替换“" + title + "”。想保留原来的方案，请换一个名称。");
                     ask.setDefault(ask.addButton("取消", Button::Plate, QDialog::Rejected));
@@ -625,10 +775,12 @@ class Editor final : public QWidget {
                 }
                 writeScheme(path, canvas->draft.items);
                 loaded = path;
+                source = canvas->draft.items;
                 canvas->draft.name = title;
             }
-            saveObject(folder + "/selection.json", {{"name", title}});
-            stop->setEnabled(enable);
+            setSelection("name", title);
+            if (enable)
+                baseline = canvas->draft;
             canvas->select(canvas->draft.index, -1);
             canvas->refresh(enable ? "已保存并启用，下次打开应用时生效。" : "已停用，保存的方案还在。");
         } catch (const std::exception &e) {
@@ -640,11 +792,14 @@ class Editor final : public QWidget {
 
 Page *Studio::keyMapPage(const Entry &entry) {
     auto page = std::make_unique<Page>();
-    auto *editor = new Editor(lib, entry);
+    auto &pending = keyDrafts[entry.id];
+    if (!pending)
+        pending = std::make_shared<KeyDraft>();
+    auto *editor = new Editor(lib, entry, pending);
     page->put(editor);
     if (editor->landscape())
-        page->group()->setFixedHeight(430);
-    page->note("只对这个应用生效。换个名称保存，就能保留原来的方案。离开前请保存改动。");
+        page->group()->setFixedHeight(490);
+    page->note("仅限当前应用。未保存的改动会保留到退出 Studio。");
     if (editor->landscape())
         page->flow->addStretch();
     else

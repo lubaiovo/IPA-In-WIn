@@ -67,7 +67,7 @@ struct NetworkRouteQuery {
     uint32_t scope;
     bool interface_addresses;
 };
-std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool extended,
+std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool extended, bool network,
                                         const NetworkRouteQuery* query = nullptr);
 // The sockaddr_dl of an interface; without a name when there is none.
 std::vector<uint8_t> interface_link_address(uint32_t index, bool network);

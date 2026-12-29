@@ -300,6 +300,8 @@ QStringList Library::nativeArguments(const Entry &entry, const QJsonObject &stat
         const QString name = activeKeyMap(entry.id);
         if (!name.isEmpty() && runnerKnows("--key-map"))
             args << "--key-map" << keyMapPath(entry.id, name);
+        if (runnerKnows("--key-map-folder"))
+            args << "--key-map-folder" << keyMapFolder(entry.id);
     }
 #ifdef IPA_STUDIO_LAUNCH_PROBE
     // Only the isolated Qt Test executable includes this instrumentation.

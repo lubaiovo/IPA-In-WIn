@@ -937,18 +937,14 @@ static bool do_sysctl(Cpu& c, IpcDomain& domain, std::vector<int32_t> mib) {
         // xnu-10002.81.5 bsd/net/rtsock.c::sysctl_rtsock dispatches
         // NET_RT_IFLIST / NET_RT_IFLIST2 (route.h). Both walk ifnet_head
         // and SYSCTL_OUT actual record bytes. Without a network only lo0 is
-        // attached, and no route leads anywhere: the route lists are empty.
+        // attached, with the routes that XNU adds for its addresses.
         if (newp) return fail(c, 1 /* EPERM */), true;
         const int family = uint8_t(mib[3]);
         const bool route_table = mib[4] != 3 && mib[4] != 6;
         if (route_table && family != 0 && family != 2 && family != 30) return fail(c, kDarwinEINVAL), true;
-        if (c.proc.opts.network || !route_table) {
-            try { v = SysctlValue{route_table ? network_route_list(family, mib[4] == 2, mib[4] == 7) :
-                network_interface_list(family, uint32_t(mib[5]), mib[4] == 6, c.proc.opts.network)}; }
-            catch (const std::exception& e) { c.fault(e.what(), c.pc() - 4, 0); return true; }
-        } else {
-            v = SysctlValue{};
-        }
+        try { v = SysctlValue{route_table ? network_route_list(family, mib[4] == 2, mib[4] == 7, c.proc.opts.network) :
+            network_interface_list(family, uint32_t(mib[5]), mib[4] == 6, c.proc.opts.network)}; }
+        catch (const std::exception& e) { c.fault(e.what(), c.pc() - 4, 0); return true; }
         if (oldp && oldlenp) {
             const auto capacity = c.proc.mem.load<uint64_t>(oldlenp);
             if (!capacity) return fail(c, kDarwinEFAULT), true;

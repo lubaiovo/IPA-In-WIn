@@ -58,10 +58,10 @@ def main():
     prefix="studio-candidate-owned-"
     require(out.parent==REPORTS and out.name.startswith(prefix) and
             re.fullmatch(r"[A-Za-z0-9-]{1,44}",out.name[len(prefix):]),"use a fresh candidate report directory")
-    formal_stage=REPORTS/"s401-audio-raw-subnormal-telemetry"/"stage-verification.json"
+    formal_stage=ROOT/"scripts/dev/formal.json"  # written by install_formal.py
     no_reparse(formal_stage.parent)
     no_reparse(formal_stage)
-    pinned=json.loads(formal_stage.read_bytes())["formal_s194n_unchanged"]
+    pinned=json.loads(formal_stage.read_bytes())
     formal=lambda:{rel:digest(ROOT/rel) for rel in pinned}
     formal_before=formal()
     require(formal_before==pinned,"recorded formal release files do not match")

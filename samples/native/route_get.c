@@ -48,6 +48,7 @@ static int lookup(int fd,Msg m,const uint8_t *dump,size_t size,int kind) {
     if(kind==0) CHECK((r.flags&2) && (r.addrs&4) && r.data[addr(&r,2)]==0);
     if(kind==1) CHECK(!(r.flags&6) && (r.addrs&4) && r.data[4]==127);
     if(kind==3) CHECK(!(r.flags&6) && (r.addrs&4) && r.index==m.index);
+    if(kind==4) CHECK((r.flags&4) && r.data[1]==2 && r.data[4]==127 && r.data[7]==1);
     if(kind==2) CHECK((r.flags&4) && r.data[1]==30 && r.data[23]==1);
     for(size_t at=0;at<size;) {
         const Msg *d=(const Msg *)(dump+at); CHECK(size-at>=92 && d->len>=92 && d->len<=size-at);
@@ -64,9 +65,19 @@ int main(int argc,char **argv) {
     int online=argc>1,fd=socket(PF_ROUTE,SOCK_RAW,0); CHECK(fd>=0);
     Msg m=request(2),r={};
     int mib[]={4,17,0,0,1,0}; size_t size=0; CHECK(!sysctl(mib,6,NULL,&size,NULL,0));
-    uint8_t *dump=malloc(size+1); CHECK(dump && !sysctl(mib,6,dump,&size,NULL,0) && !!size==online);
+    uint8_t *dump=malloc(size+1); CHECK(dump && !sysctl(mib,6,dump,&size,NULL,0) && size);
+    // Without a network lo0 is still attached: 127.0.0.1 and ::1 (in.c in_ifinit, in6.c in6_ifinit), its link-local prefix
+    // (nd6_rtr.c) and the multicast prefixes (in6.c in6_update_ifa). No route has a gateway.
+    if(!online) {
+        size_t n[2]={}, gateways=1; int v6[]={4,17,0,30,1,0},v4[]={4,17,0,2,1,0},flags[]={4,17,0,0,2,2},rows=0;
+        CHECK(!sysctl(v6,6,NULL,n,NULL,0) && !sysctl(v4,6,NULL,n+1,NULL,0) && n[0]+n[1]==size && n[1]);
+        CHECK(!sysctl(flags,6,NULL,&gateways,NULL,0) && !gateways);
+        for(size_t at=0;at<size;++rows) { const Msg *d=(const Msg *)(dump+at); CHECK(d->len>=92 && d->index==1 && (d->flags&1) && !(d->flags&2)); at+=d->len; }
+        CHECK(rows==6);
+    }
+    const size_t outside=online?size:0; // nothing leads there offline
     m.addrs=online?0x91:0x15; m.len=online?128:144; m.data[0]=0; m.data[1]=online?2:0; m.data[17]=online?18:0;
-    CHECK(!lookup(fd,m,dump,size,0));
+    CHECK(!lookup(fd,m,dump,outside,0));
     if(online) {
         // Pick a non-loopback directly connected IPv4 prefix from NET_RT_DUMP.
         // Ask about an address inside it, not the stored network address.
@@ -85,7 +96,8 @@ int main(int argc,char **argv) {
         CHECK(tested);
     }
     m=request(2); m.addrs=0x21; m.data[4]=127; m.data[7]=2;
-    CHECK(!lookup(fd,m,dump,size,1));
+    CHECK(!lookup(fd,m,dump,outside,1));
+    m.data[7]=1; CHECK(!lookup(fd,m,dump,size,4));
     m=request(30); m.addrs=0x11; m.data[23]=1;
     CHECK(!lookup(fd,m,dump,size,2));
     m=request(2); m.index=65535; m.flags|=0x1000000; CHECK(!rejected(fd,m,ESRCH,getpid()));
@@ -108,7 +120,7 @@ int main(int argc,char **argv) {
     CHECK(read(fd,&r,sizeof r)==r.len && !close(ip) && !close(ip6));
     m=request(2); m.data[4]=127; m.data[7]=2; m.addrs=0x15; m.len+=8;
     m.data[16]=5; m.data[20]=255; // compact /8, 3 bytes of padding before IFP
-    CHECK(!lookup(fd,m,dump,size,1));
+    CHECK(!lookup(fd,m,dump,outside,1));
     free(dump);
     CHECK(recv(fd,&r,0,MSG_DONTWAIT)==0);
     int peer=socket(PF_ROUTE,SOCK_RAW,0),alias=dup(peer),zero=0; CHECK(peer>=0 && alias>=0);
@@ -138,5 +150,5 @@ int main(int argc,char **argv) {
     CHECK(read(peer,&r,1)==1 && ready(peer) && read(alias,&r,sizeof r)==m.len && !ready(peer));
     m.type=0x11; CHECK(send(peer,&m,m.len,0)==m.len && !ready(fd));
     CHECK(read(peer,&r,sizeof r)==m.len && r.type==4 && r.error==EINVAL);
-    puts(online?"route get: online dump and delivery":"route get: offline ESRCH and delivery"); return 0;
+    puts(online?"route get: online dump and delivery":"route get: offline loopback and delivery"); return 0;
 }

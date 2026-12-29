@@ -341,6 +341,13 @@ bool WindowInput::editing(Process& process, HWND window, HWND picture) {
     return editing_;
 }
 
+void WindowInput::mapping(Process& process, HWND window, HWND picture, bool editing) {
+    mapping_ = editing;
+    release_keys(process);
+    half_.clear();
+    focus_changed(process, window, picture);
+}
+
 void WindowInput::focus_changed(Process& process, HWND window, HWND picture) {
     const auto focus = process.kernel.text_focus();
     const bool editing = focus.flags & IPATextFocusEditing, secure = focus.flags & IPATextFocusSecure;
@@ -349,8 +356,8 @@ void WindowInput::focus_changed(Process& process, HWND window, HWND picture) {
     editing_ = editing;
     secure_ = secure;
     // Without a text field the input method would keep the letters for itself, and with a password it would show them.
-    ImmAssociateContextEx(window, nullptr, editing && !secure ? IACE_DEFAULT : 0);
-    if (editing && !secure) place_composition(process, window, picture);
+    ImmAssociateContextEx(window, nullptr, editing && !secure && !mapping_ ? IACE_DEFAULT : 0);
+    if (editing && !secure && !mapping_) place_composition(process, window, picture);
 }
 
 // The input method shows what is being composed, and the candidates, at the caret of the text field.

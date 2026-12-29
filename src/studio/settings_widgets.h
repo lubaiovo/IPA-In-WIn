@@ -92,6 +92,10 @@ class Sidebar final : public QWidget {
         if (previous >= 0 && previous != current)
             glide->start();
     }
+    void setDevice(const Screen &device) {
+        screen = device;
+        update();
+    }
 
   protected:
     void paintEvent(QPaintEvent *) override {

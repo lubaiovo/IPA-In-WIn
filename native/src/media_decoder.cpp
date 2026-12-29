@@ -1,6 +1,7 @@
 #include "media_decoder.h"
 
 #ifdef _WIN32
+#include "graphics_driver.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -116,8 +117,10 @@ std::shared_ptr<VideoDevice> video_device() {
     auto made = std::make_shared<VideoDevice>();
     ComPtr<ID3D11Multithread> threads;
     UINT token = 0;
+    std::unique_lock driver(graphics_driver_mutex);
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
                                    D3D11_SDK_VERSION, &made->device, nullptr, &made->context);
+    driver.unlock();
     if (SUCCEEDED(hr)) hr = made->context.As(&threads);
     if (SUCCEEDED(hr)) {
         threads->SetMultithreadProtected(TRUE);

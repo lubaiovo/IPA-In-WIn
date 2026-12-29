@@ -19,6 +19,7 @@ class Button;
 class EmptyView;
 class Hero;
 class JobBar;
+struct KeyDraft;
 class Link;
 class Page;
 class QLabel;
@@ -74,6 +75,7 @@ class Studio final : public QMainWindow {
     QVector<Entry> entries;
     QHash<QString, std::shared_ptr<Artwork>> art; // by path
     QJsonObject state;
+    QHash<QString, std::shared_ptr<KeyDraft>> keyDrafts;
     bool damagedState = false;
     QString section = "library", selected;
     QString arrived; // the path of the application to select and to scroll to as soon as the shelf has it

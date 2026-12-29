@@ -250,6 +250,11 @@ private:
     std::map<uint64_t, std::shared_ptr<MetalHeap>> heaps_;
     D3D12_RESOURCE_DESC texture_desc(const IPAMetalTextureDescriptor&);
     static DXGI_FORMAT texture_format(uint32_t format);
+    // A large picture in a block format of phones is stored as BC7 (bc7_encode.h). A quarter of the memory of its
+    // decoded texels; its own blocks (compressed_mips) stay for reads, and for updates and copies in blocks of another size.
+    static bool recompressed(const IPAMetalTextureDescriptor&);
+    static bool recompressed(uint32_t format, DXGI_FORMAT storage);
+    static DXGI_FORMAT view_format(uint32_t format, DXGI_FORMAT storage);
     static const char* format_name(uint32_t format); // as 21D61 Metal names it, or null
     IPAMetalAllocation allocation_info(const D3D12_RESOURCE_DESC&);
     // `offset`: in a placement heap, where the client places the resource;
@@ -387,6 +392,15 @@ private:
     static void clip_to_level(const Texture&, UINT level, uint32_t x, uint32_t y, uint32_t& width, uint32_t& height);
     void transfer_data(Texture&, const IPAMetalTransfer&, GuestMemory&, bool upload, std::span<uint8_t> host = {}, PendingCommands* into = nullptr,
                        const DevicePages* pages = nullptr);
+    // What the resource takes for a region of a level, from the kept blocks of the level: BC7 blocks, where the region
+    // grows to whole ones, or texels.
+    struct StoredRegion { uint32_t x, y, width, height; uint64_t row; std::unique_ptr<uint8_t[]> bytes; size_t size; };
+    static StoredRegion store_region(const Texture&, UINT level, const uint8_t* kept, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+    void record_region(ID3D12GraphicsCommandList*, std::vector<Ptr<ID3D12Resource>>& temporaries, Texture&, UINT level, UINT slice, UINT z,
+                       const StoredRegion&);
+    // The kept blocks of a copied region. True when the copy is recorded from them, false when the resources copy.
+    bool copy_kept_blocks(ID3D12GraphicsCommandList*, std::vector<Ptr<ID3D12Resource>>& temporaries, Texture& source, UINT source_level,
+                          UINT source_slice, Texture& destination, UINT destination_level, UINT destination_slice, const IPAMetalTextureCopy&);
     void transfer_compressed_blocks(Texture&, const IPAMetalTransfer&, GuestMemory&, bool upload, std::span<uint8_t> host, PendingCommands* into,
                                     const DevicePages* pages);
     void buffer_texture_copy(const IPAMetalBufferTextureCopy&, bool upload, GuestMemory&, PendingCommands* into = nullptr);

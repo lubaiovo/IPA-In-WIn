@@ -9,20 +9,26 @@
 #include <vector>
 
 namespace ipa {
-// Parsed once, before starting any guest or creating the window.
+// Published maps are immutable. Only the editor works with incomplete bindings.
 struct KeyMap {
     struct Point { double x = 0, y = 0; };
-    enum Kind { Tap, Stick, Look, Swipe };
+    enum Kind { Tap, Stick, Look, Swipe, Drag };
     struct Binding {
         Kind kind{};
         Point start{}, end{};
         std::array<unsigned, 4> directions{}; // up, left, down, right
+        bool toggle = false;
+        unsigned key = 0;
         double radius = 0, sensitivity = 1, duration = 150;
     };
     std::vector<Binding> bindings;
     // The keys: Windows virtual keys, then the bits of XINPUT_GAMEPAD::wButtons of any controller, with the triggers in
     // the two that XInput.h leaves free.
-    static constexpr unsigned pad = 256, pad_lt = 10, pad_rt = 11, keys = pad + 16;
+    static constexpr unsigned pad = 256, pad_lt = 10, pad_rt = 11, wheel_up = pad + 16, wheel_down = wheel_up + 1, keys = wheel_down + 1;
+    static std::string name(unsigned);
+    static std::shared_ptr<KeyMap> parse(std::string text);
+    std::string serialize() const;
+    std::filesystem::path source;
     std::array<unsigned, keys> ids{}; // one-based index of the binding, zero for the mouse
     static std::shared_ptr<const KeyMap> load(const std::filesystem::path&);
 };
@@ -33,7 +39,7 @@ class KeyTouches {
     using Point = KeyMap::Point;
     using Emit = std::function<void(IPAPointerEvent)>;
 public:
-    KeyTouches(const KeyMap&, HWND picture, bool hidden, double period, Emit);
+    KeyTouches(std::shared_ptr<const KeyMap>, HWND picture, bool hidden, double period, Emit);
     ~KeyTouches();
     bool bound(WPARAM key) const { return key < map_.ids.size() && map_.ids[key]; }
     bool continuing_stick(unsigned key) const {
@@ -43,9 +49,10 @@ public:
     bool active() const { return hand_.active(); }
     bool pending() const;
     bool full() const { return count_ == IPAMaxFingers; }
-    bool looking() const { return look_ != 0; }
+    bool looking() const { return look_ || drag_; }
     void button(uint32_t phase, double x, double y);
     void key(unsigned key, bool down, double width, double height);
+    void wheel(unsigned key, unsigned amount);
     void motion(double dx, double dy);
     void raw_input(LPARAM);
     void sample();
@@ -54,7 +61,7 @@ public:
 private:
     struct Finger {
         Point at{}, target{};
-        unsigned steps = 0;
+        unsigned steps = 0, queued = 0;
         bool down = false;
     };
     void update(unsigned id, uint32_t phase, Point);
@@ -62,6 +69,7 @@ private:
     bool lock_mouse();
     void unlock_mouse();
 
+    std::shared_ptr<const KeyMap> storage_;
     const KeyMap& map_;
     HWND picture_;
     bool hidden_;
@@ -70,7 +78,9 @@ private:
     TouchScreen hand_;
     std::vector<Finger> fingers_;
     std::bitset<KeyMap::keys> held_;
-    unsigned count_ = 0, look_ = 0;
+    unsigned count_ = 0, look_ = 0, drag_ = 0;
+    std::array<unsigned, 2> wheel_remainder_{};
+    bool locked_ = false;
     Point delta_{};
     bool pressed_at_lock_ = false;
     RECT clip_{};

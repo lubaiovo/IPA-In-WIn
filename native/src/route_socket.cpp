@@ -72,9 +72,8 @@ int route_output(Process& process, Header& h, Bytes& message, bool privileged, b
     }
     if (h.type != 4) throw std::runtime_error("privileged route_output type " + std::to_string(h.type));
     if (dst[1] != 2 && dst[1] != 30) return 47; // no rt_tables[af]
-    if (!process.opts.network) return 3; // ESRCH: same empty namespace as NET_RT_DUMP
     NetworkRouteQuery query{dst, sa[2], scope, (h.addrs & 0x30) != 0};
-    auto row = network_route_list(dst[1], false, false, &query);
+    auto row = network_route_list(dst[1], false, false, process.opts.network, &query);
     if (row.empty()) return 3;
     protocol = dst[1];
     // route_output report/rt_msg2 copies the request header first. GET reads

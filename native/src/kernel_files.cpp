@@ -1007,7 +1007,8 @@ bool KernelFiles::virtual_owns(Process& p, const std::string& path) {
 // xnu-10002.81.5 bsd/vfs/vfs_lookup.c namei/lookup_handle_symlink: every
 // intermediate symlink is followed; the last one only when FOLLOW is set;
 // MAXSYMLINKS (sys/param.h) = 32 traversals, then ELOOP. Relative targets
-// resolve against the link's directory. NOFOLLOW_ANY rejects any symlink.
+// resolve against the link's directory. NOFOLLOW_ANY rejects any symlink that
+// would be followed: a last one without FOLLOW is the file itself.
 std::optional<std::string> KernelFiles::resolve(Process& p, const std::string& path, bool follow_last, bool deny_links,
                                                 int& error) {
     auto resolved = follow_links(p, path, follow_last, deny_links, error);
@@ -1072,7 +1073,7 @@ std::optional<std::string> KernelFiles::follow_links(Process& p, const std::stri
         // vfs_lookup.c: access to a child requires search on its directory.
         auto it = nodes_.find(cur);
         if (it != nodes_.end() && !storage_access(p, *it->second)) { error = 1; return {}; }
-        if (last && !follow_last && !deny_links) break; // namei: leave the leaf for lookup
+        if (last && !follow_last) break; // namei: leave the leaf for lookup
         if (!last) {
             if (it != nodes_.end() && it->second->data_volume && !it->second->symlink) {
                 const auto& dir = *it->second;
@@ -2892,17 +2893,22 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall, bool message_batch) try {
         // component; AT_REMOVEDIR (0x80) removes an empty directory
         // (rmdir semantics), otherwise directories are EPERM; the parent
         // must be writable. Open descriptors keep the vnode.
+        // xnu-10002.81.5 vfs_syscalls.c unlinkat: AT_REMOVEDIR_DATALESS (0x100)
+        // is rmdir too, and no directory here is dataless; with
+        // AT_SYMLINK_NOFOLLOW_ANY (0x800) any symlink fails; any other bit is
+        // EINVAL. MobileSpotlightIndex passes O_NOFOLLOW_ANY (0x20000000).
         const bool at = syscall == 472;
         const uint64_t flag = at ? c.x(2) : syscall == 137 ? 0x80u : 0u;
-        if (flag & ~uint64_t(0x80)) return unsupported("unlinkat flags " + std::to_string(flag));
-        auto path = resolved(path_arg(c.x(at ? 1 : 0), at ? int(c.x(0)) : -2), false);
+        if (uint32_t(flag) & ~0x980u) return fail(22);
+        const bool remove_directory = flag & 0x180;
+        auto path = resolved(path_arg(c.x(at ? 1 : 0), at ? int(c.x(0)) : -2), false, (flag & 0x800) != 0);
         if (!path) return true;
         auto node = lookup(c.proc, *path);
         if (!node) return fail(2);
         auto parent = lookup(c.proc, parent_of(*path));
         if (int e = writable_dir(parent, true)) return fail(e);
         if (node->immutable()) return fail(1);
-        if (node->directory != bool(flag & 0x80)) return fail(node->directory ? 1 : 20);
+        if (node->directory != remove_directory) return fail(node->directory ? 1 : 20);
         if (node->directory) {
             const auto prefix = *path + "/";
             for (auto it = nodes_.lower_bound(prefix); it != nodes_.end() && it->first.starts_with(prefix); ++it)
@@ -3136,7 +3142,7 @@ bool KernelFiles::handle(Cpu& c, int64_t syscall, bool message_batch) try {
         const bool at = syscall == 466;
         const uint64_t flag = at ? c.x(3) : 0;
         if (flag & ~uint64_t(0x10 | 0x20 | 0x800)) return fail(22);
-        auto path = resolved(path_arg(c.x(at ? 1 : 0), at ? int(c.x(0)) : -2), !(flag & 0x20), (flag & 0x800) != 0);
+        auto path = resolved(path_arg(c.x(at ? 1 : 0), at ? int(c.x(0)) : -2), !(flag & 0x820), (flag & 0x800) != 0);
         if (!path) return true;
         auto node = lookup(c.proc, *path);
         if (!node) return fail(2);

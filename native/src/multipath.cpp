@@ -146,8 +146,23 @@ int Multipath::option(int level, int name, int32_t& value, bool set) {
     // so_options bits, not Winsock options; this flow shares the flags.
     if (level == 0xffff && name != 8) {
         auto key = std::make_pair(level, name);
-        if (name == 0x20000 || name == 0x10000) {
+        if (name == 0x20000 || name == 0x10000 || name == 1 || name == 0x40) { // with SO_DEBUG, SO_USELOOPBACK
             if (set) options[key] = value ? name : 0;
+        } else if (name == 0x1086) {
+            // SO_TRAFFIC_CLASS: in_tclass.c so_set_net_service_type for values from SO_TC_NET_SERVICE_OFFSET,
+            // so_set_traffic_class, which renames the old 1, 2 and 3. No packet is marked, as for TCP sockets.
+            static constexpr int by_service[] = {0, 200, 700, 700, 800, 600, 500, 400, 300}, old[] = {0, 200, 700, 800};
+            if (set) {
+                int tc = value;
+                if (tc >= 10000) {
+                    if (tc - 10000 > 8) return 22;
+                    tc = by_service[tc - 10000];
+                } else if (tc >= 1 && tc <= 3) tc = old[tc];
+                else if (tc < 0 || tc > 900 || tc % 100) return 22; // SO_VALID_TC
+                options[key] = tc;
+            }
+        } else if (name == 0x1087) { // SO_RECV_TRAFFIC_CLASS: SOF_RECV_TRAFFIC_CLASS, of use to datagrams alone
+            if (set) options[key] = value ? 0x4000 : 0;
         } else if (name == 0x1130) {
             if (set && (value < 0 || value > 4)) return 22;
             if (set) options[key] = value;

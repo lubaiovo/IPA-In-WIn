@@ -5136,12 +5136,20 @@ static BOOL binaryArchivesMiss(NSArray *archives, MTLPipelineOption options, NSE
 @protocol IPAMetalArchitectureSPI
 - (id)initWithCPUType:(int)type cpuSubtype:(int)subtype revision:(NSString *)revision;
 @end
+static NSData *stateKey(const void *info, size_t size, NSString *label) {
+    NSMutableData *key = [NSMutableData dataWithBytes:info length:size];
+    if (label) [key appendData:[label dataUsingEncoding:NSUTF8StringEncoding]];
+    return key;
+}
 @implementation IPAMetalDevice {
     dispatch_once_t _limitsOnce;
     NSString *_adapterName;
     NSUInteger _bufferLimit, _sharedBytes, _dedicatedBytes;
     uint64_t _registryID;
     BOOL _airPatches;
+    os_unfair_lock _statesLock;
+    NSMutableDictionary<NSData *, IPAMetalDepthStencil *> *_depthStates;
+    NSMapTable<NSData *, IPAMetalSampler *> *_samplers;
 }
 // The D3D12 adapter is created on first use. Devices in a non-graphics task
 // can be registered with Metal without opening a D3D12 command queue.
@@ -5991,21 +5999,41 @@ static void checkPipelineSPI(MTLRenderPipelineDescriptor *d) {
     IPAMetalSamplerInfo info = {(uint32_t)d.minFilter, (uint32_t)d.magFilter, (uint32_t)d.mipFilter,
         (uint32_t)d.maxAnisotropy, {(uint32_t)d.sAddressMode, (uint32_t)d.tAddressMode, (uint32_t)d.rAddressMode},
         (uint32_t)d.borderColor, (uint32_t)d.compareFunction, d.lodMinClamp, d.lodMaxClamp, !d.normalizedCoordinates};
-    IPAMetalSampler *state = [IPAMetalSampler new];
-    state.handle = ipa_bridge(IPAMetalNewSampler, (uintptr_t)&info, 0, 0);
-    state.descriptor = info;
-    state.device = (id)self;
-    state.label = d.label;
+    // As for the depth states below, but the driver's map holds its samplers weakly (WeakObjCPtr, 0x221655314).
+    NSData *key = stateKey(&info, sizeof info, d.label);
+    os_unfair_lock_lock(&_statesLock);
+    IPAMetalSampler *state = [_samplers objectForKey:key];
+    if (!state) {
+        state = [IPAMetalSampler new];
+        state.handle = ipa_bridge(IPAMetalNewSampler, (uintptr_t)&info, 0, 0);
+        state.descriptor = info;
+        state.device = (id)self;
+        state.label = d.label;
+        if (!_samplers) _samplers = [NSMapTable strongToWeakObjectsMapTable];
+        [_samplers setObject:state forKey:key];
+    }
+    os_unfair_lock_unlock(&_statesLock);
     return (id)state;
 }
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d {
     if (!d) unsupported("MTLDepthStencilDescriptor nil");
     IPAMetalDepthInfo info = {(uint32_t)d.depthCompareFunction, d.depthWriteEnabled,
         stencilFace(d.frontFaceStencil), stencilFace(d.backFaceStencil)};
-    IPAMetalDepthStencil *state = [IPAMetalDepthStencil new];
-    state.handle = ipa_bridge(IPAMetalNewDepthStencil, (uintptr_t)&info, 0, 0);
-    state.device = (id)self;
-    state.label = d.label;
+    // 21D61 AGXG16PFamilyDevice (0x2216613fc) keeps every state it makes, by the values of the descriptor and the label,
+    // and answers with the same object again. AppleMetalGLRenderer relies on it (0x21f180b6c): when two threads miss its
+    // own table, the second one's state replaces the first one's there, and the first thread goes on with its own.
+    NSData *key = stateKey(&info, sizeof info, d.label);
+    os_unfair_lock_lock(&_statesLock);
+    IPAMetalDepthStencil *state = _depthStates[key];
+    if (!state) {
+        state = [IPAMetalDepthStencil new];
+        state.handle = ipa_bridge(IPAMetalNewDepthStencil, (uintptr_t)&info, 0, 0);
+        state.device = (id)self;
+        state.label = d.label;
+        if (!_depthStates) _depthStates = [NSMutableDictionary new];
+        _depthStates[key] = state;
+    }
+    os_unfair_lock_unlock(&_statesLock);
     return (id)state;
 }
 - (id<MTLBuffer>)makeBuffer:(const void *)initial length:(NSUInteger)length options:(MTLResourceOptions)options heap:(IPAMetalHeap *)heap {

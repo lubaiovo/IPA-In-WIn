@@ -24,7 +24,7 @@ namespace {
 struct Decoder {
     std::mutex mutex; // one image at a time, with several threads
     astcenc_context* context = nullptr;
-    unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
     explicit Decoder(const AstcFormat& f) {
         astcenc_config config{};
         const auto profile = f.hdr ? ASTCENC_PRF_HDR : f.srgb ? ASTCENC_PRF_LDR_SRGB : ASTCENC_PRF_LDR;
@@ -50,7 +50,7 @@ void decode_astc(const AstcFormat& f, unsigned width, unsigned height, const uin
     const astcenc_swizzle swizzle{ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A};
     std::lock_guard lock(d.mutex);
     const unsigned threads = size < 64 * 1024 ? 1 : d.threads; // small images: the threads cost more than they save
-    astcenc_error results[8]{};
+    astcenc_error results[16]{};
     const auto work = [&](unsigned i) { results[i] = astcenc_decompress_image(d.context, blocks, size, &image, &swizzle, i); };
     if (threads == 1) work(0);
     else concurrency::parallel_for(0u, threads, work);

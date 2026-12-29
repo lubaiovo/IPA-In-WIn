@@ -1432,6 +1432,7 @@ def add_system_groups(suite, args, tree_settings):
             ("PVRTC", "metal_pvrtc.m", "1x1 mip and original compressed bytes verified"),
             ("ETC", "metal_etc.m", "150 GPU pixels, edge blocks and compressed bytes verified"),
             ("ASTC", "metal_astc.m", "49 GPU samples, edge block update, padded compressed readback, mip and slice verified"),
+            ("LargeBlocks", "metal_large_blocks.m", "PASS large block pictures"),
             ("Packed", "metal_packed.m", "four packed 16-bit formats verified by GPU samples and padded readback"),
             ("R8SRGB", "metal_r8_srgb.m", "R8 sRGB padded transfers, mip samples, linear filtering and render clear verified"),
             ("Heaps", "metal_heaps.m", "alias reuse, blit bytes, release accounting passed"),
@@ -2695,6 +2696,15 @@ def add_system_groups(suite, args, tree_settings):
                              "--exec-timeout-ms", "30000", "--", "dev.ipaworkbench.native.nativeglesoffscreen")
         check("gles-render-to-texture-mipmaps-scissor-and-point-sprites",
               "gles offscreen verified" in result.stdout + result.stderr, (result.stdout + result.stderr)[-500:])
+        # Two threads, each with a context, make the same new depth and stencil state at once.
+        threads = build_system_sample("NativeGLESThreads", "gles_threads.m", *uikit, "-framework", "OpenGLES", "-framework", "Metal")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            result = execute("gles-threads", scene_host, "--client-app", threads, "--dyld-cache", args.cache, "--dyld-start",
+                             "--launchd-service", "com.apple.frontboard.systemappservices", "--device-state",
+                             Path(directory) / "device", "--shim", shim, "--hidden-window",
+                             "--exec-timeout-ms", "60000", "--", "dev.ipaworkbench.native.nativeglesthreads")
+        check("gles-two-threads-share-depth-and-sampler-states",
+              result.returncode == 0 and "PASS gles threads" in result.stdout, (result.stdout + result.stderr)[-900:])
         # The same API on the screen: the images that a thread presents to a
         # CAEAGLLayer show one after the other, red, green and blue with a black
         # lower left quarter, in their place of the white window. Then nothing
@@ -4775,7 +4785,7 @@ def descriptors(check, execute, args):
     check("route-socket-attach", result.returncode == 0 and
           "routing socket: peer, loopback, buffers, readiness and close" in result.stdout, result.stdout + result.stderr[-1000:])
     get_route = build_system_sample("NativeRouteGet", "route_get.c")
-    for mode, extra, expected in (("offline", (), "offline ESRCH"), ("online", ("--network", "--", "online"), "online dump")):
+    for mode, extra, expected in (("offline", (), "offline loopback"), ("online", ("--network", "--", "online"), "online dump")):
         result = execute("route-get-" + mode, get_route, "--dyld-cache", args.cache, "--dyld-start", *extra)
         check("route-get-" + mode, result.returncode == 0 and
               f"route get: {expected} and delivery" in result.stdout, result.stdout + result.stderr[-1000:])

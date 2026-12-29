@@ -144,6 +144,7 @@ void Studio::openPage(const QString &name) {
             if (!lib.runnerKnows(("--" + sense).toUtf8().constData()))
                 visible.removeIf([&](const Part &part) { return part.id == sense; });
         auto *sidebar = new Sidebar(visible, device, name.section('/', 0, 0), left.section('/', 0, 0));
+        sidebar->setObjectName("settingsParts");
         // The page goes away with this list, so let its own event end first.
         sidebar->changed = [this, whole](const QString &id) { QTimer::singleShot(0, whole, [this, id] { openPage(id); }); };
         list.flow->addWidget(sidebar, 1);
@@ -237,6 +238,8 @@ std::optional<QJsonObject> Studio::change(const QString &path, const QJsonObject
         QDir().mkpath(QFileInfo(path).absolutePath());
         saveObject(path, now);
         present(grid->currentItem());
+        if (auto *sidebar = findChild<QWidget *>("settingsParts"))
+            static_cast<Sidebar *>(sidebar)->setDevice(currentScreen(lib));
         toast->say("已保存，下次打开应用时生效", 2200);
         return now;
     } catch (const std::exception &e) {

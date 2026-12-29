@@ -53,6 +53,16 @@ int main(int argc, char **argv) {
     int mask = 0; socklen_t mask_size = 4;
     CHECK(!setsockopt(fd,SOL_SOCKET,0x20000,&one,4));
     CHECK(!getsockopt(fd,SOL_SOCKET,0x20000,&mask,&mask_size) && mask == 0x20000);
+    // SO_TRAFFIC_CLASS and SO_RECV_TRAFFIC_CLASS, SO_DEBUG, SO_USELOOPBACK: set, value read back or the error.
+    static const int kept[][3] = {{0x1086,200,200}, {0x1086,1,200}, {0x1086,3,800}, {0x1086,10005,600}, {0x1086,0,0},
+                                  {0x1087,1,0x4000}, {0x1087,0,0}, {1,5,1}, {1,0,0}, {0x40,1,0x40}, {0x40,0,0}};
+    for (unsigned i = 0; i < sizeof kept / sizeof *kept; ++i) {
+        mask = -1;
+        CHECK(!setsockopt(fd, SOL_SOCKET, kept[i][0], &kept[i][1], 4));
+        CHECK(!getsockopt(fd, SOL_SOCKET, kept[i][0], &mask, &mask_size) && mask == kept[i][2]);
+    }
+    static const int wrong[] = {-1, 4, 150, 1000, 10009};
+    for (unsigned i = 0; i < 5; ++i) ERR(setsockopt(fd, SOL_SOCKET, 0x1086, &wrong[i], 4), EINVAL);
     CHECK(!option(fd, TCP_NODELAY, 1) && get(fd, TCP_NODELAY) == 1);
     CHECK(!setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, 4));
     unsigned id = 9;

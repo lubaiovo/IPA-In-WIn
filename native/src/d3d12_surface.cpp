@@ -1,6 +1,7 @@
 #include "d3d12_surface.h"
 #include "metal_wide.h"
 #include "d3d12_surface_capacity.h"
+#include "graphics_driver.h"
 #include "gpu_fence.h"
 #include "frame_capture_pixels.h"
 #include "frame_capture_rows.h"
@@ -89,6 +90,7 @@ Microsoft::WRL::ComPtr<ID3D12Device> D3D12Surface::create_device() {
             thorough->SetEnableGPUBasedValidation(TRUE);
     });
     Ptr<IDXGIAdapter> adapter;
+    std::unique_lock driver(graphics_driver_mutex);
     if (GetEnvironmentVariableW(L"IPA_D3D12_WARP", nullptr, 0)) {
         Ptr<IDXGIFactory4> factory;
         checked(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2");
@@ -96,6 +98,7 @@ Microsoft::WRL::ComPtr<ID3D12Device> D3D12Surface::create_device() {
     }
     Ptr<ID3D12Device> device;
     checked(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "D3D12CreateDevice");
+    driver.unlock();
     // IPA_D3D12_DEBUG: the debug layer's warnings and errors go to stderr
     // as they happen, with the device that made the call.
     Ptr<ID3D12InfoQueue1> messages;

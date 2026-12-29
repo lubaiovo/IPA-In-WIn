@@ -597,10 +597,10 @@ DXGI_FORMAT MetalGraphics::texture_format(uint32_t format) {
     case 34: return DXGI_FORMAT_R8G8_SINT;
     // MTLPixelFormat.h packed 16-bit formats. MoltenVK MVKPixelFormats.mm
     // also maps 40/41/42/43 to Vulkan R5G6B5/R5G5B5A1/R4G4B4A4/A1R5G5B5.
-    // DXGI stores alpha in the high bits; re-pack 41 and 42 on CPU transfer.
+    // DXGI stores alpha in the high bits; re-pack 41 on CPU transfer. 42 is expanded (metal_compact.h).
     case 40: return DXGI_FORMAT_B5G6R5_UNORM;
     case 41: case 43: return DXGI_FORMAT_B5G5R5A1_UNORM;
-    case 42: return DXGI_FORMAT_B4G4R4A4_UNORM;
+    case metal_abgr4: return DXGI_FORMAT_R8G8B8A8_UNORM;
     case 53: return DXGI_FORMAT_R32_UINT;
     case 54: return DXGI_FORMAT_R32_SINT;
     case 55: return DXGI_FORMAT_R32_FLOAT;
@@ -1631,7 +1631,7 @@ void MetalGraphics::attach_surface(uint64_t id, uint64_t address, uint64_t row, 
     // 1536 at 1290x2796). Never infer the alpha base from the color pitch.
     const bool dual = metal_xr_dual(d.format);
     if (d.type != 2 || d.levels != 1 || d.array_length != 1 || d.samples != 1 ||
-        !address || !row || (d.format >= 130 && !metal_xr(d.format) && !metal_422(d.format)) || d.format == 41 || d.format == 42 ||
+        !address || !row || (d.format >= 130 && !metal_xr(d.format) && !metal_422(d.format)) || d.format == 41 ||
         !d.height || row > UINT64_MAX / d.height || !mem.check(address, row * (d.height - 1) + 1, kProtRead) || // transfers check the texels themselves
         dual != bool(alpha) || (dual && (alpha < address || alpha - address < row * d.height ||
             row < uint64_t(d.width) * 4 || alpha_row < d.width || alpha_row > UINT64_MAX / d.height ||
@@ -1689,7 +1689,7 @@ void MetalGraphics::link_buffer_texture(uint64_t id, uint64_t buffer, uint64_t o
     UINT rows = 0;
     UINT64 row_size = 0, total = 0;
     device_->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &rows, &row_size, &total);
-    if (metal_short_srgb(f)) row_size = desc.Width * compact_bytes(f);
+    if (metal_compact(f)) row_size = desc.Width * compact_bytes(f);
     if (metal_xr(f) && !metal_xr_64(f)) row_size = desc.Width * 4;
     if (!rows || !row_size || row < row_size || offset > b.length || row_size > b.length - offset ||
         (rows - 1) > (b.length - offset - row_size) / row)
@@ -1729,6 +1729,13 @@ void MetalGraphics::convert_linear(ID3D12GraphicsCommandList* list, PendingComma
             void convert(uint3 id : SV_DispatchThreadID) {
                 uint x = id.x, row = id.y * pitch;
                 if (x >= width || id.y >= height) return;
+                if (shift == 34) { // A1BGR5: alpha moves between the lowest and the highest bit
+                    if (x*2 >= width) return;
+                    uint p = src.Load(row + x*4);
+                    dst.Store(row + x*4, upload ? ((p >> 1) & 0x7fff7fff) | ((p & 0x10001) << 15)
+                                                : ((p << 1) & 0xfffefffe) | ((p >> 15) & 0x10001));
+                    return;
+                }
                 if (bytes < 4) {
                     uint n = 4 / bytes;
                     if (x * n >= width) return;
@@ -1736,8 +1743,14 @@ void MetalGraphics::convert_linear(ID3D12GraphicsCommandList* list, PendingComma
                     if (upload) word = src.Load(row + x*4);
                     for (uint i = 0; i < n && x*n+i < width; ++i) {
                         uint pixel = row + 4*(x*n+i);
-                        if (upload) dst.Store(pixel, 0xff000000 | ((word >> (i*bytes*8)) & mask));
-                        else word |= (src.Load(pixel) & mask) << (i*bytes*8);
+                        uint v = upload ? (word >> (i*bytes*8)) & mask : src.Load(pixel);
+                        if (shift == 33) { // ABGR4, as compact_unpack and compact_pack
+                            uint4 c = upload ? (uint4(v >> 12, v >> 8, v >> 4, v) & 15) * 17
+                                             : ((uint4(v, v >> 8, v >> 16, v >> 24) & 255) * 15 + 127) / 255;
+                            v = upload ? c.r | (c.g << 8) | (c.b << 16) | (c.a << 24) : (c.r << 12) | (c.g << 8) | (c.b << 4) | c.a;
+                        } else if (upload) v |= 0xff000000;
+                        if (upload) dst.Store(pixel, v);
+                        else word |= (v & mask) << (i*bytes*8);
                     }
                     if (!upload) dst.Store(row + x*4, word);
                     return;
@@ -1781,10 +1794,11 @@ void MetalGraphics::convert_linear(ID3D12GraphicsCommandList* list, PendingComma
         check(device_->CreateComputePipelineState(&state, IID_PPV_ARGS(&linear_conversion_)), "Linear conversion pipeline");
     }
     const auto f = t.descriptor.format;
-    const UINT bpp = metal_short_srgb(f) ? compact_bytes(f) : metal_xr_64(f) ? 8 : 4;
+    const UINT bpp = f == 41 ? 2 : metal_compact(f) ? compact_bytes(f) : metal_xr_64(f) ? 8 : 4;
     const auto& s = *t.shared;
     const auto& box = layout.Footprint;
-    const UINT constants[] = {box.Width, box.Height, box.RowPitch, bpp, f == metal_bgr10a2 ? 32u : metal_xr_srgb(f) ? 16u : 0u, UINT(upload)};
+    const UINT constants[] = {box.Width, box.Height, box.RowPitch, bpp, f == metal_bgr10a2 ? 32u :
+        f == metal_abgr4 ? 33u : f == 41 ? 34u : metal_xr_srgb(f) ? 16u : 0u, UINT(upload)};
     auto desc = buffer_desc(size);
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     std::shared_ptr<Placement> none;
@@ -1834,7 +1848,7 @@ void MetalGraphics::sync_linear(ID3D12GraphicsCommandList* list, PendingCommands
     auto* memory = writable(b);
     activate(list, memory, b.activate);
     activate(list, t.resource.Get(), t.shared->activate);
-    if (metal_wide_conversion(t.descriptor.format) || metal_short_srgb(t.descriptor.format))
+    if (metal_wide_conversion(t.descriptor.format) || metal_compact(t.descriptor.format) || t.descriptor.format == 41)
         return convert_linear(list, pending, t, to_texture, states, memory, footprint, total);
     const auto staging_desc = buffer_desc(total);
     Ptr<ID3D12Resource> staging;
@@ -2593,7 +2607,7 @@ bool MetalGraphics::copy_stays_on_gpu(const IPAMetalBufferTextureCopy& c) {
     const auto desc = t.resource->GetDesc();
     const auto& r = c.region;
     if (b.shared_address || c.options || metal_compact(format) || metal_wide_conversion(format) ||
-        etc_format(format) || astc_format(format) || (format >= 160 && format <= 167) || format == 41 || format == 42 ||
+        etc_format(format) || astc_format(format) || (format >= 160 && format <= 167) || format == 41 ||
         (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || t.descriptor.samples != 1 ||
         c.offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT || !r.row_stride || r.row_stride % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
         return false;
@@ -3774,7 +3788,6 @@ void MetalGraphics::transfer_compressed_blocks(Texture& t, const IPAMetalTransfe
     const unsigned block_width = astc ? astc->width : 4;
     const unsigned block_height = astc ? astc->height : 4;
     const unsigned block_bytes = astc ? 16 : etc->block_bytes;
-    const unsigned texel_bytes = astc ? astc->texel() : etc->texel_bytes;
     const std::string codec = astc ? "ASTC" : "ETC2/EAC";
     const auto desc = t.resource->GetDesc();
     const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
@@ -3790,34 +3803,29 @@ void MetalGraphics::transfer_compressed_blocks(Texture& t, const IPAMetalTransfe
     if (pitch < row || pitch > UINT32_MAX || (!r.row_stride && rows > 1 && host.empty()) || (r.depth > 1 && (r.image_stride < last || r.image_stride > UINT32_MAX)) ||
         (host.empty() ? !r.bytes : last + (r.depth - 1) * r.image_stride > host.size()))
         throw std::invalid_argument(codec + " transfer bytes or row stride");
-    // The original blocks are kept for getBytes after a CPU upload.
+    // The original blocks are kept for getBytes, and for store_region.
     const size_t mip_row = geometry->mip_row_bytes, mip_rows = geometry->mip_rows;
     const size_t first = geometry->first;
     auto& mip = t.shared->compressed_mips[r.level + r.slice * desc.MipLevels];
     if (!upload && mip.empty()) throw std::invalid_argument(codec + " readback of blocks written by the GPU");
-    const bool keep = etc.has_value() || (!into && host.empty());
-    if (keep && mip.empty()) mip.resize(mip_row * mip_rows * d);
-    std::vector<uint8_t> blocks(row * rows), texels(upload ? size_t(r.width) * r.height * texel_bytes : 0);
+    if (mip.empty()) mip.resize(mip_row * mip_rows * d);
     for (UINT z = 0; z < r.depth; ++z) {
         const uint64_t from = z * r.image_stride;
         for (size_t y = 0; y < rows; ++y) {
-            uint8_t* kept = mip.empty() ? nullptr : mip.data() + (r.z + z) * mip_row * mip_rows + first + y * mip_row;
-            uint8_t* packed = blocks.data() + y * row;
+            uint8_t* kept = mip.data() + (r.z + z) * mip_row * mip_rows + first + y * mip_row;
             const bool ok = upload
-                ? (host.empty() ? mem.device_read(pages, r.bytes + from + y * pitch, packed, row) : (std::memcpy(packed, host.data() + from + y * pitch, row), true))
+                ? (host.empty() ? mem.device_read(pages, r.bytes + from + y * pitch, kept, row) : (std::memcpy(kept, host.data() + from + y * pitch, row), true))
                 : (host.empty() ? mem.device_write(pages, r.bytes + from + y * pitch, kept, row) : (std::memcpy(host.data() + from + y * pitch, kept, row), true));
             if (!ok) throw std::invalid_argument(codec + " transfer guest bytes");
-            if (upload && kept) std::memcpy(kept, packed, row);
         }
         if (!upload) continue;
-        if (astc) decode_astc(*astc, r.width, r.height, blocks.data(), blocks.size(), texels.data());
-        else decode_etc(t.descriptor.format, r.width, r.height, blocks.data(), texels.data());
+        const auto stored = store_region(t, r.level, mip.data() + (r.z + z) * mip_row * mip_rows, r.x, r.y, r.width, r.height);
         auto plain = r;
-        plain.z = r.z + z;
-        plain.depth = 1;
-        plain.row_stride = uint64_t(r.width) * texel_bytes;
+        plain.x = stored.x, plain.y = stored.y, plain.z = r.z + z;
+        plain.width = stored.width, plain.height = stored.height, plain.depth = 1;
+        plain.row_stride = stored.row;
         plain.image_stride = 0;
-        transfer_pixels(t, plain, mem, true, texels, into);
+        transfer_pixels(t, plain, mem, true, {stored.bytes.get(), stored.size}, into);
     }
 }
 
@@ -3848,13 +3856,13 @@ void MetalGraphics::transfer_data(Texture& t, const IPAMetalTransfer& r, GuestMe
         else if (!mem.write(r.bytes, compressed.data(), compressed.size())) throw std::invalid_argument("PVRTC getBytes destination");
         return;
     }
-    std::vector<uint8_t> stream(compressed_size), rgba(layout.rgba_bytes);
+    std::vector<uint8_t> stream(compressed_size);
     if (!host.empty()) std::memcpy(stream.data(), host.data(), stream.size());
     else if (!mem.read(r.bytes, stream.data(), stream.size())) throw std::invalid_argument("PVRTC replaceRegion input");
-    decode_pvrtc_mip(format, w, h, stream, rgba);
+    const auto stored = store_region(t, r.level, stream.data(), 0, 0, w, h);
     auto region = r;
-    region.row_stride = uint64_t(w)*4;
-    transfer_pixels(t, region, mem, true, rgba, into);
+    region.row_stride = stored.row;
+    transfer_pixels(t, region, mem, true, {stored.bytes.get(), stored.size}, into);
     compressed = std::move(stream);
 }
 
@@ -3901,9 +3909,11 @@ void MetalGraphics::transfer_pixels(Texture& t, const IPAMetalTransfer& r, Guest
     // Ask D3D12 for its copy layout for just the requested box. Copy only
     // logical bytes in each row; both Metal row padding and image padding
     // belong to the caller.
+    // Direct3D copies whole BC blocks, also at the edge of a small level.
+    const UINT copied_width = bc ? (r.width + 3) & ~3u : r.width, copied_height = bc ? (r.height + 3) & ~3u : r.height;
     auto box_desc = desc;
-    box_desc.Width = r.width;
-    box_desc.Height = r.height;
+    box_desc.Width = copied_width;
+    box_desc.Height = copied_height;
     box_desc.DepthOrArraySize = UINT16(r.depth);
     box_desc.MipLevels = 1;
     box_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -3982,7 +3992,7 @@ void MetalGraphics::transfer_pixels(Texture& t, const IPAMetalTransfer& r, Guest
         check(device_->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
             nullptr, IID_PPV_ARGS(&staging)), "MTLTexture staging buffer");
     }
-    const int alpha_bits = t.descriptor.format == 41 ? 1 : t.descriptor.format == 42 ? 4 : 0;
+    const int alpha_bits = t.descriptor.format == 41 ? 1 : 0;
     std::vector<uint8_t> packed(alpha_bits || compact || wide || planar ? size_t(row_bytes) : 0);
     std::vector<uint8_t> uv(planar ? uv_bytes : 0);
     std::vector<uint8_t> opacity(dual ? r.width : 0);
@@ -4082,10 +4092,10 @@ void MetalGraphics::transfer_pixels(Texture& t, const IPAMetalTransfer& r, Guest
     auto state = upload ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE;
     commands.transition(texture, D3D12_RESOURCE_STATE_COMMON, state, subresource);
     if (upload) {
-        D3D12_BOX box{0, 0, 0, r.width, r.height, r.depth};
+        D3D12_BOX box{0, 0, 0, copied_width, copied_height, r.depth};
         commands.list->CopyTextureRegion(&tex, r.x, r.y, r.z, &cpu, depth_stencil ? nullptr : &box);
     } else {
-        D3D12_BOX box{r.x,r.y,r.z,r.x+r.width,r.y+r.height,r.z+r.depth};
+        D3D12_BOX box{r.x,r.y,r.z,r.x+copied_width,r.y+copied_height,r.z+r.depth};
         commands.list->CopyTextureRegion(&cpu, 0, 0, 0, &tex, depth_stencil ? nullptr : &box);
     }
     commands.transition(texture, state, D3D12_RESOURCE_STATE_COMMON, subresource);

@@ -5,12 +5,16 @@
 #include "texture_copy_subresource.h"
 #include "texture_sample_view_plan.h"
 #include "astc.h"
+#include "bc7_encode.h"
 #include "etc.h"
+#include "pvrtc_decode.h"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <ppl.h>
 #include <sstream>
 #include <stdexcept>
 
@@ -59,6 +63,184 @@ bool compatible_storage_formats(uint32_t a, uint32_t b) {
     // compressed formats. Only the original format and its sRGB twin share blocks.
     return a >= 178 && a <= 183 && (a & ~1u) == (b & ~1u);
 }
+bool pvrtc_format(uint32_t format) { return format >= 160 && format <= 167; }
+// ASTC and ETC2: blocks in rows, each on its own.
+struct BlockShape { uint32_t width, height, bytes; bool operator==(const BlockShape&) const = default; };
+std::optional<BlockShape> block_shape(uint32_t format) {
+    if (const auto astc = astc_format(format)) return BlockShape{astc->width, astc->height, 16};
+    if (const auto etc = etc_format(format)) return BlockShape{4, 4, etc->block_bytes};
+    return {};
+}
+UINT level_width(const D3D12_RESOURCE_DESC& desc, UINT level) { return std::max(1u, UINT(desc.Width) >> level); }
+UINT level_height(const D3D12_RESOURCE_DESC& desc, UINT level) { return std::max(1u, desc.Height >> level); }
+}
+
+bool MetalGraphics::recompressed(const IPAMetalTextureDescriptor& info) {
+    static const bool wanted = bc7_available() && !GetEnvironmentVariableW(L"IPA_D3D12_PLAIN_BLOCKS", nullptr, 0); // to compare
+    // Direct3D: the sides of a block compressed texture are multiples of four. Small pictures stay exact.
+    const bool flat = info.type == 2 || info.type == 3 || info.type == 5 || info.type == 6;
+    if (!wanted || !flat || info.samples != 1 || (info.width | info.height) % 4 ||
+        uint64_t(info.width) * info.height * slices_of(info) < 512 * 512) return false;
+    const auto astc = astc_format(info.format);
+    return astc ? !astc->hdr : (info.format >= 178 && info.format <= 183) || pvrtc_format(info.format); // ETC2 with RGB
+}
+
+bool MetalGraphics::recompressed(uint32_t format, DXGI_FORMAT storage) {
+    return format_family(storage) == DXGI_FORMAT_BC7_TYPELESS && format != 152 && format != 153;
+}
+
+DXGI_FORMAT MetalGraphics::view_format(uint32_t format, DXGI_FORMAT storage) {
+    const auto plain = texture_format(format);
+    if (!recompressed(format, storage)) return plain;
+    return plain == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_BC7_UNORM_SRGB : plain == DXGI_FORMAT_R8G8B8A8_UNORM ? DXGI_FORMAT_BC7_UNORM : plain;
+}
+
+MetalGraphics::StoredRegion MetalGraphics::store_region(const Texture& t, UINT level, const uint8_t* kept,
+                                                        uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+    const auto desc = t.resource->GetDesc();
+    const uint32_t format = t.descriptor.format, w = level_width(desc, level), h = level_height(desc, level);
+    const bool bc7 = recompressed(format, desc.Format);
+    StoredRegion out{x, y, width, height};
+    if (bc7) {
+        out.x = x & ~3u, out.y = y & ~3u;
+        out.width = std::min(w, (x + width + 3) & ~3u) - out.x;
+        out.height = std::min(h, (y + height + 3) & ~3u) - out.y;
+    }
+    // The texels of the blocks that cover it.
+    uint32_t left = 0, top = 0, right = w, bottom = h, texel = 4;
+    std::unique_ptr<uint8_t[]> texels;
+    if (pvrtc_format(format)) { // a word depends on its neighbours: always whole levels
+        const auto layout = pvrtc_mip_layout(format, w, h);
+        texels = std::make_unique_for_overwrite<uint8_t[]>(layout.rgba_bytes);
+        decode_pvrtc_mip(format, w, h, {kept, layout.compressed_bytes}, {texels.get(), layout.rgba_bytes});
+        if (out.x || out.y || out.width != w || out.height != h) throw std::invalid_argument("PVRTC region of a level");
+    } else {
+        const auto shape = *block_shape(format);
+        const auto astc = astc_format(format);
+        const auto up = [](uint32_t v, uint32_t step) { return (v + step - 1) / step * step; };
+        left = out.x / shape.width * shape.width, right = std::min(w, up(out.x + out.width, shape.width));
+        top = out.y / shape.height * shape.height, bottom = std::min(h, up(out.y + out.height, shape.height));
+        texel = astc ? astc->texel() : etc_format(format)->texel_bytes;
+        const size_t mip_row = size_t(up(w, shape.width) / shape.width) * shape.bytes, row = size_t(up(right - left, shape.width) / shape.width) * shape.bytes;
+        const uint32_t rows = up(bottom - top, shape.height) / shape.height;
+        const uint8_t* blocks = kept + top / shape.height * mip_row + size_t(left / shape.width) * shape.bytes;
+        std::unique_ptr<uint8_t[]> packed;
+        if (row != mip_row) {
+            packed = std::make_unique_for_overwrite<uint8_t[]>(row * rows);
+            for (uint32_t i = 0; i < rows; ++i) std::memcpy(packed.get() + i * row, blocks + i * mip_row, row);
+            blocks = packed.get();
+        }
+        const size_t pitch = size_t(right - left) * texel;
+        texels = std::make_unique_for_overwrite<uint8_t[]>(pitch * (bottom - top));
+        if (astc) decode_astc(*astc, right - left, bottom - top, blocks, row * rows, texels.get());
+        else {
+            const uint32_t strip = row * rows < 64 * 1024 ? rows : 16; // block rows of one thread
+            concurrency::parallel_for(0u, rows, strip, [&](uint32_t first) {
+                const uint32_t from = first * shape.height, to = std::min(bottom - top, (first + strip) * shape.height);
+                decode_etc(format, right - left, to - from, blocks + first * row, texels.get() + from * pitch);
+            });
+        }
+    }
+    const uint64_t pitch = uint64_t(right - left) * texel;
+    if (!bc7) {
+        out.row = pitch;
+        out.size = size_t(pitch * (bottom - top));
+        out.bytes = std::move(texels);
+        return out;
+    }
+    out.row = uint64_t((out.width + 3) / 4) * 16;
+    out.size = size_t(out.row * ((out.height + 3) / 4));
+    out.bytes = std::make_unique_for_overwrite<uint8_t[]>(out.size);
+    encode_bc7(texels.get() + (out.y - top) * pitch + uint64_t(out.x - left) * 4, out.width, out.height, pitch, out.bytes.get(), out.row);
+    return out;
+}
+
+void MetalGraphics::record_region(ID3D12GraphicsCommandList* list, std::vector<Ptr<ID3D12Resource>>& temporaries, Texture& t,
+                                  UINT level, UINT slice, UINT z, const StoredRegion& region) {
+    const auto desc = t.resource->GetDesc();
+    const UINT step = recompressed(t.descriptor.format, desc.Format) ? 4 : 1;
+    const UINT width = (region.width + step - 1) / step * step, height = (region.height + step - 1) / step * step;
+    const UINT pitch = UINT((region.row + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~uint64_t(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1));
+    const auto rows = region.size / region.row;
+    const D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = pitch * rows;
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    Ptr<ID3D12Resource> bytes;
+    check(device_->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&bytes)),
+          "Create Metal block copy buffer");
+    void* mapped;
+    const D3D12_RANGE none{};
+    check(bytes->Map(0, &none, &mapped), "Map Metal block copy buffer");
+    for (size_t i = 0; i < rows; ++i) std::memcpy(static_cast<uint8_t*>(mapped) + i * pitch, region.bytes.get() + i * region.row, size_t(region.row));
+    bytes->Unmap(0, nullptr);
+    ResourceStates states;
+    states.use(t.resource.Get(), {level, 1, slice, 1}, D3D12_RESOURCE_STATE_COPY_DEST);
+    states.flush(list);
+    D3D12_TEXTURE_COPY_LOCATION write{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, read{bytes.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    write.SubresourceIndex = level + slice * desc.MipLevels;
+    read.PlacedFootprint = {0, {view_format(t.descriptor.format, desc.Format), width, height, 1, pitch}};
+    list->CopyTextureRegion(&write, region.x, region.y, z, &read, nullptr);
+    states.finish(list);
+    temporaries.push_back(std::move(bytes)); // until the list has run
+}
+
+bool MetalGraphics::copy_kept_blocks(ID3D12GraphicsCommandList* list, std::vector<Ptr<ID3D12Resource>>& temporaries, Texture& source, UINT source_level,
+                                     UINT source_slice, Texture& destination, UINT destination_level, UINT destination_slice, const IPAMetalTextureCopy& c) {
+    const auto from = source.resource->GetDesc(), to = destination.resource->GetDesc();
+    const uint32_t format = destination.descriptor.format;
+    const UINT from_index = source_level + source_slice * from.MipLevels, to_index = destination_level + destination_slice * to.MipLevels;
+    const uint32_t from_size[]{level_width(from, source_level), level_height(from, source_level)}, to_size[]{level_width(to, destination_level), level_height(to, destination_level)};
+    // Direct3D copies between equal formats. BC7 moves in blocks of four texels, whatever the size of the Metal ones.
+    bool apart = format_family(from.Format) != format_family(to.Format);
+    if (recompressed(format, to.Format))
+        for (int i = 0; i < 2; ++i) apart = apart || (c.from[i] | c.to[i]) % 4 || (c.size[i] % 4 && c.to[i] + c.size[i] != to_size[i]);
+    auto& levels = source.shared->compressed_mips;
+    const auto original = levels.find(from_index);
+    if (pvrtc_format(format)) {
+        const bool whole = !c.from[0] && !c.from[1] && !c.to[0] && !c.to[1] && c.size[0] == from_size[0] && c.size[1] == from_size[1] &&
+                           c.size[0] == to_size[0] && c.size[1] == to_size[1];
+        if (apart && !whole) throw std::invalid_argument("PVRTC copy of a part of a level between textures of different size");
+        std::vector<uint8_t> stream;
+        if (whole && original != levels.end()) stream = original->second;
+        if (apart && stream.empty()) stream.resize(pvrtc_mip_layout(format, to_size[0], to_size[1]).compressed_bytes);
+        if (apart) record_region(list, temporaries, destination, destination_level, destination_slice, 0,
+                                 store_region(destination, destination_level, stream.data(), 0, 0, to_size[0], to_size[1]));
+        destination.shared->compressed_mips.erase(to_index);
+        if (!stream.empty()) destination.shared->compressed_mips.emplace(to_index, std::move(stream));
+        return apart;
+    }
+    const auto shape = block_shape(format);
+    if (!shape) return false;
+    if (original == levels.end() && !apart) { // never written, or by the graphics processor
+        destination.shared->compressed_mips.erase(to_index);
+        return false;
+    }
+    const auto count = [](uint32_t texels, uint32_t step) { return size_t(texels + step - 1) / step; };
+    const auto place = [&](const uint32_t* size, const uint32_t* at, uint32_t z) { // of a block in the kept bytes
+        const size_t row = count(size[0], shape->width) * shape->bytes, plane = row * count(size[1], shape->height);
+        return std::pair{z * plane + at[1] / shape->height * row + size_t(at[0] / shape->width) * shape->bytes, row};
+    };
+    const size_t row = count(c.size[0], shape->width) * shape->bytes, rows = count(c.size[1], shape->height);
+    std::vector<uint8_t> moved(row * rows * c.size[2]); // the two may be one level
+    if (original != levels.end())
+        for (uint32_t z = 0; z < c.size[2]; ++z) {
+            const auto [at, stride] = place(from_size, c.from, c.from[2] + z);
+            for (size_t i = 0; i < rows; ++i) std::memcpy(moved.data() + (z * rows + i) * row, original->second.data() + at + i * stride, row);
+        }
+    auto& mip = destination.shared->compressed_mips[to_index];
+    const uint32_t depth = to.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? std::max(1u, UINT(to.DepthOrArraySize) >> destination_level) : 1u;
+    if (mip.empty()) mip.resize(count(to_size[0], shape->width) * count(to_size[1], shape->height) * shape->bytes * depth);
+    for (uint32_t z = 0; z < c.size[2]; ++z) {
+        const auto [at, stride] = place(to_size, c.to, c.to[2] + z);
+        for (size_t i = 0; i < rows; ++i) std::memcpy(mip.data() + at + i * stride, moved.data() + (z * rows + i) * row, row);
+        const uint32_t origin[2]{};
+        if (apart) record_region(list, temporaries, destination, destination_level, destination_slice, c.to[2] + z,
+                                 store_region(destination, destination_level, mip.data() + place(to_size, origin, c.to[2] + z).first, c.to[0], c.to[1], c.size[0], c.size[1]));
+    }
+    return apart;
 }
 
 D3D12_RESOURCE_DESC MetalGraphics::texture_desc(const IPAMetalTextureDescriptor& info) {
@@ -95,7 +277,7 @@ D3D12_RESOURCE_DESC MetalGraphics::texture_desc(const IPAMetalTextureDescriptor&
     desc.DepthOrArraySize = UINT16(slices);
     desc.MipLevels = UINT16(info.levels);
     desc.SampleDesc.Count = info.samples;
-    desc.Format = texture_format(info.format);
+    desc.Format = recompressed(info) ? view_format(info.format, DXGI_FORMAT_BC7_TYPELESS) : texture_format(info.format);
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{desc.Format};
     check(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)), "D3D12 format support");
     const bool depth = info.format == 250 || info.format == 252 || info.format == 253 || info.format == 260 || info.format == 261;
@@ -104,7 +286,7 @@ D3D12_RESOURCE_DESC MetalGraphics::texture_desc(const IPAMetalTextureDescriptor&
     const auto family = format_family(desc.Format);
     if (depth || (info.usage & 16) || srgb_pair(family)) desc.Format = family;
     if (depth) desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-    // Render targets of the packed 16-bit formats and of RGB9E5 are optional in
+    // Render targets of B5G6R5, B5G5R5A1 and RGB9E5 are optional in
     // D3D12. OpenGL ES asks for them on every texture (21D61 AppleMetalGLRenderer),
     // nearly always only to sample it: render_view below stops if one is drawn to.
     else if (!pvrtc && !blocks && (!info.usage || (info.usage & 4)) &&
@@ -372,7 +554,7 @@ uint64_t MetalGraphics::new_texture_view(uint64_t parent, const IPAMetalTextureV
     const auto kept = astc_format(base.descriptor.format), seen = astc_format(v.info.format);
     if (kept && seen && kept->hdr && !seen->hdr && !seen->srgb && kept->width == seen->width && kept->height == seen->height)
         t.descriptor.format = base.descriptor.format;
-    const auto format = texture_format(t.descriptor.format);
+    const auto format = view_format(t.descriptor.format, desc.Format);
     if (!compatible_storage_formats(base.descriptor.format, t.descriptor.format) ||
         (format != desc.Format && format_family(format) != desc.Format &&
          !(base.shared->r32_uint_view && format == DXGI_FORMAT_R32_UINT)))
@@ -462,7 +644,7 @@ ID3D12DescriptorHeap* MetalGraphics::texture_srv(Texture& t, bool kept) {
         case 260: v.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
         // Stencil8 and X32_Stencil8 read the stencil plane as an unsigned red.
         case 253: case 261: v.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT; plane = 1; break;
-        default: v.Format = texture_format(info.format);
+        default: v.Format = view_format(info.format, t.resource->GetDesc().Format);
         }
         auto representation = texture_sample_view::Representation::Regular;
         if (info.format == 253 || info.format == 261) representation = texture_sample_view::Representation::StencilGreen;
@@ -534,7 +716,7 @@ void MetalGraphics::keep_contents(ID3D12GraphicsCommandList* list, Texture& t, u
 // Whether a rasterizer ordered view can stand for a colour attachment in this
 // format: it reads and stores the values that the render target does.
 bool MetalGraphics::ordered_format(uint32_t format) const {
-    if (!ordered_attachments_ || metal_compact(format) || metal_alpha_one(format)) return false;
+    if (!ordered_attachments_ || (metal_compact(format) && format != metal_abgr4) || metal_alpha_one(format)) return false;
     const auto host = texture_format(format);
     if (uav_format(host) != host) return false; // sRGB
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{host};
@@ -616,9 +798,14 @@ void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, std::vector<Pt
     for (int i = 0; i < 2; ++i) c.size[i] = std::min(c.size[i], wanted[i]);
     if (metal_422(source.descriptor.format) && ((c.from[0] | c.to[0] | c.size[0]) & 1))
         throw std::invalid_argument("Metal 422 blit splits a pixel pair");
+    const auto blocks_from = block_shape(source.descriptor.format), blocks_to = block_shape(destination.descriptor.format);
+    const bool phone = (blocks_from && blocks_from == blocks_to) ||
+        (pvrtc_format(source.descriptor.format) && (source.descriptor.format & ~1u) == (destination.descriptor.format & ~1u));
+    // The same blocks of a large and of a small picture: one is stored as BC7 and the other as texels.
+    const bool mixed = phone && recompressed(source.descriptor.format, from.Format) != recompressed(destination.descriptor.format, to.Format);
     if (!compatible_storage_formats(source.descriptor.format, destination.descriptor.format) ||
         hidden || !inside(source, from, source_level, source_slice, c.from) || !inside(destination, to, destination_level, destination_slice, c.to) ||
-        format_family(from.Format) != format_family(to.Format) || from.SampleDesc.Count != to.SampleDesc.Count)
+        (!mixed && format_family(from.Format) != format_family(to.Format)) || from.SampleDesc.Count != to.SampleDesc.Count)
     {
         std::ostringstream detail;
         const auto side = [&](const Texture& t, const D3D12_RESOURCE_DESC& desc, UINT level, UINT slice, const uint32_t* origin) {
@@ -635,6 +822,7 @@ void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, std::vector<Pt
     const bool one_subresource = source.resource == destination.resource && from_index == to_index;
     activate(list, source.resource.Get(), source.shared->activate);
     activate(list, destination.resource.Get(), destination.shared->activate);
+    if (phone && copy_kept_blocks(list, temporaries, source, source_level, source_slice, destination, destination_level, destination_slice, c)) return;
     ResourceStates states;
     if (!one_subresource) {
         states.use(source.resource.Get(), {source_level, 1, source_slice, 1}, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -683,7 +871,6 @@ void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, std::vector<Pt
         list->CopyTextureRegion(&texture, c.to[0], c.to[1], c.to[2], &kept, &all);
         states.finish(list);
         temporaries.push_back(std::move(region)); // until the list has run
-        if (c.from[0] != c.to[0] || c.from[1] != c.to[1] || c.from[2] != c.to[2]) destination.shared->compressed_mips.erase(to_index);
         return;
     }
     for (UINT plane = 0; plane < (from.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? 2u : 1u); ++plane) {
@@ -694,15 +881,7 @@ void MetalGraphics::copy_texture(ID3D12GraphicsCommandList* list, std::vector<Pt
         list->CopyTextureRegion(&write, c.to[0], c.to[1], c.to[2], &read, whole ? nullptr : &box);
     }
     states.finish(list);
-    // The blocks of a texture that is stored decoded, for getBytes.
-    auto& kept = source.shared->compressed_mips;
-    const auto original = kept.find(from_index);
-    const bool full = original != kept.end() && !c.from[0] && !c.from[1] && !c.from[2] && !c.to[0] && !c.to[1] && !c.to[2] &&
-        c.size[0] == std::max<UINT64>(1, from.Width >> source_level) && c.size[1] == std::max(1u, from.Height >> source_level) &&
-        c.size[0] == std::max<UINT64>(1, to.Width >> destination_level) && c.size[1] == std::max(1u, to.Height >> destination_level) && c.size[2] == 1;
-    auto bytes = full ? original->second : std::vector<uint8_t>();
-    destination.shared->compressed_mips.erase(to_index);
-    if (full) destination.shared->compressed_mips.emplace(to_index, std::move(bytes));
+    if (!phone) destination.shared->compressed_mips.erase(to_index);
 }
 
 // A pass with a Depth32Float texture and a separate Stencil8 one (Metal.m)
@@ -1133,6 +1312,8 @@ void MetalGraphics::generate_mipmaps(ID3D12GraphicsCommandList* list, Descriptor
     const auto desc = t.resource->GetDesc();
     const UINT levels = t.descriptor.levels, slices = slices_of(t.descriptor);
     if (levels < 2) return;
+    // MTLBlitCommandEncoder.h asks for a color-renderable format, which no block format is: the levels stay as they are.
+    if (recompressed(t.descriptor.format, desc.Format)) return;
     if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
         return generate_volume_mipmaps(list,pages,temporaries,t);
     const auto format = texture_format(t.descriptor.format);

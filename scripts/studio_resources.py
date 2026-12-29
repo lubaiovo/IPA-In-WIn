@@ -7,7 +7,7 @@ import struct
 import sys
 import zlib
 
-VERSION = "0.640"  # the stage of the last entry in CHANGELOG.md; shown on the About page and in the file's properties
+VERSION = "0.647"  # the stage of the last entry in CHANGELOG.md; shown on the About page and in the file's properties
 
 
 def coverage(size: int, inside) -> bytes:

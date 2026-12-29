@@ -26,8 +26,20 @@ namespace {
 constexpr struct { int code; const char *name; } special[] = {
     {Qt::Key_Space, "Space"}, {Qt::Key_Return, "Enter"}, {Qt::Key_Enter, "Enter"}, {Qt::Key_Tab, "Tab"},
     {Qt::Key_Backspace, "Backspace"}, {Qt::Key_Up, "Up"}, {Qt::Key_Left, "Left"}, {Qt::Key_Down, "Down"},
-    {Qt::Key_Right, "Right"}, {Qt::Key_Shift, "Shift"}, {Qt::Key_Control, "Ctrl"}, {Qt::Key_Escape, "Escape"}
+    {Qt::Key_Right, "Right"}, {Qt::Key_Shift, "Shift"}, {Qt::Key_Control, "Ctrl"}, {Qt::Key_Escape, "Escape"},
+    {Qt::Key_Alt, "Alt"}, {Qt::Key_Insert, "Insert"}, {Qt::Key_Delete, "Delete"}, {Qt::Key_Home, "Home"},
+    {Qt::Key_End, "End"}, {Qt::Key_PageUp, "PageUp"}, {Qt::Key_PageDown, "PageDown"}
 };
+constexpr struct { unsigned vk; int code; const char *name; } punctuation[] = {
+    {VK_OEM_MINUS, '-', "Minus"}, {VK_OEM_PLUS, '=', "Equal"}, {VK_OEM_4, '[', "BracketLeft"},
+    {VK_OEM_6, ']', "BracketRight"}, {VK_OEM_5, '\\', "Backslash"}, {VK_OEM_1, ';', "Semicolon"},
+    {VK_OEM_7, '\'', "Quote"}, {VK_OEM_COMMA, ',', "Comma"}, {VK_OEM_PERIOD, '.', "Period"},
+    {VK_OEM_2, '/', "Slash"}, {VK_OEM_3, '`', "Backquote"}
+}, operators[] = {
+    {VK_ADD, '+', "NumAdd"}, {VK_SUBTRACT, '-', "NumSubtract"}, {VK_MULTIPLY, '*', "NumMultiply"},
+    {VK_DIVIDE, '/', "NumDivide"}, {VK_DECIMAL, '.', "NumDecimal"}
+};
+const QStringList mouse{"MouseLeft", "MouseRight", "MouseMiddle", "MouseX1", "MouseX2"};
 constexpr struct { unsigned bit; const char *name; } buttons[] = {
     {XINPUT_GAMEPAD_A, "PadA"}, {XINPUT_GAMEPAD_B, "PadB"}, {XINPUT_GAMEPAD_X, "PadX"}, {XINPUT_GAMEPAD_Y, "PadY"},
     {XINPUT_GAMEPAD_LEFT_SHOULDER, "PadLB"}, {XINPUT_GAMEPAD_RIGHT_SHOULDER, "PadRB"},
@@ -37,16 +49,26 @@ constexpr struct { unsigned bit; const char *name; } buttons[] = {
     {XINPUT_GAMEPAD_LEFT_THUMB, "PadLS"}, {XINPUT_GAMEPAD_RIGHT_THUMB, "PadRS"}
 };
 
-bool validKey(const QString &name) {
-    if (name.size() == 1 && keyboardName(name[0].unicode()) == name)
-        return true;
+QString canonical(const QString &s) {
+    return s.size() == 1 && s[0] >= 'a' && s[0] <= 'z' ? s.toUpper() : s;
+}
+
+QStringList bindingKeys() {
+    QStringList keys;
+    for (const auto c : QString("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"))
+        keys << QString(c);
     for (const auto &key : special)
-        if (key.name == name)
-            return true;
-    for (const auto &key : buttons)
-        if (key.name == name)
-            return true;
-    return name == "PadLT" || name == "PadRT";
+        keys << key.name;
+    keys += controllerKeys(0xffff, 255, 255);
+    for (int i = 3; i <= 12; ++i)
+        keys << "F" + QString::number(i);
+    for (int i = 0; i <= 9; ++i)
+        keys << "Num" + QString::number(i);
+    for (const auto &key : punctuation)
+        keys << key.name;
+    for (const auto &key : operators)
+        keys << key.name;
+    return keys + mouse;
 }
 
 bool inPicture(QPointF p) {
@@ -60,22 +82,41 @@ QJsonObject encode(const Gesture &g) {
     if (g.kind == "stick")
         return {{"type", g.kind}, {"keys", QJsonArray::fromStringList(g.keys)}, {"center", xy(g.first)}, {"radius", g.value}};
     QJsonObject obj{{"type", g.kind}, {"key", g.keys.first()}};
-    if (g.kind == "tap")
+    if (g.kind == "tap" || g.kind == "drag")
         obj["at"] = xy(g.first);
     else if (g.kind == "swipe") {
         obj["from"] = xy(g.first);
         obj["to"] = xy(g.last);
-        obj["ms"] = g.value;
+        if (g.explicitValue || g.value != 150)
+            obj["ms"] = g.value;
     } else {
         obj["min"] = xy(g.first);
         obj["max"] = xy(g.last);
-        obj["sensitivity"] = g.value;
+        if (g.explicitToggle || g.toggle)
+            obj["toggle"] = g.toggle;
     }
+    if ((g.kind == "look" || g.kind == "drag") && (g.explicitValue || g.value != 1))
+        obj["sensitivity"] = g.value;
     return obj;
 }
 } // namespace
 
-QString keyboardName(int code) {
+QString keyboardName(int code, unsigned vk, bool keypad) {
+    // Windows reports the physical OEM key even if this layout prints a different character.
+    for (const auto &key : punctuation)
+        if (vk ? vk == key.vk : !keypad && code == key.code)
+            return key.name;
+    for (const auto &key : operators)
+        if (vk ? vk == key.vk : keypad && code == key.code)
+            return key.name;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
+        return "Num" + QString::number(vk - VK_NUMPAD0);
+    if (!vk && keypad && code >= '0' && code <= '9')
+        return "Num" + QString::number(code - '0');
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
+        code = int(vk);
+    if (code >= Qt::Key_F3 && code <= Qt::Key_F12)
+        return "F" + QString::number(code - Qt::Key_F1 + 1);
     if ((code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9'))
         return QString(QChar(ushort(code)));
     for (const auto &key : special)
@@ -96,21 +137,22 @@ QStringList controllerKeys(unsigned bits, unsigned left, unsigned right) {
     return down;
 }
 
-QStringList freeKeys(const Scheme &scheme, const QString &preferred) {
+QStringList freeKeys(const Scheme &scheme, const QString &preferred, bool tap) {
     QStringList choices;
-    for (const auto c : preferred + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+    for (const auto c : preferred)
         choices << QString(c);
-    for (const auto &key : special)
-        choices << key.name;
-    choices += controllerKeys(0xffff, 255, 255);
+    choices += bindingKeys();
+    if (tap)
+        choices << "WheelUp" << "WheelDown";
     choices.removeDuplicates();
     for (const auto &g : scheme)
         for (const auto &key : g.keys)
-            choices.removeAll(key);
+            choices.removeAll(canonical(key));
     return choices;
 }
 
 QString problem(const Scheme &scheme) {
+    static const auto available = bindingKeys();
     if (scheme.isEmpty())
         return "先添加一个手势。";
     QSet<QString> used;
@@ -120,10 +162,14 @@ QString problem(const Scheme &scheme) {
         const QString where = QString("第 %1 项，").arg(i + 1);
         if (g.keys.size() != (g.kind == "stick" ? 4 : 1))
             return where + "摇杆需要上、左、下、右四个按键。";
-        for (const auto &key : g.keys) {
+        for (const auto &raw : g.keys) {
+            const auto key = canonical(raw);
             if (key.isEmpty())
                 return where + "请先绑定按键。";
-            if (!validKey(key))
+            if (key == "WheelUp" || key == "WheelDown") {
+                if (g.kind != "tap")
+                    return where + "滚轮只能绑定点按。";
+            } else if (!available.contains(key))
                 return where + "不支持这个按键。";
             if (used.contains(key))
                 return where + key + " 已绑定，请换一个键。";
@@ -131,6 +177,8 @@ QString problem(const Scheme &scheme) {
         }
         if (!inPicture(g.first) || !inPicture(g.last))
             return where + "位置超出画面，请往里移。";
+        if (g.kind != "look" && (g.toggle || g.explicitToggle))
+            return where + "只有视角区可以切换。";
         if (g.kind == "stick") {
             if (!(g.value >= .001 && g.value <= .5))
                 return where + "摇杆半径应为短边的 0.1% 到 50%。";
@@ -139,10 +187,10 @@ QString problem(const Scheme &scheme) {
                 return where + "滑动的起点和终点不能重合。";
             if (!(g.value >= 30 && g.value <= 2000))
                 return where + "滑动时间应为 30 到 2000 毫秒。";
-        } else if (g.kind == "look") {
-            if (std::exchange(look, true))
+        } else if (g.kind == "look" || g.kind == "drag") {
+            if (g.kind == "look" && std::exchange(look, true))
                 return "只能放一个视角区。";
-            if (g.last.x() - g.first.x() < .01 || g.last.y() - g.first.y() < .01)
+            if (g.kind == "look" && (g.last.x() - g.first.x() < .01 || g.last.y() - g.first.y() < .01))
                 return where + "视角区的宽和高都要占画面的 1% 以上。";
             if (!(g.value >= .01 && g.value <= 20))
                 return where + "灵敏度应在 0.01 到 20 之间。";
@@ -173,28 +221,33 @@ Scheme readScheme(const QString &path) {
                 return QPointF(-1, -1);
             return QPointF(a[0].toDouble(-1), a[1].toDouble(-1));
         };
-        const auto keyName = [](const QJsonValue &v) {
-            const QString s = v.toString();
-            return s.size() == 1 && s[0] >= 'a' && s[0] <= 'z' ? s.toUpper() : s;
+        const auto value = [&](const char *key, double fallback) {
+            g.explicitValue = obj.contains(key);
+            return g.explicitValue ? obj.take(key).toDouble() : fallback;
         };
         if (g.kind == "stick") {
             for (const auto &v : obj.take("keys").toArray())
-                g.keys << keyName(v);
+                g.keys << v.toString();
             g.first = point("center");
             g.value = obj.take("radius").toDouble();
         } else {
-            g.keys << keyName(obj.take("key"));
-            if (g.kind == "tap")
+            g.keys << obj.take("key").toString();
+            if (g.kind == "tap" || g.kind == "drag")
                 g.first = point("at");
             else if (g.kind == "swipe") {
                 g.first = point("from");
                 g.last = point("to");
-                g.value = obj.contains("ms") ? obj.take("ms").toDouble() : 150;
+                g.value = value("ms", 150);
             } else if (g.kind == "look") {
                 g.first = point("min");
                 g.last = point("max");
-                g.value = obj.contains("sensitivity") ? obj.take("sensitivity").toDouble() : 1;
+                if (obj.value("toggle").isBool()) {
+                    g.explicitToggle = true;
+                    g.toggle = obj.take("toggle").toBool();
+                }
             }
+            if (g.kind == "look" || g.kind == "drag")
+                g.value = value("sensitivity", 1);
         }
         if (!obj.isEmpty())
             fail(QString("第 %1 项有无法识别的内容。").arg(scheme.size() + 1));

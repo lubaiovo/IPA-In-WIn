@@ -64,6 +64,7 @@ struct Options {
     bool show_window = false;
     bool hide_window = false;
     std::shared_ptr<const KeyMap> key_map;
+    std::filesystem::path key_map_folder;
     bool drag_drop = false; // files, pictures and text between the window and other programs of the PC
     double window_scale = 1.0;
     std::filesystem::path window_icon;   // .ico of the application

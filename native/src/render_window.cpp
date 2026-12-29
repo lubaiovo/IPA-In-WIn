@@ -4,6 +4,7 @@
 #include "picture_layout.h"
 #include "window_aspect_resize.h"
 #include "window_input.h"
+#include "key_overlay.h"
 #include "guest_process.h"
 #include "layout.h"
 #include "file_picker.h"
@@ -320,7 +321,15 @@ struct WindowGamepad {
     XINPUT_GAMEPAD simulated[IPAGamepadCount]{};
     bool hidden = false, focused = false, running = false;
     bool polling = false; // WindowInput::next_message calls poll() for each picture
-    std::function<void()> changed; // only with --key-map
+    std::function<void()> changed;
+    bool editing = false;
+    void set_editing(bool value) {
+        editing = value;
+        if (!picture) return;
+        auto report = pads;
+        if (editing) for (auto& p : report) normalize({}, p);
+        kernel->post_gamepads(report, true);
+    }
     ULONGLONG next_battery = 0;
     uint64_t ticks = 0, cost = 0, start_time = 0, start_cycles = 0, start_clock = 0;
     bool measure = false;
@@ -395,7 +404,7 @@ struct WindowGamepad {
         }
         drive_motors();
         if (reset || std::memcmp(before.data(), pads.data(), sizeof(pads))) {
-            kernel->post_gamepads(pads, reset);
+            if (!editing) kernel->post_gamepads(pads, reset);
             if (changed) changed();
         }
         if (measure) {
@@ -481,7 +490,7 @@ struct WindowGamepad {
     }
     void post_simulated() {
         sample(true);
-        kernel->post_gamepads(pads, false);
+        if (!editing) kernel->post_gamepads(pads, false);
     }
 };
 
@@ -540,6 +549,22 @@ struct WindowState {
     PointerTrace pointer_trace;
     WindowInput input;
     WindowGamepad gamepad;
+    std::unique_ptr<KeyOverlay> overlay;
+    unsigned mouse_buttons = 0; // capture belongs to the contact and all mapped buttons together
+    void release_buttons() {
+        const HWND owner = GetCapture();
+        if (!contact.dragging && !mouse_buttons && owner && (owner == picture || owner == GetParent(picture)))
+            ReleaseCapture();
+    }
+    void replace_map(std::shared_ptr<const KeyMap> map) {
+        input.mapped.reset();
+        if (map) input.mapped = std::make_unique<KeyTouches>(std::move(map), picture,
+            process.opts.hide_window, sample_grid(process.opts.display.refresh_hz).period,
+            [this](auto event) { send_hand(event); });
+    }
+    void layout_overlay() {
+        if (overlay) overlay->layout(!launching && !IsRectEmpty(&viewport));
+    }
     uint64_t trace_sends = 0, trace_packet_ticks = 0;
     uint32_t trace_phase = 0;
     COLORREF back = 0, ink = 0; // of the title bar
@@ -625,6 +650,7 @@ void cancel_window_pointer(HWND window, WindowState& state, bool release = true)
     state.stop_wheel();
     state.input.screen.cancel([&](auto event) { state.send_hand(event); });
     if (state.input.mapped) state.input.mapped->cancel(true);
+    if (std::exchange(state.mouse_buttons, 0u) && release) state.release_buttons();
     state.layout_loss.finish(state.contact, [&](unsigned phase) { state.send_button(phase); }, [&] {
         if (!release) return;
         const HWND frame = window == state.picture ? GetParent(window) : window;
@@ -707,7 +733,11 @@ const wchar_t* recording_text(const WindowState& state) {
 // shadow, the resize borders, Snap, the system menu and the drag tracking.
 LONG bar_height(HWND window) { return MulDiv(38, GetDpiForWindow(window), 96); }
 
-LONG button_width(HWND window, LONG width) { return std::min<LONG>(MulDiv(46, GetDpiForWindow(window), 96), width / 3); }
+constexpr LRESULT keyboard_button = HTHELP;
+int button_count(const WindowState& state) { return state.process.opts.key_map_folder.empty() ? 3 : 4; }
+LONG button_width(HWND window, LONG width, const WindowState& state) {
+    return std::min<LONG>(MulDiv(46, GetDpiForWindow(window), 96), width / button_count(state));
+}
 
 LONG sizing_border(HWND window) {
     const UINT dpi = GetDpiForWindow(window);
@@ -734,23 +764,28 @@ void paint_bar(HWND window, HDC target, const WindowState& state) {
     };
     fill({0, 0, width, height}, state.back);
     SetBkMode(dc, TRANSPARENT);
-    const LONG button = button_width(window, width);
+    const LONG button = button_width(window, width, state);
+    const LONG reserved = button_count(state) * button;
 
     const HFONT symbols = font(L"Segoe MDL2 Assets", scaled(10), FW_NORMAL);
+    const HFONT keyboard = button_count(state) == 4 ? font(L"Segoe MDL2 Assets", scaled(16), FW_NORMAL) : nullptr;
     const auto old_font = SelectObject(dc, symbols);
     const struct { LRESULT hit; wchar_t symbol; } buttons[] = {
-        {HTMINBUTTON, L'\xE921'}, {HTMAXBUTTON, IsZoomed(window) ? L'\xE923' : L'\xE922'}, {HTCLOSE, L'\xE8BB'}};
-    for (int i = 0; i < 3; ++i) {
-        RECT area{width - (3 - i) * button, 0, width - (2 - i) * button, height};
+        {keyboard_button, L'\xE765'}, {HTMINBUTTON, L'\xE921'}, {HTMAXBUTTON, IsZoomed(window) ? L'\xE923' : L'\xE922'}, {HTCLOSE, L'\xE8BB'}};
+    for (int i = 4 - button_count(state); i < 4; ++i) {
+        RECT area{width - (4 - i) * button, 0, width - (3 - i) * button, height};
         const bool over = state.hover == buttons[i].hit, close = buttons[i].hit == HTCLOSE;
         if (over)
             fill(area, close ? RGB(224, 54, 48)
                              : blend(state.back, state.ink, state.pressed == buttons[i].hit ? .18 : .1));
         SetTextColor(dc, over && close ? RGB(255, 255, 255) : state.active || over ? state.ink : blend(state.back, state.ink, .6));
+        if (keyboard) SelectObject(dc, i == 0 ? keyboard : symbols);
         DrawTextW(dc, &buttons[i].symbol, 1, &area, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    // The title stays in the middle of the window, so both ends keep the width of the buttons free.
+    // Keep the title centred when it fits. A narrow phone with a fourth
+    // button may need the free space to the left of the centre as well.
+    LONG left = button_count(state) == 4 ? 0 : reserved;
     const HFONT words = font(L"Microsoft YaHei UI", scaled(13), FW_NORMAL);
     SelectObject(dc, words);
     if (state.recording || state.camera_on) { // white on red, whatever the color of the bar is
@@ -758,19 +793,23 @@ void paint_bar(HWND window, HDC target, const WindowState& state) {
         SIZE needed{};
         GetTextExtentPoint32W(dc, text, int(std::wcslen(text)), &needed);
         RECT badge{scaled(8), (height - scaled(22)) / 2, 0, 0};
-        badge.right = std::min<LONG>(badge.left + needed.cx + scaled(16), 3 * button);
+        badge.right = std::min<LONG>(badge.left + needed.cx + scaled(16), std::min(reserved, width - reserved));
         badge.bottom = badge.top + scaled(22);
-        fill(badge, RGB(208, 40, 34));
-        SetTextColor(dc, RGB(255, 255, 255));
-        DrawTextW(dc, text, -1, &badge, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (badge.right > badge.left) {
+            left = std::max(left, badge.right);
+            fill(badge, RGB(208, 40, 34));
+            SetTextColor(dc, RGB(255, 255, 255));
+            DrawTextW(dc, text, -1, &badge, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
     }
     SIZE size{};
     GetTextExtentPoint32W(dc, state.title.c_str(), int(state.title.size()), &size);
     const LONG picture = state.icon ? scaled(18) : 0, gap = picture ? scaled(8) : 0;
-    const LONG room = width - 2 * (3 * button + scaled(10)) - picture - gap;
+    const LONG room = width - left - reserved - 2 * scaled(10) - picture - gap;
     if (room > scaled(24)) {
         const LONG text = std::min<LONG>(size.cx + 1, room);
-        LONG x = (width - text - picture - gap) / 2;
+        LONG x = std::min((width - text - picture - gap) / 2,
+                          width - reserved - scaled(10) - text - picture - gap);
         if (state.icon) {
             DrawIconEx(dc, x, (height - picture) / 2, state.icon, picture, picture, 0, nullptr, DI_NORMAL);
             x += picture + gap;
@@ -785,6 +824,7 @@ void paint_bar(HWND window, HDC target, const WindowState& state) {
     SelectObject(dc, old_bitmap);
     DeleteObject(words);
     DeleteObject(symbols);
+    if (keyboard) DeleteObject(keyboard);
     DeleteObject(bitmap);
     DeleteDC(dc);
 }
@@ -796,15 +836,16 @@ void repaint_bar(HWND window) {
     InvalidateRect(window, &bar, FALSE);
 }
 
-LRESULT hit_bar(HWND window, LPARAM where) {
+LRESULT hit_bar(HWND window, LPARAM where, const WindowState& state) {
     POINT at{int16_t(LOWORD(where)), int16_t(HIWORD(where))};
     RECT client{};
     ScreenToClient(window, &at);
     GetClientRect(window, &client);
     if (at.y < 0 || at.y >= bar_height(window)) return HTCLIENT;
-    const LONG button = button_width(window, client.right), from_right = client.right - at.x;
+    const LONG button = button_width(window, client.right, state), from_right = client.right - at.x;
     if (from_right <= 3 * button)
         return from_right <= button ? HTCLOSE : from_right <= 2 * button ? HTMAXBUTTON : HTMINBUTTON;
+    if (button_count(state) == 4 && from_right <= 4 * button) return keyboard_button;
     const LONG edge = sizing_border(window);
     if (!IsZoomed(window) && at.y < edge) return at.x < edge ? HTTOPLEFT : HTTOP;
     return HTCAPTION;
@@ -826,7 +867,7 @@ void show_recording(HWND window, WindowState& state) {
     repaint_bar(window);
 }
 
-bool is_button(LRESULT hit) { return hit == HTMINBUTTON || hit == HTMAXBUTTON || hit == HTCLOSE; }
+bool is_button(LRESULT hit) { return hit == keyboard_button || hit == HTMINBUTTON || hit == HTMAXBUTTON || hit == HTCLOSE; }
 
 // Returns false for messages that the rest of the window handles.
 bool handle_frame(HWND window, WindowState& state, UINT message, WPARAM wparam, LPARAM lparam, LRESULT& result) {
@@ -850,7 +891,7 @@ bool handle_frame(HWND window, WindowState& state, UINT message, WPARAM wparam, 
     }
     case WM_NCHITTEST:
         result = DefWindowProcW(window, message, wparam, lparam);
-        if (result == HTCLIENT) result = hit_bar(window, lparam);
+        if (result == HTCLIENT) result = hit_bar(window, lparam, state);
         return true;
     case WM_NCACTIVATE:
         state.active = wparam != 0;
@@ -883,6 +924,11 @@ bool handle_frame(HWND window, WindowState& state, UINT message, WPARAM wparam, 
         const LRESULT over = is_button(LRESULT(wparam)) ? LRESULT(wparam) : HTNOWHERE;
         if (over != state.hover) {
             state.hover = over;
+            if (state.overlay) {
+                POINT p{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                ScreenToClient(state.picture, &p);
+                state.overlay->tooltip(over == keyboard_button, p.x);
+            }
             repaint_bar(window);
             TRACKMOUSEEVENT track{sizeof track, TME_LEAVE | TME_NONCLIENT, window, 0};
             TrackMouseEvent(&track);
@@ -890,6 +936,7 @@ bool handle_frame(HWND window, WindowState& state, UINT message, WPARAM wparam, 
         return over != HTNOWHERE;
     }
     case WM_NCMOUSELEAVE:
+        if (state.overlay) state.overlay->tooltip(false, 0);
         state.hover = state.pressed = HTNOWHERE;
         repaint_bar(window);
         return false;
@@ -903,7 +950,9 @@ bool handle_frame(HWND window, WindowState& state, UINT message, WPARAM wparam, 
     case WM_NCLBUTTONUP: {
         const LRESULT pressed = std::exchange(state.pressed, HTNOWHERE);
         if (!is_button(LRESULT(wparam))) return false;
-        if (pressed == LRESULT(wparam))
+        if (pressed == keyboard_button && pressed == LRESULT(wparam) && state.overlay)
+            PostMessageW(window, WM_KEYDOWN, VK_F2, 1);
+        else if (pressed == LRESULT(wparam) && pressed != keyboard_button)
             PostMessageW(window, WM_SYSCOMMAND, pressed == HTCLOSE ? SC_CLOSE : pressed == HTMINBUTTON ? SC_MINIMIZE
                                                 : IsZoomed(window) ? SC_RESTORE : SC_MAXIMIZE, lparam);
         repaint_bar(window);
@@ -1204,7 +1253,7 @@ void turn_wheel(WindowState& state, UINT message, WPARAM wparam, LPARAM lparam) 
 }
 
 // A key or a button that the map has. False when it is one for the text field.
-bool mapped_key(WindowState& state, HWND window, unsigned key, bool down, bool repeat) {
+bool mapped_key(WindowState& state, HWND window, unsigned key, bool down, bool repeat, unsigned wheel = 0) {
     if (state.input.editing(state.process, window, state.picture)) return false;
     if (state.layout_loss.pending) cancel_window_pointer(window, state);
     if (down) {
@@ -1213,7 +1262,8 @@ bool mapped_key(WindowState& state, HWND window, unsigned key, bool down, bool r
             state.input.screen.active() || !window_pointer_view(state.picture, state).valid()) return true;
         state.stop_wheel();
     }
-    state.input.mapped->key(key, down, state.width, state.height);
+    if (wheel) state.input.mapped->wheel(key, wheel);
+    else state.input.mapped->key(key, down, state.width, state.height);
     return true;
 }
 
@@ -1222,6 +1272,12 @@ void mapped_pads(WindowState& state, HWND window) {
     for (const auto& pad : state.gamepad.pads)
         now |= pad.buttons | uint32_t(pad.lt != 0) << KeyMap::pad_lt | uint32_t(pad.rt != 0) << KeyMap::pad_rt;
     const uint32_t before = std::exchange(state.map_pad, now);
+    if (state.overlay && state.overlay->editing()) {
+        for (unsigned i = 0; i < 16; ++i)
+            if ((now & ~before) & (1u << i)) state.overlay->pad(KeyMap::pad + i);
+        return;
+    }
+    if (!state.input.mapped) return;
     // One controller report can replace several buttons at once. Keep a
     // stick down across a change of direction, then free slots before
     // starting new contacts, irrespective of XInput bit order.
@@ -1240,7 +1296,6 @@ void mapped_pads(WindowState& state, HWND window) {
 }
 
 bool mapped_message(WindowState& state, HWND window, UINT message, WPARAM wp, LPARAM lp) {
-    auto& map = *state.input.mapped;
     const bool frame = window != state.picture;
     if (message == WM_SETFOCUS && frame) state.map_focus = true;
     if (message == WM_KILLFOCUS || (message == WM_ACTIVATEAPP && !wp) ||
@@ -1249,11 +1304,50 @@ bool mapped_message(WindowState& state, HWND window, UINT message, WPARAM wp, LP
         cancel_window_pointer(window, state);
     } else if (message == WM_ENTERSIZEMOVE || message == WM_CANCELMODE || message == WM_ENTERMENULOOP) {
         cancel_window_pointer(window, state);
-    } else if (message == WM_LBUTTONDOWN && map.full()) {
-        return true;
-    } else if (frame && (message == WM_KEYDOWN || message == WM_KEYUP || message == WM_SYSKEYUP) && wp < KeyMap::pad && map.bound(wp)) {
-        return mapped_key(state, window, unsigned(wp), message == WM_KEYDOWN, HIWORD(lp) & KF_REPEAT);
+    } else if (message == WM_CAPTURECHANGED && state.mouse_buttons) {
+        cancel_window_pointer(window, state, false);
     }
+    if (!state.input.mapped) return false;
+    auto& map = *state.input.mapped;
+    if (frame && (message == WM_KEYDOWN || message == WM_KEYUP || message == WM_SYSKEYDOWN || message == WM_SYSKEYUP)) {
+        const auto key = keyboard_key(wp, lp);
+        if (map.bound(key))
+            return mapped_key(state, window, key, message == WM_KEYDOWN || message == WM_SYSKEYDOWN, HIWORD(lp) & KF_REPEAT);
+    }
+    if ((message == WM_SYSCHAR || (message == WM_SYSCOMMAND && (wp & 0xfff0) == SC_KEYMENU && !lp)) &&
+        map.bound(VK_MENU) && !state.input.editing(state.process, GetParent(state.picture), state.picture)) return true;
+
+    // The wheel goes to the frame or the child. All button messages can
+    // go to either one during capture. Decide the left button's owner at
+    // DOWN, even when the cursor lock changes before the matching UP.
+    const auto key = mouse_key(message, wp);
+    if (key && map.bound(key)) {
+        const HWND owner = GetParent(state.picture);
+        if (message == WM_MOUSEWHEEL) {
+            const auto amount = std::abs(int(GET_WHEEL_DELTA_WPARAM(wp)));
+            return amount && mapped_key(state, owner, key, true, false, amount);
+        }
+        const bool down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN ||
+                          message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN;
+        const unsigned mask = 1u << key;
+        if (!down && (state.mouse_buttons & mask)) {
+            state.mouse_buttons &= ~mask;
+            mapped_key(state, owner, key, false, false);
+            state.release_buttons();
+            return true;
+        }
+        if (down && (key != VK_LBUTTON || (map.looking() && !state.contact.dragging))) {
+            if (state.input.editing(state.process, owner, state.picture)) return false;
+            if (!state.map_focus || state.launching) return true;
+            if (!state.process.opts.hide_window && !GetCapture()) {
+                SetCapture(window);
+                if (GetCapture() != window) return true;
+            }
+            state.mouse_buttons |= mask;
+            return mapped_key(state, owner, key, true, false);
+        }
+    }
+    if (message == WM_LBUTTONDOWN && map.full()) return true;
     if (!map.looking()) return false;
     if (message == WM_SETCURSOR && !state.process.opts.hide_window) {
         SetCursor(nullptr);
@@ -1320,6 +1414,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     if (state && window == state->picture && message == first_frame_message) {
         state->launching = false;
+        state->layout_overlay();
         RemovePropW(window, launching_property);
         return 1;
     }
@@ -1333,12 +1428,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             state->layout_loss.pending = true;
             PostMessageW(window, pointer_layout_lost_message, 0, 0);
         }
+        state->layout_overlay();
         return 1;
     }
     if (state && window == state->picture && message == scene_size_message) {
         if (double(wparam) != state->width || double(lparam) != state->height) {
             cancel_window_pointer(window, *state); // the finger was on the picture of before
             turn_window(GetParent(window), *state, double(wparam), double(lparam));
+            state->layout_overlay();
         }
         return 1;
     }
@@ -1352,8 +1449,40 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     if (state && state->picture) {
         if (state->gamepad.message(window, message, wparam, lparam)) return 0;
-        if (state->input.mapped && mapped_message(*state, window, message, wparam, lparam))
-            return message == WM_SETCURSOR ? TRUE : 0;
+        // Alt and F4 can both be bindings. Honour the Alt context of the
+        // message even if the physical modifier has already been released.
+        if (message == WM_SYSKEYDOWN && (state->overlay || state->input.mapped) &&
+            (HIWORD(lparam) & KF_ALTDOWN) && keyboard_key(wparam, lparam) == VK_F4) {
+            if (!(HIWORD(lparam) & KF_REPEAT)) PostMessageW(GetParent(state->picture), WM_SYSCOMMAND, SC_CLOSE, 0);
+            return 0;
+        }
+        const bool xbutton = message == WM_XBUTTONDOWN || message == WM_XBUTTONUP;
+        if (auto* ui = state->overlay.get()) {
+            const bool editing = ui->editing();
+            if (ui->message(window, message, wparam, lparam)) {
+                if (editing != ui->editing()) {
+                    const auto frame = GetParent(state->picture);
+                    cancel_window_pointer(frame, *state);
+                    if (editing) {
+                        RemovePropW(state->picture, L"IPAWorkbench.KeyEditing");
+                        state->replace_map(ui->current());
+                    } else if (state->process.opts.hide_window) {
+                        SetPropW(state->picture, L"IPAWorkbench.KeyEditing", HANDLE(1));
+                    }
+                    state->input.mapping(state->process, frame, state->picture, ui->editing());
+                    state->gamepad.set_editing(ui->editing());
+                }
+                return xbutton ? TRUE : 0;
+            }
+            if (message == WM_MOVE || message == WM_DPICHANGED_AFTERPARENT || message == WM_DPICHANGED)
+                state->layout_overlay();
+            if (message == WM_SHOWWINDOW && window != state->picture) {
+                if (!wparam) ui->layout(false);
+                else state->layout_overlay();
+            }
+        }
+        if ((state->input.mapped || state->overlay) && mapped_message(*state, window, message, wparam, lparam))
+            return message == WM_SETCURSOR || xbutton ? TRUE : 0;
         // Windows rejects PostMessage(WM_POINTERDOWN, ...) with
         // ERROR_INVALID_MESSAGE. Tests can send the same pointer messages
         // in the private range to the hidden picture, without injecting
@@ -1365,6 +1494,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (message == WM_POINTERDOWN || message == WM_POINTERUPDATE || message == WM_POINTERUP ||
             message == WM_POINTERCAPTURECHANGED) {
             if (state->layout_loss.pending) cancel_window_pointer(window, *state);
+            if (state->overlay && state->overlay->editing()) return 0;
             if (touch_pointer(*state, message, wparam, lparam, simulated) || simulated) return 0;
         }
         // Focus can leave both HWNDs without deactivating the process.
@@ -1404,6 +1534,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             repaint_bar(window);
             if (state->turned && wparam == SIZE_RESTORED) turn_window(window, *state, state->width, state->height);
         }
+        state->layout_overlay();
     } else if (state && window != state->picture && message == WM_POWERBROADCAST) {
         if (const auto& camera = state->process.kernel.domain().camera) {
             if (wparam == PBT_APMSUSPEND) camera->suspend(true);
@@ -1445,7 +1576,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         state->send_button(phase);
         if (phase == IPAPointerMove && state->drop && !view.contains(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)))
             state->drop->outside(window, [&] { cancel_window_pointer(window, *state); });
-        if ((phase==IPAPointerUp || phase==IPAPointerCancel) && GetCapture()==window) ReleaseCapture();
+        if (phase==IPAPointerUp || phase==IPAPointerCancel) state->release_buttons();
         return 0;
     } else if (state && (message == WM_CAPTURECHANGED || message == WM_CANCELMODE) && state->contact.dragging) {
         cancel_window_pointer(window, *state, message == WM_CANCELMODE);
@@ -1466,6 +1597,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         return 0;
     } else if (message == WM_DESTROY && state && window == state->picture) {
         if (state->launch_icon) DestroyIcon(state->launch_icon);
+        RemovePropW(window, L"IPAWorkbench.KeyEditing");
         RemovePropW(window, launching_property); // an entry is removed before its window goes
     } else if (message == WM_DESTROY && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD)) {
         PostQuitMessage(0);
@@ -1524,11 +1656,12 @@ RenderWindow::RenderWindow(Process& process) {
                      std::max(desk.top, (desk.top + desk.bottom - outer_height) / 2), outer_width, outer_height,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         fit_picture(window, state);
-        if (process.opts.key_map) {
+        if (!process.opts.key_map_folder.empty())
+            state.overlay = std::make_unique<KeyOverlay>(state.picture, process.opts.hide_window,
+                                                         process.opts.key_map_folder, process.opts.key_map);
+        if (process.opts.key_map || state.overlay) {
             state.map_focus = process.opts.hide_window || GetFocus() == window;
-            state.input.mapped = std::make_unique<KeyTouches>(*process.opts.key_map, state.picture,
-                process.opts.hide_window, sample_grid(process.opts.display.refresh_hz).period,
-                [&](auto event) { state.send_hand(event); });
+            state.replace_map(process.opts.key_map);
             state.gamepad.changed = [&state, window] { mapped_pads(state, window); };
         }
         state.input.start(process, window, state.picture);
@@ -1549,7 +1682,7 @@ RenderWindow::RenderWindow(Process& process) {
         while (state.input.next_message(message, [&](uint32_t phase) { state.send_wheel(phase); },
                                         [&](const DragMotion::Point& p) { state.send_drag(p); },
                                         [&](auto event) { state.send_hand(event); }, state.gamepad)) {
-            TranslateMessage(&message);
+            if (!state.overlay || !state.overlay->editing()) TranslateMessage(&message);
             DispatchMessageW(&message);
         }
         process.kernel.text_window = nullptr;

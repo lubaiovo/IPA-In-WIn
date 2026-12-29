@@ -1,4 +1,5 @@
 // xnu-10002.81.5 vfs_attrlist.c attr_pack_dir: immediate children, not descendants.
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +26,16 @@ int main(void) {
     if (unlinkat(dir, "child/file", 0) || unlinkat(dir, "child/sub/deep", AT_REMOVEDIR) ||
         unlinkat(dir, "child/sub", AT_REMOVEDIR) || lseek(dir, 0, SEEK_SET) ||
         getattrlistbulk(dir, &q, &out, sizeof out, 0) != 1 || out.children) return 5;
+    // vfs_syscalls.c unlinkat: other flags are EINVAL (MobileSpotlightIndex passes O_NOFOLLOW_ANY), a dataless directory
+    // is removed like any other, and AT_SYMLINK_NOFOLLOW_ANY stops at a link on the way.
+    if (unlinkat(dir, "child", O_NOFOLLOW_ANY) != -1 || errno != EINVAL) return 7;
+    struct stat link;
+    if (symlinkat("child", dir, "link") || mkdirat(dir, "child/sub", 0700) ||
+        unlinkat(dir, "link/sub", AT_REMOVEDIR | AT_SYMLINK_NOFOLLOW_ANY) != -1 || errno != ELOOP ||
+        unlinkat(dir, "link/sub", 0x100 /* AT_REMOVEDIR_DATALESS */) || fstatat(dir, "link", &link, AT_SYMLINK_NOFOLLOW_ANY) || !S_ISLNK(link.st_mode) ||
+        faccessat(dir, "link", F_OK, AT_SYMLINK_NOFOLLOW_ANY) ||
+        openat(dir, "link", O_RDONLY | O_NOFOLLOW_ANY) != -1 || errno != ELOOP ||
+        unlinkat(dir, "link", AT_SYMLINK_NOFOLLOW_ANY)) return 8;
     if (unlinkat(dir, "child", AT_REMOVEDIR) || close(dir) || rmdir(path)) return 6;
     puts("bulk directory children: two then zero");
     return 0;

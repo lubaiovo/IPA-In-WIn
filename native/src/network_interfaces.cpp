@@ -475,7 +475,86 @@ static const MIB_IPFORWARD_ROW2* lookup_route(const MIB_IPFORWARD_TABLE2& table,
     return exact ? exact : fallback;
 }
 
-std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool extended, const NetworkRouteQuery* query) {
+// The mask of a route as rt_msg2 copies it: no longer than its last byte that is not zero.
+static std::vector<uint8_t> route_mask(const std::vector<uint8_t>& dst, uint8_t prefix) {
+    const size_t offset = dst[1] == 30 ? 8 : 4;
+    auto mask = netmask({dst, prefix});
+    const size_t len = prefix ? offset + (prefix + 7) / 8 : 0;
+    mask.resize(std::max<size_t>(4, len)); // ROUNDUP32(0) occupies four zero bytes
+    std::fill_n(mask.begin(), std::min(offset, mask.size()), uint8_t(0));
+    mask[0] = uint8_t(len);
+    return mask;
+}
+
+// The routes that XNU 10002.81.5 itself adds for lo0, the only ifnet of a device without a network, in the order of
+// rnh_walktree. The table is never empty: ICE's _reliableSysctl (21D61 0x1f85ab5c0) asks for it again, with another
+// malloc each time, for as long as it is.
+static std::vector<uint8_t> loopback_route_list(int family, bool gateways_only, bool extended, const NetworkRouteQuery* query) {
+    if (gateways_only) return {}; // none has RTF_GATEWAY
+    enum : uint32_t { Up = 1, Host = 4, Cloning = 0x100, PrCloning = 0x10000, Local = 0x200000, Multicast = 0x800000, Scoped = 0x1000000 };
+    struct Route { std::vector<uint8_t> dst, gateway; uint8_t prefix; uint32_t flags; };
+    const auto lo = attached_interfaces(false).front();
+    const auto& v4 = lo.addresses[0].bytes; // 127.0.0.1, ::1 and fe80::1
+    const auto& v6 = lo.addresses[1].bytes;
+    auto link = lo.addresses[2].bytes;
+    put<uint32_t>(link, 24, 0); // route.c rtm_scrub
+    auto prefix = [](uint8_t first, uint8_t second) {
+        auto a = default_address(30);
+        a[8] = first; a[9] = second;
+        return a;
+    };
+    const Route routes[] = {
+        {v4, v4, 32, Up | Host | Local},                                    // in.c in_ifinit, in_rmx.c in_addroute
+        {v6, v6, 128, Up | Host | Local},                                   // in6.c in6_ifinit, in6_rmx.c in6_addroute
+        {prefix(0xfe, 0x80), link, 64, Up | PrCloning | Scoped},            // nd6_rtr.c nd6_prefix_onlink_common
+        {prefix(0xff, 0), v6, 8, Up | Cloning | Multicast | Scoped},        // in6.c in6_update_ifa: these three
+        {prefix(0xff, 1), v6, 32, Up | Cloning | Multicast | Scoped},
+        {prefix(0xff, 2), v6, 32, Up | Cloning | Multicast | Scoped},
+    };
+    const Route* match = nullptr;
+    if (query) {
+        // route.c rt_lookup_common/node_lookup: the longest prefix; an explicit mask has to be that of the route.
+        const auto matches = [&](const Route& r) {
+            if (r.dst[1] != query->destination[1]) return false;
+            const uint8_t* a = r.dst.data() + (r.dst[1] == 30 ? 8 : 4);
+            const uint8_t* b = query->destination.data() + (r.dst[1] == 30 ? 8 : 4);
+            const int bytes = r.prefix / 8;
+            return !std::memcmp(a, b, bytes);
+        };
+        if (query->scope <= lo.index)
+            for (const auto& r : routes)
+                if (matches(r) && (!match || r.prefix > match->prefix)) match = &r;
+        if (match && !query->mask.empty()) {
+            auto mask = route_mask(match->dst, match->prefix);
+            const size_t offset = match->dst[1] == 30 ? 8 : 4;
+            for (size_t i = offset; i < match->dst.size() && match; ++i)
+                if ((i < mask.size() ? mask[i] : 0) != (i < query->mask.size() ? query->mask[i] : 0)) match = nullptr;
+        }
+        if (!match) return {};
+    }
+    std::vector<uint8_t> out;
+    for (const auto& r : routes) {
+        if (match ? &r != match : family && family != r.dst[1]) continue;
+        std::vector<uint8_t> row(92);
+        row[2] = 5; row[3] = extended ? 0x14 : 4;
+        put<uint16_t>(row, 4, uint16_t(lo.index));
+        put<uint32_t>(row, 8, r.flags);
+        uint32_t addrs = 3;
+        append_address(row, r.dst);
+        append_address(row, r.gateway);
+        if (!(r.flags & Host)) { addrs |= 4; append_address(row, route_mask(r.dst, r.prefix)); }
+        if (query && query->interface_addresses) { addrs |= 0x10; append_address(row, link_address(lo)); }
+        if (!query || query->interface_addresses) { addrs |= 0x20; append_address(row, r.gateway); } // rt_ifa's own address
+        put<uint32_t>(row, 40, lo.mtu);
+        put<uint32_t>(row, 12, addrs);
+        put<uint16_t>(row, 0, uint16_t(row.size()));
+        out.insert(out.end(), row.begin(), row.end());
+    }
+    return out;
+}
+
+std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool extended, bool network, const NetworkRouteQuery* query) {
+    if (!network) return loopback_route_list(family, gateways_only, extended, query);
     // XNU 10002.81.5 rtsock.c::sysctl_dumpentry / rt_msg2. NET_RT_FLAGS
     // with RTF_GATEWAY walks only routes whose next hop is another host.
     const ADDRESS_FAMILY af = family == 2 ? AF_INET : family == 30 ? AF_INET6 : AF_UNSPEC;
@@ -528,12 +607,7 @@ std::vector<uint8_t> network_route_list(int family, bool gateways_only, bool ext
         }
         if (!host) {
             addrs |= 4;
-            auto mask = netmask({dst, prefix});
-            const size_t len = prefix ? offset + (prefix + 7) / 8 : 0;
-            mask.resize(std::max<size_t>(4, len)); // ROUNDUP32(0) occupies four zero bytes
-            std::fill_n(mask.begin(), std::min(offset, mask.size()), uint8_t(0));
-            mask[0] = uint8_t(len);
-            append_address(row, mask);
+            append_address(row, route_mask(dst, prefix));
         }
         // rtsock.c route_output: either RTA_IFP or RTA_IFA asks for both.
         if (query && query->interface_addresses) {

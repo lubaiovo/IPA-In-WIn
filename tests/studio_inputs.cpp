@@ -100,6 +100,12 @@ void Studio::checkInputs() {
     require(args() == expected, "default args");
     put(runner, "--key-map --drag-drop --microphone --camera");
     require(args() == expected, "supported but disabled");
+    const auto folder = lib.keyMapFolder(entry.id);
+    const auto selection = folder + "/selection.json";
+    put(runner, "--key-map --key-map-folder --drag-drop --microphone --camera");
+    expected.insert(expected.indexOf("--mute-audio"), "--key-map-folder");
+    expected.insert(expected.indexOf("--mute-audio"), folder);
+    require(args() == expected && !QFileInfo::exists(folder), "folder before first save");
     openPage("general");
     auto *drop = button("拖文件进应用");
     require(!drop->isChecked(), "drop default");
@@ -127,6 +133,11 @@ void Studio::checkInputs() {
     shot("blank");
     auto *canvas = detail->findChild<QWidget *>("keyCanvas");
     require(canvas, "canvas");
+    auto *hints = button("游戏里显示键名");
+    require(hints->isChecked() && canvas->toolTip().contains("F2"), "hints default and window help");
+    hints->click();
+    require(!readObject(selection).value("hints").toBool(true), "hints without map");
+    saveObject(selection, {{"hints", false}, {"future", QJsonArray{1, 2}}});
     button("摇杆")->click();
     for (auto key : {Qt::Key_Up, Qt::Key_Left, Qt::Key_Down, Qt::Key_Right})
         QTest::keyClick(canvas, key);
@@ -150,6 +161,8 @@ void Studio::checkInputs() {
     button("撤销")->click();
     button("保存并启用")->click();
     const auto saved = lib.keyMapPath(entry.id, "我的方案");
+    require(readObject(selection).value("future") == QJsonArray{1, 2} && !readObject(selection).value("hints").toBool(true),
+            "save preserves selection");
     auto items = readScheme(saved);
     require(items.size() == 4 && items[0].keys == QStringList{"Up", "Left", "Down", "Right"} &&
             items[1].keys.first() == "Space" && items[2].kind == "swipe" && items[3].kind == "look", "created scheme");
@@ -184,11 +197,14 @@ void Studio::checkInputs() {
     require(controllerKeys(0x1000 | 8, 30, 31) == QStringList{"PadA", "PadRight", "PadRT"}, "XInput threshold");
     auto expanded = expected;
     for (const auto &part : QStringList{"--drag-drop", "--microphone", "--camera", "--key-map", saved})
-        expanded.insert(expanded.indexOf("--mute-audio"), part);
+        expanded.insert(expanded.indexOf("--key-map-folder"), part);
     require(args() == expanded, "enabled args");
     put(runner, "legacy");
-    require(args() == expected, "downgrade");
-    put(runner, "--key-map --drag-drop --microphone --camera");
+    auto legacy = expected;
+    legacy.removeAll("--key-map-folder");
+    legacy.removeAll(folder);
+    require(args() == legacy, "downgrade");
+    put(runner, "--key-map --key-map-folder --drag-drop --microphone --camera");
     menu("打开示例", "休闲游戏");
     shot("casual");
     menu("打开示例", "动作游戏");
@@ -210,6 +226,87 @@ void Studio::checkInputs() {
     require(readScheme("export.json") == readScheme("touch.json"), "export");
     button("停用")->click();
     require(!args().contains("--key-map") && readScheme(saved) == items, "stop");
+    require(!readObject(selection).value("hints").toBool(true) && readObject(selection).value("future") == QJsonArray{1, 2},
+            "stop preserves selection");
+    menu("方案", "新建方案");
+    button("视角区")->click();
+    QTest::keyClick(canvas, Qt::Key_F2);
+    require(hint().contains("F2"), "reserved key");
+    QTest::keyClick(canvas, Qt::Key_F5);
+    Segments *mode = nullptr;
+    for (auto *w : detail->findChildren<QWidget *>())
+        if (w->accessibleName() == "视角控制")
+            mode = dynamic_cast<Segments *>(w);
+    require(mode && mode->isVisible() && mode->value() == "hold", "hold default");
+    mode->choose("toggle");
+    shot("toggle");
+    const auto wheel = [&](int delta) {
+        QWheelEvent event({}, {}, {}, QPoint(0, delta), {}, {}, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(canvas, &event);
+    };
+    button("拖放")->click();
+    wheel(120);
+    require(hint().contains("只能绑定点按"), "wheel drag");
+    QTest::keyClick(canvas, Qt::Key_Delete);
+    for (auto *field : detail->findChildren<QLineEdit *>()) {
+        if (field->accessibleName() == "灵敏度") {
+            field->setText("1.75");
+            field->setModified(true);
+            field->editingFinished();
+        }
+        if (field->accessibleName() == "方案名称") {
+            field->setText("扩展");
+            field->textEdited(field->text());
+        }
+    }
+    shot("drag");
+    button("拖放")->click();
+    menu("鼠标键", "MouseLeft");
+    for (auto key : {Qt::RightButton, Qt::MiddleButton, Qt::BackButton, Qt::ForwardButton}) {
+        button("点按")->click();
+        QTest::mouseClick(canvas, key);
+    }
+    for (int delta : {120, -120}) {
+        button("点按")->click();
+        wheel(delta);
+    }
+    button("保存并启用")->click();
+    const auto extraPath = lib.keyMapPath(entry.id, "扩展");
+    auto extra = readScheme(extraPath);
+    button("保存并启用")->click();
+    require(extra == readScheme(extraPath), "repeat save");
+    QStringList names;
+    for (const auto &g : extra)
+        names += g.keys;
+    require(names == QStringList{"F5", "Delete", "MouseLeft", "MouseRight", "MouseMiddle", "MouseX1", "MouseX2", "WheelUp", "WheelDown"} &&
+            extra[0].toggle && extra[1].kind == "drag" && extra[1].value == 1.75 && extra[2].value == 1, "extended bindings");
+    extra[0].keys = {"Home"};
+    writeScheme(extraPath, extra);
+    QEvent activate(QEvent::WindowActivate);
+    QApplication::sendEvent(this, &activate);
+    require(button("绑定Home") && mode->value() == "toggle", "window edit");
+    button("绑定Home")->click();
+    QTest::keyClick(canvas, Qt::Key_End);
+    extra[0].keys = {"PageUp"};
+    writeScheme(extraPath, extra);
+    bool confirmed = false;
+    QTimer::singleShot(30, this, [&confirmed] {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+            confirmed = true;
+            dialog->reject();
+        }
+    });
+    button("保存并启用")->click();
+    require(confirmed && readScheme(extraPath) == extra && button("绑定End"), "cancel stale save");
+    saveObject(selection, {{"name", "我的方案"}, {"hints", true}, {"future", 9}});
+    QApplication::sendEvent(this, &activate);
+    require(button("绑定End") && hints->isChecked(), "keep local edits");
+    openPage("app");
+    openPage("app/keys");
+    require(button("绑定End"), "keep edits across navigation");
+    button("游戏里显示键名")->click();
+    require(lib.activeKeyMap(entry.id) == "我的方案" && readObject(selection).value("future") == 9, "hints preserves selection");
+    button("停用")->click();
     for (const char *sense : {"microphone", "camera"}) {
         openPage(sense);
         for (auto *w : detail->findChildren<QWidget *>())
@@ -224,7 +321,26 @@ void Studio::checkInputs() {
     const auto failure = describeExit("bad", 2, false);
     require(failure.known && failure.reason == reason, "runner diagnostic");
 
+    const auto old = R"([{"type":"swipe","key":"z","from":[0,0],"to":[1,1]},{"type":"look","key":"Q","min":[0,0],"max":[1,1]}])";
+    put("old.json", old);
+    writeScheme("copy.json", readScheme("old.json"));
+    QFile copy("copy.json");
+    require(copy.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(copy.readAll()) == QJsonDocument::fromJson(old), "legacy defaults");
+    require(keyboardName('X', 0xba) == "Semicolon" && keyboardName('-', 0x6d) == "NumSubtract" &&
+            keyboardName('5', 0x65) == "Num5" && keyboardName(Qt::Key_Alt) == "Alt", "native keys");
+    const QString added = "Alt F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 Insert Delete Home End PageUp PageDown "
+                          "Minus Equal BracketLeft BracketRight Backslash Semicolon Quote Comma Period Slash Backquote "
+                          "Num0 Num1 Num2 Num3 Num4 Num5 Num6 Num7 Num8 Num9 NumAdd NumSubtract NumMultiply NumDivide NumDecimal";
+    Scheme keyboard;
+    for (const auto &key : added.split(' '))
+        keyboard.append(Gesture{"tap", {key}, {.2, .2}});
+    writeScheme("keyboard.json", keyboard);
+    require(readScheme("keyboard.json") == keyboard, "keyboard names");
     for (const auto &invalid : QList<QByteArray>{
+             R"([{"type":"tap","key":"F2","at":[0,0]}])", R"([{"type":"tap","key":"F13","at":[0,0]}])",
+             R"([{"type":"drag","key":"WheelDown","at":[0,0]}])", R"([{"type":"drag","key":"R","at":[0,0],"toggle":true}])",
+             R"([{"type":"drag","key":"R","at":[0,0],"sensitivity":20.1}])",
+             R"([{"type":"look","key":"Q","min":[0,0],"max":[1,1],"toggle":1}])",
              "[]", QByteArray(65537, ' '), R"([{"type":"tap","key":"J","at":[3,0]}])",
              R"([{"type":"tap","key":"J","at":[0,0],"extra":1}])", R"([{"type":"tap","key":"F1","at":[0,0]}])",
              R"([{"type":"stick","keys":["a","A","S","D"],"center":[0,0],"radius":0.2}])",

@@ -26,6 +26,7 @@ struct WindowInput {
     TouchScreen screen;
     std::unique_ptr<KeyTouches> mapped;
     bool editing(Process&, HWND window, HWND picture);
+    void mapping(Process&, HWND window, HWND picture, bool editing);
     DragMotion drag; // of the button
 
     WindowInput() = default;
@@ -85,6 +86,7 @@ private:
     double refresh_ = 60, due_ = 0; // when the next sample is, while messages are dealt with
     std::bitset<256> keys_;
     std::wstring half_;   // the first unit of a surrogate pair
+    bool mapping_ = false;
     bool editing_ = false, secure_ = false;
     ULONGLONG last_input_ = 0;
     bool copying_ = false;    // Ctrl+C or Ctrl+X went to a text field, and what it copied is not here yet

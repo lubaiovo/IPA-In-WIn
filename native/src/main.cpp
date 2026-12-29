@@ -244,6 +244,9 @@ bool parse_args(const std::vector<std::string>& a, Args& out) {
 #ifdef _WIN32
         } else if (s == "--key-map" && i + 1 < a.size() && !out.opts.key_map) {
             out.opts.key_map = KeyMap::load(std::filesystem::u8path(a[++i]));
+        } else if (s == "--key-map-folder" && i + 1 < a.size() && out.opts.key_map_folder.empty()) {
+            out.opts.key_map_folder = std::filesystem::u8path(a[++i]);
+            if (out.opts.key_map_folder.empty()) return false;
         } else if (s == "--drag-drop") {
             out.opts.drag_drop = true;
 #endif
@@ -2102,7 +2105,7 @@ static int run(const std::vector<std::string>& argv) {
                              "[--call SYMBOL [args...]] [--repeat K] [--trace-hle] [--fast-faults] [--network [--local-network]] [--trace-network] [--mute-audio] [--microphone] [--camera | --camera-pattern] [--no-gamepad] [--renew-device-udid] [-- guest args]\n"
                              "       ipa-runner App.app --precompile-app [--check] --dyld-cache CACHE --fast-faults --host-cache DIR [--shim FILE]\n"
                              "       ipa-runner <Mach-O> --exec-path /guest/path --dyld-cache CACHE --dyld-start "
-                             "[--strict-signatures] [--exec-timeout-ms N] [--exec-env NAME=VALUE] [--launchd-service NAME] [--static-trust-cache IMG4] [--cryptex-trust-cache IM4P] [--device-tree FILE] [--client-app APP] [--graphics-cache DIR] [--prepare-graphics [--graphics-stop FILE]] [--photos DIR --photo-access ask|allow|deny] [--window | --hidden-window] [--key-map FILE.json] [--drag-drop] [--window-icon FILE.ico] [--window-color RRGGBB] [--fast-faults] [--host-cache DIR] [--profile FILE] [--device-state DIR] [--capture-frame FILE.bmp] [--capture-frame-count N] [--capture-frame-start N] [--capture-frame-step N] [--capture-frame-interval-ms N] [--capture-after-press N] [--frame-summary] [--frame-timings FILE.csv [--frame-hashes]] [--frame-changes] [-- guest args]\n");
+                             "[--strict-signatures] [--exec-timeout-ms N] [--exec-env NAME=VALUE] [--launchd-service NAME] [--static-trust-cache IMG4] [--cryptex-trust-cache IM4P] [--device-tree FILE] [--client-app APP] [--graphics-cache DIR] [--prepare-graphics [--graphics-stop FILE]] [--photos DIR --photo-access ask|allow|deny] [--window | --hidden-window] [--key-map FILE.json] [--key-map-folder DIR] [--drag-drop] [--window-icon FILE.ico] [--window-color RRGGBB] [--fast-faults] [--host-cache DIR] [--profile FILE] [--device-state DIR] [--capture-frame FILE.bmp] [--capture-frame-count N] [--capture-frame-start N] [--capture-frame-step N] [--capture-frame-interval-ms N] [--capture-after-press N] [--frame-summary] [--frame-timings FILE.csv [--frame-hashes]] [--frame-changes] [-- guest args]\n");
         return 2;
     }
 
@@ -3162,10 +3165,23 @@ static void configure_scheduling() {
 // The host's own frames, for host failures that end the process without an
 // exception: the CRT reports an invalid parameter by fast-failing, which no
 // terminate handler sees. Symbols come from the runner's PDB when present.
-static void print_host_backtrace() {
+static void print_host_backtrace(const CONTEXT* fault = nullptr) {
     void* frames[48];
-    const USHORT count = CaptureStackBackTrace(1, 48, frames, nullptr);
+    USHORT count = 0;
     const HANDLE self = GetCurrentProcess();
+    if (!fault) count = CaptureStackBackTrace(1, 48, frames, nullptr);
+    else for (CONTEXT at = *fault; count < 48;) { // from the faulting code, not from the filter that reports it
+        frames[count++] = reinterpret_cast<void*>(at.Rip);
+        DWORD64 image = 0, establisher = 0;
+        void* handler = nullptr;
+        if (auto* function = at.Rip ? RtlLookupFunctionEntry(at.Rip, &image, nullptr) : nullptr)
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, at.Rip, function, &at, &handler, &establisher, nullptr);
+        else { // a leaf function, or a call through a null pointer: the caller's address is on top of the stack
+            if (!ReadProcessMemory(self, reinterpret_cast<void*>(at.Rsp), &at.Rip, sizeof at.Rip, nullptr)) break;
+            at.Rsp += 8;
+        }
+        if (!at.Rip) break;
+    }
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
     SymInitialize(self, nullptr, TRUE);
     alignas(SYMBOL_INFO) char storage[sizeof(SYMBOL_INFO) + 256];
@@ -3177,12 +3193,18 @@ static void print_host_backtrace() {
         DWORD64 offset = 0;
         IMAGEHLP_LINE64 line{sizeof(IMAGEHLP_LINE64)};
         DWORD column = 0;
-        if (SymFromAddr(self, address, &offset, symbol)) {
-            if (SymGetLineFromAddr64(self, address, &column, &line))
-                std::fprintf(stderr, "  host #%u %s+%#llx (%s:%lu)\n", i, symbol->Name, (unsigned long long)offset,
-                             line.FileName, line.LineNumber);
-            else std::fprintf(stderr, "  host #%u %s+%#llx\n", i, symbol->Name, (unsigned long long)offset);
-        } else std::fprintf(stderr, "  host #%u %p\n", i, frames[i]);
+        const bool named = SymFromAddr(self, address, &offset, symbol);
+        if (named && SymGetLineFromAddr64(self, address, &column, &line)) {
+            std::fprintf(stderr, "  host #%u %s+%#llx (%s:%lu)\n", i, symbol->Name, (unsigned long long)offset,
+                         line.FileName, line.LineNumber);
+            continue;
+        }
+        // Without a PDB the name is only that of the nearest export. The module and the offset in it are exact.
+        IMAGEHLP_MODULE64 module{sizeof(IMAGEHLP_MODULE64)};
+        if (SymGetModuleInfo64(self, address, &module))
+            std::fprintf(stderr, "  host #%u %s+%#llx (%s)\n", i, module.ModuleName,
+                         (unsigned long long)(address - module.BaseOfImage), named ? symbol->Name : "?");
+        else std::fprintf(stderr, "  host #%u %p\n", i, frames[i]);
     }
 }
 
@@ -3213,7 +3235,7 @@ int wmain(int argc, wchar_t** wargv) {
                 std::fprintf(stderr, "  host image %s+%#llx\n", module,
                              (unsigned long long)(uintptr_t(record->ExceptionAddress) - uintptr_t(memory.AllocationBase)));
         }
-        print_host_backtrace();
+        print_host_backtrace(info->ContextRecord);
         std::fflush(stdout);
         std::fflush(stderr);
         stop_gamepad_motors();

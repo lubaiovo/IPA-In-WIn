@@ -515,12 +515,21 @@ Page *Studio::aboutPage() {
     auto *page = owner.get();
     const auto device = currentScreen(lib);
     const int scale = readObject(lib.workspace + "/src/display_profiles.json").value("profiles").toObject().value(device.key).toArray().at(3).toInt(1);
+    page->heading("支持这个项目");
+    auto *star = new Button("去点 Star", Button::Primary);
+    connect(star, &QAbstractButton::clicked, this, [this] {
+        if (!QDesktopServices::openUrl(QUrl("https://github.com/lubaiovo/IPA-In-WIn")))
+            toast->say("打不开浏览器，请自己在浏览器里打开 github.com/lubaiovo/IPA-In-WIn");
+    });
+    page->row("如果本项目对您有帮助，请麻烦给本项目一个 Star，这将是我们更新的动力。", "在 GitHub 页面右上角点 Star（星标），需要有 GitHub 账号。",
+              star);
     page->heading("模拟的设备");
     page->fact("名称", device.name);
     page->fact("应用读到的型号", device.key == "ipad" ? "iPad14,3" : "iPhone16,2"); // native/src/display_settings.cpp
     page->fact("系统", "iOS 17.3.1（21D61）");
     page->fact("屏幕", QString("%1 × %2 点，每点 %3 像素").arg(device.width).arg(device.height).arg(scale));
     page->heading("这个程序");
+    page->fact("版本", IPA_STUDIO_VERSION);
     page->fact("已安装的应用", QString("%1 个").arg(entries.size()));
     const auto day = [](const QString &file) {
         const QFileInfo info(file);

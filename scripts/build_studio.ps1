@@ -39,7 +39,10 @@ if ($StageName) {
     $stage = "$root/.build/studio-candidates/$StageName"
     if (Test-Path -LiteralPath $stage) { throw "Stage already exists: $stage" }
 }
-& $py $cpu $cmake -S "$root/src/studio" -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_PREFIX_PATH=$QtRoot" '-DCMAKE_CXX_COMPILER=cl' '-DCMAKE_C_COMPILER=cl' '-DCMAKE_BUILD_TYPE=Release' "-DIPA_STUDIO_LAUNCH_PROBE=$($LaunchProbe.IsPresent)"
+$resources = "$root/.build/studio-resources"
+& $py -X utf8 "$PSScriptRoot/studio_resources.py" $resources | Out-Null
+if ($LASTEXITCODE -ne 0) {throw '图标和版本信息没有写出来'}
+& $py $cpu $cmake -S "$root/src/studio" -B $build "-DSTUDIO_RESOURCES=$resources" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_PREFIX_PATH=$QtRoot" '-DCMAKE_CXX_COMPILER=cl' '-DCMAKE_C_COMPILER=cl' '-DCMAKE_BUILD_TYPE=Release' "-DIPA_STUDIO_LAUNCH_PROBE=$($LaunchProbe.IsPresent)"
 if ($LASTEXITCODE -ne 0) {throw 'GUI 配置失败'}
 & $py $cpu $cmake --build $build --parallel 6
 if ($LASTEXITCODE -ne 0) {throw 'GUI 编译失败'}

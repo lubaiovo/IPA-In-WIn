@@ -1,6 +1,11 @@
 # IPA-In-WIn
 
+> ### ⭐ 如果本项目对您有帮助，请麻烦给本项目一个 Star，这将是我们更新的动力
+> 点这个页面右上角的 **Star** 就行。
+
 在 Windows 上直接跑 iPhone 的 IPA。把 IPA 拖进应用库，双击，它就在自己的窗口里启动，不需要 Mac，也不用一直连着手机。
+
+**[下载安装程序（exe）](https://github.com/lubaiovo/IPA-In-WIn/releases)**，双击就能装，不用自己编译，也不用管理员权限。装好后照着“环境检查”点一下，系统文件会自动准备好。具体步骤看[下面](#怎么用)。
 
 还远没做完。下面写的都是我在自己电脑上实际跑出来的结果，没试过的就不写。
 
@@ -51,19 +56,24 @@
 
 接下来只看一件事：能连续正常用 20 分钟的真实应用有几个。这个数现在还是 0，因为还没有照这个标准试过。
 
+## 怎么用
+
+1. 到[发布页](https://github.com/lubaiovo/IPA-In-WIn/releases)下载 `IPA-Studio-…-Setup.exe`，双击，选一个空间够的磁盘，点“安装”。需要 64 位的 Windows 10 或 11，内存建议 16 GB 以上。程序没有数字签名，Windows 可能提示“已保护你的电脑”，点“更多信息”，再点“仍要运行”。
+2. 打开 IPA Studio，点“去准备”，再点“下载并准备”。它会从苹果官网下载系统文件，中途可以停下，下次接着下。
+3. 把解密过的 IPA 拖进窗口，装好后双击打开。打不开时先看“设置 → 环境检查”。
+
+更新时下载新的安装程序，装到同一个文件夹就行，应用、存档和设置都会留着。更细的说明在[使用教程](docs/USAGE.md)。
+
+每个应用第一次启动都会慢一些，因为要现场翻译代码和着色器。
+
+想自己编译的话看[编译教程](docs/BUILD_WINDOWS.md)：需要 Visual Studio 2022、Python 3.12 以上、7-Zip 和 [TheosMake](https://github.com/lubaiovo/TheosMake)（只用来编 iOS 那一侧的组件和测试程序）。
+
 ## 用之前要知道
 
 - IPA 得是解密过的。App Store 直接下的包带 FairPlay 加密，跑不了。
 - 只支持 arm64 和 arm64e 的应用。
 - 苹果的系统文件不能放进仓库，要由你自己从苹果取得。打开“设置 → 环境检查”，在“iOS 17.3.1 系统文件”那一行点“下载并准备”，它会从苹果官网下载官方固件（8.13 GB）并取出需要的文件，过程中约需 30 GB 空闲空间。
 
-## 跑起来
-
-1. [编译](docs/BUILD_WINDOWS.md)：需要 Visual Studio 2022、Python 3.12 以上、7-Zip 和 [TheosMake](https://github.com/lubaiovo/TheosMake)（只用来编 iOS 那一侧的组件和测试程序）。
-2. 打开 `app/IPAStudio/IPAStudio.exe`，按提示[准备 iOS 系统文件](docs/IOS_RESOURCES.md)。
-3. [使用](docs/USAGE.md)：拖入 IPA，双击运行。打不开时先看“设置 → 环境检查”。
-
-每个应用第一次启动都会慢一些，因为要现场翻译代码和着色器。
 
 ## 代码在哪
 

@@ -1,6 +1,6 @@
 # 使用教程
 
-[编译](BUILD_WINDOWS.md) 好以后，双击 `app/IPAStudio/IPAStudio.exe`。发布包解压后双击 `打开 IPA Studio.cmd`。下面的“设置”指窗口右上角的设置按钮。
+从[发布页](https://github.com/lubaiovo/IPA-In-WIn/releases)下载安装程序，装好后从桌面打开 IPA Studio。自己[编译](BUILD_WINDOWS.md)的，双击 `app/IPAStudio/IPAStudio.exe`。下面的“设置”指窗口右上角的设置按钮。
 
 ## 第一次打开
 
